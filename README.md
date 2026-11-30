@@ -1,3 +1,5 @@
+![Icon of a royal blue branching commit graph where a trunk forks into three branches ending in ring nodes, with one gold node at the fork](docs/images/banner.png)
+
 # Canopy
 
 Independent agent-scale source control implementation. Work is in progress; no product capability is verified yet.
