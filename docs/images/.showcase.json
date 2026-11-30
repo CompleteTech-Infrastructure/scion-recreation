@@ -1,0 +1,68 @@
+{
+ "config_sha256": "06c33ba1e49aafdf8cd56813a9b1ac3c193bba6dc7d026f9adc9e6a12b142214",
+ "fingerprint": "901b146dd7ad202936972b420c3d642e12ac71da0c304081f2eee77d008ae09d",
+ "inputs": {
+  "description": "Independent source-control ecosystem implementation for agent-scale development.",
+  "icon_sha256": "b2260f631f56a5b866d1436eebf511bcf5a2a2786ea1818e1d81e8d4d9377f8d",
+  "language": "Go",
+  "license": null,
+  "override_sha256": null,
+  "owner": "CompleteTech-Infrastructure",
+  "repo": "scion-recreation",
+  "topics": [],
+  "type": "workspace",
+  "visibility": "public"
+ },
+ "outputs": {
+  "banner.png": {
+   "bytes": 134926,
+   "chips": [
+    {
+     "box": [
+      520,
+      241.6,
+      57.3,
+      38
+     ],
+     "kind": "key",
+     "source": "cli",
+     "text": "Go"
+    },
+    {
+     "box": [
+      589.3,
+      241.6,
+      164.8,
+      38
+     ],
+     "kind": "attr",
+     "source": "cli",
+     "text": "Source control"
+    },
+    {
+     "box": [
+      766.1,
+      241.6,
+      146.5,
+      38
+     ],
+     "kind": "attr",
+     "source": "cli",
+     "text": "Agent-scale"
+    }
+   ],
+   "fingerprint": "901b146dd7ad202936972b420c3d642e12ac71da0c304081f2eee77d008ae09d",
+   "icon_source": "cli",
+   "px": [
+    2560,
+    720
+   ],
+   "repository_id": 1420217500,
+   "scale": 2,
+   "sha256": "56bc105a8337281183f3fa7300a684c79904f1fe40d51a62d120360dbe329793"
+  }
+ },
+ "schema": 1,
+ "skill_version": "1.0.0",
+ "standard": "ct-std-v1"
+}
