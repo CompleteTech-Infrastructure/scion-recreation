@@ -14,6 +14,18 @@
   "visibility": "public"
  },
  "outputs": {
+  "README.md": {
+   "bytes": 2359,
+   "fingerprint": "901b146dd7ad202936972b420c3d642e12ac71da0c304081f2eee77d008ae09d",
+   "repository_id": 1420217500,
+   "sha256": "ac39bec982f823ad29e0afce1b0e20ce54bf3fd0002abeb98e39e1bd51528c6e",
+   "staged_description": {
+    "live_description_sha256": "7b2f79a684e3b0dbd47c2e8706b91e04f2bd0b6954017d48ad59f9e8957f4071",
+    "sha256": "15be0cab76a01a3af749fb073c5187c66f858a4f610be3a49a7320f41eeb8638",
+    "text": "Build and test Canopy with its local development files."
+   },
+   "tagline_sha256": "4d74fdf9cb779f4cbea88be15c92954b045d744a35bd1f8a62a60157d5796977"
+  },
   "banner.png": {
    "bytes": 134926,
    "chips": [
@@ -60,6 +72,17 @@
    "repository_id": 1420217500,
    "scale": 2,
    "sha256": "56bc105a8337281183f3fa7300a684c79904f1fe40d51a62d120360dbe329793"
+  },
+  "card.svg": {
+   "bytes": 24906,
+   "fingerprint": "965587d0177886a28ba2ea82f82e4518cd805002b3bac236222b150bf61b83e7",
+   "repository_id": 1420217500,
+   "sha256": "27bf534735bc5e6a8828b79f92efc9532f37e442084c4a79db6d60120711b9e2",
+   "staged_description": {
+    "live_description_sha256": "7b2f79a684e3b0dbd47c2e8706b91e04f2bd0b6954017d48ad59f9e8957f4071",
+    "sha256": "15be0cab76a01a3af749fb073c5187c66f858a4f610be3a49a7320f41eeb8638",
+    "text": "Build and test Canopy with its local development files."
+   }
   }
  },
  "schema": 1,
