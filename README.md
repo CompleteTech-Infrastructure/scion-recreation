@@ -5,7 +5,7 @@
 <!-- showcase:banner:end -->
 
 <!-- showcase:nav:start -->
-**CompleteTech Infrastructure** · [All repositories](https://github.com/CompleteTech-Infrastructure) · [Docs](docs/) · [Contributing](https://github.com/CompleteTech-Infrastructure/.github/blob/main/CONTRIBUTING.md) · [Security](https://github.com/CompleteTech-Infrastructure/.github/blob/main/SECURITY.md)
+**CompleteTech Infrastructure** · [All repositories](https://github.com/CompleteTech-Infrastructure) · [Docs](docs/)
 <!-- showcase:nav:end -->
 
 <div align="center">
