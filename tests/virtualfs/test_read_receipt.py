@@ -12,6 +12,7 @@ def matches_read_receipt(request, receipt):
     offset, count = request.get("offset"), request.get("requested")
     expected, delivered = request.get("content"), receipt.get("delivered")
     if (type(offset) is not int or type(count) is not int or offset < 0 or count < 0
+            or type(receipt["offset"]) is not int or type(receipt["requested"]) is not int
             or not isinstance(expected, bytes) or not isinstance(delivered, bytes)):
         return False
     return delivered == expected[offset:offset + count]
@@ -54,6 +55,8 @@ class ReadReceiptTest(unittest.TestCase):
                     receipt[field] = value
                 self.assertFalse(matches_read_receipt(request, receipt))
         self.assertFalse(matches_read_receipt(self.request, dict(self.receipt, delivered=None)))
+        self.assertFalse(matches_read_receipt(self.request, dict(self.receipt, offset=True)))
+        self.assertFalse(matches_read_receipt(self.request, dict(self.receipt, requested=3.0)))
         for field in ("object", "revision", "offset", "requested"):
             request, receipt = dict(self.request), dict(self.receipt)
             del request[field]
