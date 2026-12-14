@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "scope": "example-snapshot",
+  "references": [
+    {"kind": "parent", "id": "parent-a"},
+    {"kind": "blob", "id": "blob-a"}
+  ],
+  "receipts": [
+    {"kind": "blob", "id": "blob-a", "scope": "example-snapshot", "claim": "durable-availability", "status": "confirmed"},
+    {"kind": "parent", "id": "parent-a", "scope": "example-snapshot", "claim": "durable-availability", "status": "confirmed"}
+  ]
+}
