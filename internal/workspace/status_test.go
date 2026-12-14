@@ -171,3 +171,36 @@ func TestCanonicalStatusBindsBaseAndVerifiesCompleteDAG(t *testing.T) {
 	late:=&statusCancelContext{Context:ctx,stop:probe.calls}
 	if out,_,err:=CompareCanonicalStatus(late,repo,binding,sources,blobs,observed,budget);err!=context.Canceled||out!=nil{t.Fatal("late cancellation",out,err)}
 }
+
+// A move is still represented as separate path deltas: snapshot comparison
+// must not conflate an equal-content addition with a deleted path or suppress
+// a binary edit when watcher hints do not mention it.
+func TestStatusSnapshotEqualContentMoveAndBinaryEdit(t *testing.T) {
+	ctx := context.Background()
+	source := testChangeset(t, "fictional-move")
+	binding := Manifest{Base: source, SparseVersion: 1, Sparse: []model.Path{testPath(t, []byte("project"))}, State: Uncertain}
+	binding.DirtyPaths = []model.Path{testPath(t, []byte("outside/hint"))}
+	old := []ObservedFile{
+		statusFile(t, "outside/ignored", model.SetRegular, []byte("old")),
+		statusFile(t, "project/binary", model.SetRegular, []byte{'a', 0, 0xff}),
+		statusFile(t, "project/from", model.SetExecutable, []byte("same")),
+	}
+	next := []ObservedFile{
+		statusFile(t, "outside/ignored", model.SetRegular, []byte("new")),
+		statusFile(t, "project/binary", model.SetRegular, []byte{'b', 0, 0xff}),
+		statusFile(t, "project/to", model.SetExecutable, []byte("same")),
+	}
+	got, err := CompareStatusSnapshot(ctx, binding, source, statusBase(t, old), next, statusBudget())
+	if err != nil || len(got) != 3 {
+		t.Fatalf("status: %v, %v", got, err)
+	}
+	if string(got[0].Path.Bytes()) != "project/binary" || !got[0].ContentChanged || got[0].ModeChanged {
+		t.Fatalf("binary edit: %+v", got[0])
+	}
+	if string(got[1].Path.Bytes()) != "project/from" || !got[1].BeforePresent || got[1].AfterPresent {
+		t.Fatalf("deleted source: %+v", got[1])
+	}
+	if string(got[2].Path.Bytes()) != "project/to" || got[2].BeforePresent || !got[2].AfterPresent {
+		t.Fatalf("added destination: %+v", got[2])
+	}
+}
