@@ -18,6 +18,9 @@ from pathlib import Path
 
 lock = json.loads(Path('toolchain.lock.json').read_text())['go_dependencies']
 errors = []
+expected_files = {'go.mod', 'go.sum'}
+if set(lock['module_files_sha256']) != expected_files:
+    errors.append('module_files_sha256 must contain exactly go.mod and go.sum')
 for name, expected in lock['module_files_sha256'].items():
     actual = hashlib.sha256(Path(name).read_bytes()).hexdigest()
     if actual != expected:
