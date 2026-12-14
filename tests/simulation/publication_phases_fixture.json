@@ -1,0 +1,6 @@
+{
+  "fictional": true,
+  "approved": true,
+  "phases": ["blob_write", "metadata_commit", "event_enqueue"],
+  "commit_receipt": "incomplete"
+}
