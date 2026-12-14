@@ -696,3 +696,46 @@ func TestValidateAdmitsCountsBeforeCanonicalWalk(t *testing.T) {
 		})
 	}
 }
+
+// A normal detached merge retains the caller's ordered parents and edits as
+// well as the metadata that is passed to the final-tree validator.
+func TestValidateDetachedMergePayload(t *testing.T) {
+	s, in, budget := fixture()
+	in.Parents = []model.ChangesetID{parentID(2), parentID(1)}
+	in.Author, _ = model.NewMetadata([]byte("Alex"), 1234, 60)
+	committer, _ := model.NewMetadata([]byte("Sam"), 1235, 0)
+	in.Committer = &committer
+	in.Message = []byte("Update the guide")
+	in.Encoding = []byte("UTF-8")
+	in.Operations = []model.Operation{edit(t, "docs/guide.txt", model.SetRegular), edit(t, "old.txt", model.Delete)}
+	want, err := model.NewChangeset(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parents []model.ChangesetID
+	treeCalls := 0
+	ports := Ports{
+		Parents: parentFake(func(_ context.Context, got metadata.Scope, id model.ChangesetID) (metadata.Publication, error) {
+			if got != s {
+				t.Fatal("parent scope changed")
+			}
+			parents = append(parents, id)
+			return publication(s, id), nil
+		}),
+		Trees: treeFake(func(_ context.Context, got metadata.Scope, tree TreeInput, b TreeBudget) error {
+			treeCalls++
+			if got != s || tree.Root || tree.FirstParent != in.Parents[0] || b != budget.Tree ||
+				!reflect.DeepEqual(tree.Changeset.Snapshot(), want.Snapshot()) {
+				t.Fatal("detached merge tree input changed")
+			}
+			return nil
+		}),
+	}
+	got, err := Validate(context.Background(), s, in, BaseExpectation{Mode: BaseDetached}, budget, ports)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(parents, in.Parents) || treeCalls != 1 || !reflect.DeepEqual(got.Snapshot(), want.Snapshot()) {
+		t.Fatal("detached merge payload changed")
+	}
+}
