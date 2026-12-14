@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "checkpoint": "example-checkpoint",
+  "manifest": [
+    {"component": "metadata", "snapshot": "metadata-example", "count": 1, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    {"component": "objects", "snapshot": "objects-example", "count": 2, "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+  ],
+  "receipts": [
+    {"component": "metadata", "checkpoint": "example-checkpoint", "snapshot": "metadata-example", "count": 1, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "status": "complete"},
+    {"component": "objects", "checkpoint": "example-checkpoint", "snapshot": "objects-example", "count": 2, "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "status": "complete"}
+  ]
+}
