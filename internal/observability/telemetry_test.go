@@ -389,26 +389,40 @@ func TestCounterSaturation(t *testing.T) {
 	}
 }
 
+// fakeObservedComponent models a local caller reporting its own state and work.
+type fakeObservedComponent struct {
+	recorder *Recorder
+	component Component
+}
+
+func (f fakeObservedComponent) health(t *testing.T, state Health) {
+	t.Helper()
+	if err := f.recorder.SetHealth(f.component, state); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f fakeObservedComponent) complete(t *testing.T, operation Operation, outcome Outcome, latency time.Duration, id []byte) {
+	t.Helper()
+	record(t, f.recorder, f.component, operation, outcome, latency, id)
+}
+
 // TestFakeComponentHealthAndTraceFlow checks a caller's local observations across
 // failure and recovery. The recorder does not probe component health itself.
 func TestFakeComponentHealthAndTraceFlow(t *testing.T) {
 	r := recorder(t, 3)
+	authority := fakeObservedComponent{r, Authority}
+	cache := fakeObservedComponent{r, NodeCache}
 	requestID := []byte("request-00000001")
-	if err := r.SetHealth(Authority, Healthy); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.SetHealth(NodeCache, Degraded); err != nil {
-		t.Fatal(err)
-	}
+	authority.health(t, Healthy)
+	cache.health(t, Degraded)
 	if got := r.Snapshot().Health[3]; got != (ComponentHealth{NodeCache, Degraded}) {
 		t.Fatalf("degraded health not retained: %+v", got)
 	}
-	record(t, r, NodeCache, Cache, Unavailable, 2*time.Millisecond, requestID)
-	record(t, r, Authority, Read, Success, 5*time.Millisecond, requestID)
-	if err := r.SetHealth(NodeCache, Healthy); err != nil {
-		t.Fatal(err)
-	}
-	record(t, r, NodeCache, Cache, Success, time.Millisecond, requestID)
+	cache.complete(t, Cache, Unavailable, 2*time.Millisecond, requestID)
+	authority.complete(t, Read, Success, 5*time.Millisecond, requestID)
+	cache.health(t, Healthy)
+	cache.complete(t, Cache, Success, time.Millisecond, requestID)
 
 	b, s := emitted(t, r)
 	labels(t, s)
