@@ -388,3 +388,48 @@ func TestCounterSaturation(t *testing.T) {
 		}
 	}
 }
+
+// TestFakeComponentHealthAndTraceFlow checks a caller's local observations across
+// failure and recovery. The recorder does not probe component health itself.
+func TestFakeComponentHealthAndTraceFlow(t *testing.T) {
+	r := recorder(t, 3)
+	requestID := []byte("request-00000001")
+	if err := r.SetHealth(Authority, Healthy); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetHealth(NodeCache, Degraded); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Snapshot().Health[3]; got != (ComponentHealth{NodeCache, Degraded}) {
+		t.Fatalf("degraded health not retained: %+v", got)
+	}
+	record(t, r, NodeCache, Cache, Unavailable, 2*time.Millisecond, requestID)
+	record(t, r, Authority, Read, Success, 5*time.Millisecond, requestID)
+	if err := r.SetHealth(NodeCache, Healthy); err != nil {
+		t.Fatal(err)
+	}
+	record(t, r, NodeCache, Cache, Success, time.Millisecond, requestID)
+
+	b, s := emitted(t, r)
+	labels(t, s)
+	if s.Health[0] != (ComponentHealth{Authority, Healthy}) || s.Health[3] != (ComponentHealth{NodeCache, Healthy}) {
+		t.Fatalf("health recovery not retained: %+v", s.Health)
+	}
+	if len(s.Traces) != 3 || s.DroppedTraces != 0 || s.Traces[0].Outcome != Unavailable || s.Traces[1].Component != Authority || s.Traces[2].Outcome != Success {
+		t.Fatalf("unexpected trace sequence: %+v", s.Traces)
+	}
+	correlation := s.Traces[0].Correlation
+	if correlation == "" || s.Traces[1].Correlation != correlation || s.Traces[2].Correlation != correlation || bytes.Contains(b, requestID) {
+		t.Fatal("cross-component correlation or request ID redaction failed")
+	}
+	counts := map[Component]map[Outcome]uint64{}
+	for _, m := range s.Metrics {
+		if counts[m.Component] == nil {
+			counts[m.Component] = map[Outcome]uint64{}
+		}
+		counts[m.Component][m.Outcome] += m.Count
+	}
+	if len(s.Metrics) != 3 || counts[NodeCache][Unavailable] != 1 || counts[NodeCache][Success] != 1 || counts[Authority][Success] != 1 {
+		t.Fatalf("unexpected metric accounting: %+v", s.Metrics)
+	}
+}
