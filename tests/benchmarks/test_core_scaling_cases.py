@@ -22,7 +22,12 @@ def validate(manifest):
     require(type(manifest) is dict and set(manifest) == {"version", "fixture", "repeat_ids", "cases"}, "manifest fields")
     require(type(manifest["version"]) is int and manifest["version"] == 1, "version")
     fixture, repeats, cases = manifest["fixture"], manifest["repeat_ids"], manifest["cases"]
-    require(type(fixture) is str and bool(fixture.strip()), "fixture")
+    require(type(fixture) is dict and set(fixture) == {"id", "initial_files", "edit", "query"}, "fixture fields")
+    require(type(fixture["id"]) is str and bool(fixture["id"].strip()), "fixture id")
+    files, edit, query = fixture["initial_files"], fixture["edit"], fixture["query"]
+    require(type(files) is dict and len(files) == 1 and all(type(k) is str and k and type(v) is str for k, v in files.items()), "initial files")
+    require(type(edit) is dict and set(edit) == {"path", "replacement"} and edit["path"] in files and type(edit["replacement"]) is str and edit["replacement"] != files[edit["path"]], "fixed edit")
+    require(type(query) is dict and set(query) == {"kind", "path"} and query["kind"] == "read-path" and query["path"] == edit["path"], "query")
     require(type(repeats) is list and len(repeats) >= 2 and all(type(x) is str and x.strip() for x in repeats) and len(set(repeats)) == len(repeats), "repeat definitions")
     require(type(cases) is list and len(cases) >= 2, "cases")
     ids, dimensions = set(), set()
@@ -31,7 +36,7 @@ def validate(manifest):
         name = case["id"]
         require(type(name) is str and bool(name.strip()) and name not in ids, "case id")
         ids.add(name)
-        require(case["fixture"] == fixture and case["repeat_ids"] == repeats, "unmatched fixture or repeats")
+        require(case["fixture"] == fixture["id"] and case["repeat_ids"] == repeats, "unmatched fixture or repeats")
         require(all(type(case[axis]) is int and case[axis] > 0 for axis in AXES), "axis values")
         point = tuple(case[axis] for axis in AXES)
         require(point not in dimensions, "duplicate dimensions")
@@ -53,6 +58,7 @@ class CaseMatrixTests(unittest.TestCase):
     def test_rejects_unmatched_inputs_and_observations(self):
         mutations = [
             lambda m: m["cases"][1].update(fixture="other"),
+            lambda m: m["fixture"]["edit"].update(path="missing"),
             lambda m: m["cases"][1].update(repeat_ids=["repeat-2", "repeat-1", "repeat-3"]),
             lambda m: m["cases"][1]["metrics"].update(latency=0),
             lambda m: m["cases"][1]["metrics"].pop("failures"),
