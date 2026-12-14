@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "fixture": {
+    "id": "fictional-fixed-edit-v1",
+    "initial_files": {
+      "docs/example.txt": "before\n"
+    },
+    "edit": {
+      "path": "docs/example.txt",
+      "replacement": "after\n"
+    },
+    "query": {
+      "kind": "read-path",
+      "path": "docs/example.txt"
+    }
+  },
+  "repeat_ids": [
+    "repeat-1",
+    "repeat-2",
+    "repeat-3"
+  ],
+  "cases": [
+    {
+      "id": "baseline",
+      "repository_size": 10,
+      "history_length": 10,
+      "directory_width": 2,
+      "fixture": "fictional-fixed-edit-v1",
+      "repeat_ids": [
+        "repeat-1",
+        "repeat-2",
+        "repeat-3"
+      ],
+      "metrics": {
+        "work": null,
+        "latency": null,
+        "tail_latency": null,
+        "failures": null
+      }
+    },
+    {
+      "id": "larger-repository",
+      "repository_size": 20,
+      "history_length": 10,
+      "directory_width": 2,
+      "fixture": "fictional-fixed-edit-v1",
+      "repeat_ids": [
+        "repeat-1",
+        "repeat-2",
+        "repeat-3"
+      ],
+      "metrics": {
+        "work": null,
+        "latency": null,
+        "tail_latency": null,
+        "failures": null
+      }
+    },
+    {
+      "id": "longer-history",
+      "repository_size": 10,
+      "history_length": 20,
+      "directory_width": 2,
+      "fixture": "fictional-fixed-edit-v1",
+      "repeat_ids": [
+        "repeat-1",
+        "repeat-2",
+        "repeat-3"
+      ],
+      "metrics": {
+        "work": null,
+        "latency": null,
+        "tail_latency": null,
+        "failures": null
+      }
+    },
+    {
+      "id": "wider-directory",
+      "repository_size": 10,
+      "history_length": 10,
+      "directory_width": 4,
+      "fixture": "fictional-fixed-edit-v1",
+      "repeat_ids": [
+        "repeat-1",
+        "repeat-2",
+        "repeat-3"
+      ],
+      "metrics": {
+        "work": null,
+        "latency": null,
+        "tail_latency": null,
+        "failures": null
+      }
+    }
+  ]
+}
