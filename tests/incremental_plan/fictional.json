@@ -1,0 +1,6 @@
+[
+  {"name":"fixed plan matches", "expected_nodes":{"root":{"identity":"root-new","mode":"directory"},"edited":{"identity":"blob-new","mode":"executable"}}, "observed_nodes":{"root":{"identity":"root-new","mode":"directory"},"edited":{"identity":"blob-new","mode":"executable"}}, "result":"match"},
+  {"name":"unrelated node added", "expected_nodes":{"edited":{"identity":"blob-new","mode":"file"}}, "observed_nodes":{"edited":{"identity":"blob-new","mode":"file"},"unrelated":{"identity":"other","mode":"file"}}, "result":"node-set-mismatch"},
+  {"name":"wrong identity", "expected_nodes":{"edited":{"identity":"blob-new","mode":"file"}}, "observed_nodes":{"edited":{"identity":"blob-old","mode":"file"}}, "result":"identity-mismatch"},
+  {"name":"wrong mode", "expected_nodes":{"edited":{"identity":"blob-new","mode":"executable"}}, "observed_nodes":{"edited":{"identity":"blob-new","mode":"file"}}, "result":"mode-mismatch"}
+]
