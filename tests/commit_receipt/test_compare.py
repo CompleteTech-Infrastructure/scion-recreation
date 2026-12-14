@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import compare
@@ -19,6 +20,14 @@ class ReceiptComparison(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn('revision-mismatch', run.stdout)
         self.assertIn('no command, repository, or receipt authenticity verified', run.stdout)
+
+    def test_empty_corpus_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'empty.json'
+            path.write_text('[]')
+            run = subprocess.run([sys.executable, str(HERE / 'compare.py'), str(path)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn('fixture must contain cases', run.stderr)
 
     def test_exact_tuple_and_categorization(self):
         for case in self.cases:

@@ -31,6 +31,8 @@ def main(argv):
     try:
         with open(argv[1], encoding='utf-8') as f:
             data = json.load(f)
+        if not isinstance(data, list) or not data:
+            raise ValueError('fixture must contain cases')
         for case in data:
             result = classify(case['desired'], case['observed'])
             print(f"{case['name']}: {result}")
