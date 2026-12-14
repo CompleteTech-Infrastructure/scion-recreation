@@ -1,0 +1,5 @@
+[
+  {"name":"matching claims", "expected":{"revision":"r2","timestamp":"2026-01-01T00:00:00Z","lines":[{"number":1,"revision":"r1"},{"number":2,"revision":"r2"}]}, "returned":{"revision":"r2","timestamp":"2026-01-01T00:00:00Z","lines":[{"number":1,"revision":"r1"},{"number":2,"revision":"r2"}]}, "classification":"match"},
+  {"name":"wrong origin", "expected":{"revision":"r2","timestamp":"2026-01-01T00:00:00Z","lines":[{"number":1,"revision":"r1"}]}, "returned":{"revision":"r2","timestamp":"2026-01-01T00:00:00Z","lines":[{"number":1,"revision":"r2"}]}, "classification":"mismatch"},
+  {"name":"wrong timestamp", "expected":{"revision":"r2","timestamp":"2026-01-01T00:00:00Z","lines":[]}, "returned":{"revision":"r2","timestamp":"2026-01-02T00:00:00Z","lines":[]}, "classification":"mismatch"}
+]
