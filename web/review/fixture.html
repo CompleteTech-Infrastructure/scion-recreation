@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Review state fixture</title>
+  <style>
+    body { font: 1rem/1.5 system-ui, sans-serif; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; color: #17202a; }
+    article { border: 1px solid #697582; border-radius: .4rem; margin: 1rem 0; padding: 1rem; }
+    h2 { margin-top: 0; }
+    .badge { display: inline-block; border: 1px solid currentColor; border-radius: 1rem; padding: .1rem .6rem; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Review state fixture</h1>
+    <p>Fictional examples for presentation only. These are not real reviews.</p>
+    <section aria-labelledby="examples-title">
+      <h2 id="examples-title">Review examples</h2>
+      <article aria-labelledby="example-open">
+        <h3 id="example-open">Example change</h3>
+        <p>Review state: <span class="badge">Open</span></p>
+      </article>
+      <article aria-labelledby="example-unknown">
+        <h3 id="example-unknown">Example with unavailable state</h3>
+        <p>Review state: <span class="badge">Unknown</span></p>
+      </article>
+    </section>
+    <section aria-labelledby="empty-title">
+      <h2 id="empty-title">Empty review list example</h2>
+      <p>No reviews to display.</p>
+    </section>
+  </main>
+</body>
+</html>
