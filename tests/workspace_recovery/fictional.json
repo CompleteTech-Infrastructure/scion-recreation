@@ -1,0 +1,5 @@
+{
+  "prior": {"base": "revision-a", "sparse": ["src", "docs"], "state": "dirty", "dirty": ["src/a", "shared"]},
+  "proposed": {"base": "revision-b", "sparse": ["other"], "state": "dirty", "dirty": ["shared", "other/b"]},
+  "recovered": {"base": "revision-a", "sparse": ["src", "docs"], "state": "uncertain", "dirty": ["src/a", "shared", "other/b"]}
+}
