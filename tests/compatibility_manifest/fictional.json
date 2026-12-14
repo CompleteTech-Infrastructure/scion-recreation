@@ -1,0 +1,8 @@
+{
+  "manifest_version": 1,
+  "tiers": {
+    "authority": {"envelope_version": 1, "codecs": ["RAW", "GZIP"]},
+    "regional": {"envelope_version": 1, "codecs": ["RAW"]},
+    "node": {"envelope_version": 1, "codecs": ["RAW", "GZIP"]}
+  }
+}
