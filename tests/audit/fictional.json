@@ -1,0 +1,29 @@
+[
+  {
+    "sequence": 1,
+    "actor": "fictional-actor-1",
+    "revision": "fictional-revision-1",
+    "trace": "fictional-trace-1",
+    "kind": "policy",
+    "decision": "allow",
+    "previous": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+    "sequence": 2,
+    "actor": "fictional-actor-2",
+    "revision": "fictional-revision-2",
+    "trace": "fictional-trace-2",
+    "kind": "approval",
+    "decision": "allow",
+    "previous": "c2df80dcee6a727da7c97c868d524bd66411b4e4fd09d1ba9f31887a8e88eff1"
+  },
+  {
+    "sequence": 3,
+    "actor": "fictional-actor-3",
+    "revision": "fictional-revision-3",
+    "trace": "fictional-trace-3",
+    "kind": "permission",
+    "decision": "allow",
+    "previous": "a182683e468cadb2c6fba66d32bac5c7d4fe17c73afca89a287d39d17f69f22f"
+  }
+]
