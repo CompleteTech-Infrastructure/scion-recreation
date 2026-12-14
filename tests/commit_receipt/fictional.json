@@ -1,0 +1,7 @@
+[
+  {"name":"commit match","desired":{"operation":"commit","request":"request-a","revision":"revision-a"},"observed":{"operation":"commit","request":"request-a","revision":"revision-a","status":"complete"},"expected":"match"},
+  {"name":"update mismatch","desired":{"operation":"update","request":"request-b","revision":"revision-b"},"observed":{"operation":"update","request":"request-b","revision":"revision-c","status":"complete"},"expected":"revision-mismatch"},
+  {"name":"different request","desired":{"operation":"commit","request":"request-a","revision":"revision-a"},"observed":{"operation":"commit","request":"request-c","revision":"revision-a","status":"complete"},"expected":"incompatible-request"},
+  {"name":"pending update","desired":{"operation":"update","request":"request-b","revision":"revision-b"},"observed":{"operation":"update","request":"request-b","revision":"revision-b","status":"pending"},"expected":"incomplete"},
+  {"name":"missing","desired":{"operation":"commit","request":"request-a","revision":"revision-a"},"observed":null,"expected":"missing"}
+]
