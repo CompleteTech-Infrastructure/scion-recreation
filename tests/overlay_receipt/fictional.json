@@ -1,0 +1,5 @@
+[
+  {"name":"truncate to zero", "expected":{"size":0,"base":{"object":"base-a","revision":"rev-a"}}, "receipt":{"operation":"truncate","resulting_size":0,"base_before":{"object":"base-a","revision":"rev-a"},"base_after":{"object":"base-a","revision":"rev-a"}}, "conforms":true},
+  {"name":"wrong resulting size", "expected":{"size":3,"base":{"object":"base-a"}}, "receipt":{"operation":"truncate","resulting_size":8,"base_before":{"object":"base-a"},"base_after":{"object":"base-a"}}, "conforms":false},
+  {"name":"mutated base", "expected":{"size":3,"base":{"object":"base-a"}}, "receipt":{"operation":"truncate","resulting_size":3,"base_before":{"object":"base-a"},"base_after":{"object":"base-b"}}, "conforms":false}
+]
