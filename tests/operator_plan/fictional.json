@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "pools": {"node": "example-node", "regional": "example-region", "authority": "example-authority"},
+  "route": ["node", "regional", "authority"],
+  "queue_limit": 8
+}
