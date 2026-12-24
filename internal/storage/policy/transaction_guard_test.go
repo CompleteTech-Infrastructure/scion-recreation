@@ -2,7 +2,9 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -439,14 +441,187 @@ func TestCurrentGuardDefendsDecisionsAgainstLostFences(t *testing.T) {
 				case "finalize":
 					err = g.Finalize(targetCtx, tx, targetScope, targetIntent)
 				}
-				if err == nil {
-					t.Fatalf("%s succeeded after %s", dec, mut)
+				if !errors.Is(err, metadata.ErrFailedPrecondition) {
+					t.Fatalf("%s after %s: got %v, want ErrFailedPrecondition", dec, mut, err)
 				}
 				if g.Finalize(targetCtx, tx, targetScope, targetIntent) == nil {
 					t.Fatal("lost-fence denial was not sticky")
 				}
+				// On chain_only, the replacement transaction was never locked by verifyFences,
+				// so subsequent policy CAS and session revocation must commit immediately.
+				if mut == "chain_only" {
+					expected, next := fixtureHead(t, f, p), nextFixturePolicy(t, p)
+					casCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_, casErr := a.CompareAndSwapPolicy(casCtx, admin, expected, next, fixtureRequest(45))
+					cancel()
+					if casErr != nil {
+						t.Fatalf("unverified replacement transaction blocked policy CAS after denial: %v", casErr)
+					}
+					revCtx, cancelRev := context.WithTimeout(context.Background(), 2*time.Second)
+					_, revErr := a.RevokeSession(revCtx, admin, SessionRevocation{SessionID: target.Session.Claims.Session, RequestID: fixtureRequest(46)})
+					cancelRev()
+					if revErr != nil {
+						t.Fatalf("unverified replacement transaction blocked session revocation after denial: %v", revErr)
+					}
+				}
 			})
 		}
+	}
+}
+
+func TestCurrentGuardVerifiesHeadDigestWithoutXIDChange(t *testing.T) {
+	for _, dec := range []string{"require_repository", "require_path", "finalize"} {
+		t.Run(dec, func(t *testing.T) {
+			f, s, ctx, scope, intent := guardFixture(t)
+			tx := guardTx(t, f, pgx.TxOptions{})
+			g, err := s.RecheckCurrent(ctx, tx, scope, intent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer g.Close()
+			g.policyDigest[0] ^= 1
+			switch dec {
+			case "require_repository":
+				err = g.RequireRepository(ctx, tx, scope, intent, authz.RepositoryMetadataRead)
+			case "require_path":
+				err = g.RequirePath(ctx, tx, scope, intent, authz.PathSelector{Path: []byte("public")}, authz.PathRead)
+			case "finalize":
+				err = g.Finalize(ctx, tx, scope, intent)
+			}
+			if !errors.Is(err, metadata.ErrPermissionDenied) {
+				t.Fatalf("%s with mismatched HEAD digest: got %v, want ErrPermissionDenied", dec, err)
+			}
+		})
+	}
+}
+
+func TestCurrentGuardEnforcesTotalTimeoutOnMetadataParams(t *testing.T) {
+	f, s, ctx, scope, intent := guardFixture(t)
+	runWithPreset := func(t *testing.T, presetMS string, maxElapsed time.Duration) {
+		t.Helper()
+		cfg, err := pgx.ParseConfig(f.dsn(f.roles.Serving))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.RuntimeParams["statement_timeout"] = "5000"
+		cfg.RuntimeParams["lock_timeout"] = "1000"
+		cfg.RuntimeParams["idle_in_transaction_session_timeout"] = "5000"
+		cfg.RuntimeParams["transaction_timeout"] = presetMS
+		cfg.RuntimeParams["search_path"] = "pg_catalog"
+		conn, err := pgx.ConnectConfig(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close(context.Background()) })
+
+		beginAt := time.Now()
+		tx, err := conn.Begin(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(context.Background())
+
+		g, err := s.RecheckCurrent(ctx, tx, scope, intent)
+		if err != nil {
+			t.Fatal("metadata-param RecheckCurrent:", err)
+		}
+		defer g.Close()
+
+		var bounded bool
+		if err := tx.QueryRow(context.Background(), `SELECT pg_catalog.current_setting('transaction_timeout')::pg_catalog.interval OPERATOR(pg_catalog.<=) '5 seconds'::pg_catalog.interval`).Scan(&bounded); err != nil || !bounded {
+			t.Fatalf("transaction_timeout not tightened <=5s: %t %v", bounded, err)
+		}
+
+		// Keep the connection active with short sleeps (<2s statement_timeout, <5s idle)
+		// so only PostgreSQL's real TRANSACTION_TIMEOUT timer can terminate it.
+		waitCtx, cancel := context.WithTimeout(context.Background(), maxElapsed+2*time.Second)
+		defer cancel()
+		var termErr error
+		for time.Since(beginAt) < maxElapsed+time.Second {
+			var n int
+			if e := tx.QueryRow(waitCtx, `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.4)) s`).Scan(&n); e != nil {
+				termErr = e
+				break
+			}
+		}
+		elapsed := time.Since(beginAt)
+		if termErr == nil {
+			t.Fatalf("server did not terminate transaction within %v (preset %sms)", elapsed, presetMS)
+		}
+		if elapsed > maxElapsed {
+			t.Fatalf("server terminated too late at %v > %v (preset %sms): %v", elapsed, maxElapsed, presetMS, termErr)
+		}
+		if !strings.Contains(termErr.Error(), "transaction timeout") && !strings.Contains(termErr.Error(), "25P03") && !strings.Contains(termErr.Error(), "closed") {
+			t.Fatalf("unexpected termination error at %v: %v", elapsed, termErr)
+		}
+	}
+
+	t.Run("metadata_10s_tightened_to_5s", func(t *testing.T) {
+		runWithPreset(t, "10000", 5800*time.Millisecond)
+	})
+	t.Run("tighter_1s_preserved", func(t *testing.T) {
+		runWithPreset(t, "1000", 1800*time.Millisecond)
+	})
+}
+
+func TestCurrentGuardBareSavepoints(t *testing.T) {
+	f, s, ctx, scope, intent := guardFixture(t)
+	a, err := OpenAdmin(context.Background(), f.config(f.roles.Admin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	// Bare savepoint before any top-level fence admission must be rejected.
+	txBareBefore := guardTx(t, f, pgx.TxOptions{})
+	if _, err := txBareBefore.Exec(ctx, "SAVEPOINT bare_before"); err != nil {
+		t.Fatal(err)
+	}
+	if g, err := s.RecheckCurrent(ctx, txBareBefore, scope, intent); err == nil {
+		g.Close()
+		t.Fatal("bare savepoint before admission succeeded")
+	}
+	if err := txBareBefore.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// If the parent already holds the top-level fences, a subsequent bare savepoint
+	// reuses those parent locks and rolling it back cannot release them.
+	tx := guardTx(t, f, pgx.TxOptions{})
+	g1, err := s.RecheckCurrent(ctx, tx, scope, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g1.Close()
+	if _, err := tx.Exec(ctx, "SAVEPOINT bare_after"); err != nil {
+		t.Fatal(err)
+	}
+	g2, err := s.RecheckCurrent(ctx, tx, scope, intent)
+	if err != nil {
+		t.Fatal("nested admission reusing parent top-level locks:", err)
+	}
+	defer g2.Close()
+	if err := g1.RequireRepository(ctx, tx, scope, intent, authz.RepositoryMetadataRead); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT bare_after"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g1.Finalize(ctx, tx, scope, intent); err != nil {
+		t.Fatal(err)
+	}
+	id := ctx.Value(authenticatedKey{}).(authenticated).session.Claims().Session
+	done := make(chan error, 1)
+	go func() {
+		_, e := a.RevokeSession(context.Background(), f.credentials("admin", 1), SessionRevocation{SessionID: id, RequestID: fixtureRequest(91)})
+		done <- e
+	}()
+	adversarialWaitForLock(t, f, done, "%lock_session%")
+	if err := tx.Rollback(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -472,21 +647,35 @@ func TestCurrentGuardRejectsSubtransactionAndSearchPathDrift(t *testing.T) {
 	}
 
 	txPath := guardTx(t, f, pgx.TxOptions{})
-	if _, err := txPath.Exec(ctx, "SET LOCAL search_path = pg_temp, pg_catalog"); err != nil {
+	if _, err := txPath.Exec(ctx, `
+		CREATE DOMAIN pg_temp.xid AS pg_catalog.text;
+		CREATE DOMAIN pg_temp.interval AS pg_catalog.int4;
+		CREATE FUNCTION pg_temp.count(pg_catalog.anyelement) RETURNS pg_catalog.int4 LANGUAGE sql AS $$ SELECT 999 $$;
+		SET LOCAL search_path = pg_temp, pg_catalog;
+	`); err != nil {
 		t.Fatal(err)
 	}
 	gPath, err := s.RecheckCurrent(ctx, txPath, scope, intent)
 	if err != nil {
-		t.Fatal("valid transaction with changed search_path rejected:", err)
+		t.Fatal("valid transaction with shadowed pg_temp search_path rejected:", err)
 	}
 	defer gPath.Close()
-	if _, err := txPath.Exec(ctx, "SET LOCAL search_path = pg_temp"); err != nil {
+	if _, err := txPath.Exec(ctx, "SET LOCAL search_path = pg_temp, pg_catalog"); err != nil {
+		t.Fatal(err)
+	}
+	if err := gPath.RequireRepository(ctx, txPath, scope, intent, authz.RepositoryMetadataRead); err != nil {
+		t.Fatal("qualified RequireRepository failed under shadowed search_path:", err)
+	}
+	if _, err := txPath.Exec(ctx, "SET LOCAL search_path = pg_temp, pg_catalog"); err != nil {
 		t.Fatal(err)
 	}
 	if err := gPath.RequirePath(ctx, txPath, scope, intent, authz.PathSelector{Path: []byte("public")}, authz.PathRead); err != nil {
-		t.Fatal("qualified RequirePath failed under custom search_path:", err)
+		t.Fatal("qualified RequirePath failed under shadowed search_path:", err)
+	}
+	if _, err := txPath.Exec(ctx, "SET LOCAL search_path = pg_temp, pg_catalog"); err != nil {
+		t.Fatal(err)
 	}
 	if err := gPath.Finalize(ctx, txPath, scope, intent); err != nil {
-		t.Fatal("qualified Finalize failed under custom search_path:", err)
+		t.Fatal("qualified Finalize failed under shadowed search_path:", err)
 	}
 }
