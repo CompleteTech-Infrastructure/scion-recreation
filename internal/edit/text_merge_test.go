@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 
 	"canopy.local/canopy/internal/model"
@@ -313,4 +315,256 @@ func TestCanonicalTextMergeRejectsEveryUnverifiedSide(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background()); cancel()
 	if got, conflict, err := MergeCanonicalText(ctx, ids, frames, budget); !errors.Is(err, context.Canceled) || got != nil || conflict != nil { t.Fatal(got, conflict, err) }
 	if got, conflict, err := MergeCanonicalText(nil, ids, frames, budget); !errors.Is(err, ErrTextInput) || got != nil || conflict != nil { t.Fatal(got, conflict, err) }
+}
+
+func TestThreeWayTextTwoSidedRepeatedLinesAndConflictIndices(t *testing.T) {
+	budget := ThreeWayTextBudget{4096, 512, 65536, 512}
+	for _, tc := range []struct {
+		name, base, left, right, want string
+		conflict                      *TextConflict
+	}{
+		{
+			name:  "repeated-lines-disjoint-interior",
+			base:  "x\na\nx\nb\nx\nc\nx\n",
+			left:  "x\nA\nx\nb\nx\nC\nx\n",
+			right: "x\na\nx\nB\nx\nc\nx\n",
+			want:  "x\nA\nx\nB\nx\nC\nx\n",
+		},
+		{
+			name:  "repeated-lines-coalesced-plus-disjoint",
+			base:  "r\n1\nr\n2\nr\n3\nr\n",
+			left:  "R\n1\nr\n2\nr\n3\nr\n",
+			right: "R\n1\nr\n2\nr\nTHREE\nr\n",
+			want:  "R\n1\nr\n2\nr\nTHREE\nr\n",
+		},
+		{
+			name:  "repeated-lines-prepend-and-append",
+			base:  "a\nb\na\n",
+			left:  "X\na\nb\na\n",
+			right: "a\nb\na\nY\n",
+			want:  "X\na\nb\na\nY\n",
+		},
+		{
+			name:     "derived-conflict-nonzero-right-index",
+			base:     "a\nb\nc\nd\ne\n",
+			left:     "a\nb\nL\nd\ne\n",
+			right:    "R1\nb\nR2\nd\ne\n",
+			conflict: &TextConflict{Left: 0, Right: 1},
+		},
+		{
+			name:     "derived-conflict-nonzero-left-index",
+			base:     "a\nb\nc\nd\ne\n",
+			left:     "L1\nb\nL2\nd\ne\n",
+			right:    "a\nb\nR\nd\ne\n",
+			conflict: &TextConflict{Left: 1, Right: 0},
+		},
+		{
+			name:     "derived-conflict-after-coalesced-line-hunk",
+			base:     "a\nb\nc\nd\ne\n",
+			left:     "SAME\nb\nL\nd\ne\n",
+			right:    "SAME\nb\nR\nd\ne\n",
+			conflict: &TextConflict{Left: 1, Right: 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, conflict, err := MergeText(context.Background(), []byte(tc.base), []byte(tc.left), []byte(tc.right), budget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.conflict != nil {
+				if got != nil || conflict == nil || *conflict != *tc.conflict {
+					t.Fatalf("got=%q conflict=%v want=%v", got, conflict, *tc.conflict)
+				}
+				// Swapping sides must swap Left/Right conflict indices.
+				gotSwap, conflictSwap, err := MergeText(context.Background(), []byte(tc.base), []byte(tc.right), []byte(tc.left), budget)
+				wantSwap := TextConflict{Left: tc.conflict.Right, Right: tc.conflict.Left}
+				if err != nil || gotSwap != nil || conflictSwap == nil || *conflictSwap != wantSwap {
+					t.Fatalf("swap: got=%q conflict=%v want=%v err=%v", gotSwap, conflictSwap, wantSwap, err)
+				}
+				return
+			}
+			if conflict != nil || string(got) != tc.want {
+				t.Fatalf("got=%q conflict=%v want=%q", got, conflict, tc.want)
+			}
+		})
+	}
+}
+
+func TestThreeWayTextNewlineAndRawBytesMatrix(t *testing.T) {
+	budget := ThreeWayTextBudget{4096, 256, 4096, 256}
+	for _, tc := range []struct {
+		name, base, left, right, want string
+		conflict                      bool
+	}{
+		{"crlf-disjoint", "a\r\nb\r\nc\r\n", "A\r\nb\r\nc\r\n", "a\r\nb\r\nC\r\n", "A\r\nb\r\nC\r\n", false},
+		{"crlf-and-drop-final-eol", "a\r\nb\r\nc\r\n", "A\r\nb\r\nc\r\n", "a\r\nb\r\nc", "A\r\nb\r\nc", false},
+		{"add-final-lf-vs-first-line", "a\nb", "a\nb\n", "A\nb", "A\nb\n", false},
+		{"standalone-cr-not-line-split", "a\rb\nc\n", "a\rB\nc\n", "a\rb\nC\n", "a\rB\nC\n", false},
+		{"raw-nonutf8-disjoint", "\xff\xfe\nmid\n\x80\x81\n", "\xff\xfe!\nmid\n\x80\x81\n", "\xff\xfe\nmid\n\x80\x81?\n", "\xff\xfe!\nmid\n\x80\x81?\n", false},
+		{"eol-append-vs-drop-eol-conflict", "a\nb\n", "a\nb\nc\n", "a\nb", "", true},
+		{"crlf-vs-lf-conflict", "a\nb\n", "a\r\nb\n", "A\nb\n", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, swap := range []bool{false, true} {
+				left, right := tc.left, tc.right
+				if swap {
+					left, right = right, left
+				}
+				got, conflict, err := MergeText(context.Background(), []byte(tc.base), []byte(left), []byte(right), budget)
+				if err != nil {
+					t.Fatalf("swap=%v err=%v", swap, err)
+				}
+				if tc.conflict {
+					if got != nil || conflict == nil {
+						t.Fatalf("swap=%v expected conflict: got=%q conflict=%v", swap, got, conflict)
+					}
+					continue
+				}
+				if conflict != nil || string(got) != tc.want {
+					t.Fatalf("swap=%v got=%q conflict=%v want=%q", swap, got, conflict, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestThreeWayTextCancellationEveryPhase(t *testing.T) {
+	var baseBuf, leftBuf, rightBuf bytes.Buffer
+	for i := 0; i < 600; i++ {
+		line := fmt.Sprintf("line-%04d-0123456789abcdef0123456789abcdef0123456789abcdef\n", i)
+		baseBuf.WriteString(line)
+		switch i {
+		case 10:
+			leftBuf.WriteString("LEFT-EDIT-10\n")
+		case 580:
+			leftBuf.WriteString("LEFT-EDIT-580\n")
+		default:
+			leftBuf.WriteString(line)
+		}
+		if i == 250 {
+			rightBuf.WriteString("RIGHT-EDIT-250\n")
+		} else {
+			rightBuf.WriteString(line)
+		}
+	}
+	base, left, right := baseBuf.Bytes(), leftBuf.Bytes(), rightBuf.Bytes()
+	budget := ThreeWayTextBudget{Bytes: 256 << 10, Lines: 4096, Cells: 4000000, Hunks: 64}
+
+	probe := &textCancelContext{Context: context.Background(), cancel: func() {}}
+	out, conflict, err := MergeText(probe, base, left, right, budget)
+	if err != nil || conflict != nil || len(out) == 0 {
+		t.Fatalf("probe failed: len=%d conflict=%v err=%v", len(out), conflict, err)
+	}
+	if probe.calls < 1800 {
+		t.Fatalf("expected >=1800 checkpoints across split/diff/merge, got %d", probe.calls)
+	}
+	// Sweep early, mid, and late checkpoints deterministically (every step near boundaries, strided across split).
+	for point := 1; point <= probe.calls; point++ {
+		if point > 25 && point < probe.calls-25 && point%29 != 0 {
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		c := &textCancelContext{Context: ctx, cancel: cancel, cancelAt: point}
+		got, gotConflict, err := MergeText(c, base, left, right, budget)
+		cancel()
+		if !errors.Is(err, context.Canceled) || got != nil || gotConflict != nil {
+			t.Fatalf("checkpoint %d/%d: got len=%d conflict=%v err=%v", point, probe.calls, len(got), gotConflict, err)
+		}
+	}
+}
+
+func TestCanonicalTextMergeMidDecodeCancellationAndIndependence(t *testing.T) {
+	// >40 KiB payloads force DecodeBlob through multiple 32 KiB read chunks per side.
+	var baseBuf, leftBuf, rightBuf bytes.Buffer
+	for i := 0; i < 700; i++ {
+		line := fmt.Sprintf("rec-%04d-abcdefghijklmnopqrstuvwxyz0123456789abcdef0123456789\n", i)
+		baseBuf.WriteString(line)
+		if i == 5 {
+			leftBuf.WriteString("LEFT-5\n")
+		} else {
+			leftBuf.WriteString(line)
+		}
+		if i == 690 {
+			rightBuf.WriteString("RIGHT-690\n")
+		} else {
+			rightBuf.WriteString(line)
+		}
+	}
+	inputs := [3]string{baseBuf.String(), leftBuf.String(), rightBuf.String()}
+	ids, frames := canonicalMergeInputs(t, inputs)
+	budget := ThreeWayTextBudget{Bytes: 256 << 10, Lines: 4096, Cells: 4000000, Hunks: 64}
+
+	probe := &textCancelContext{Context: context.Background(), cancel: func() {}}
+	want, conflict, err := MergeCanonicalText(probe, ids, frames, budget)
+	if err != nil || conflict != nil || len(want) == 0 {
+		t.Fatalf("probe failed: len=%d conflict=%v err=%v", len(want), conflict, err)
+	}
+	// Sweep all early checkpoints (covers DecodeBlob chunks across base/left/right) and tail checkpoints.
+	for point := 1; point <= probe.calls; point++ {
+		if point > 20 && point < probe.calls-20 && point%37 != 0 {
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		c := &textCancelContext{Context: ctx, cancel: cancel, cancelAt: point}
+		got, gotConflict, err := MergeCanonicalText(c, ids, frames, budget)
+		cancel()
+		if !errors.Is(err, context.Canceled) || got != nil || gotConflict != nil {
+			t.Fatalf("checkpoint %d/%d: got len=%d conflict=%v err=%v", point, probe.calls, len(got), gotConflict, err)
+		}
+	}
+
+	// Post-return independence: mutating frames and output must not affect each other or later calls.
+	snapWant := append([]byte(nil), want...)
+	_, framesCopy := canonicalMergeInputs(t, inputs)
+	got, conflict, err := MergeCanonicalText(context.Background(), ids, framesCopy, budget)
+	if err != nil || conflict != nil || !bytes.Equal(got, snapWant) {
+		t.Fatalf("copy run mismatch: err=%v conflict=%v", err, conflict)
+	}
+	for i := range framesCopy {
+		for j := range framesCopy[i] {
+			framesCopy[i][j] ^= 0xff
+		}
+	}
+	if !bytes.Equal(got, snapWant) {
+		t.Fatal("mutating input frames altered returned output")
+	}
+	got[0] ^= 0xff
+	again, conflict, err := MergeCanonicalText(context.Background(), ids, frames, budget)
+	if err != nil || conflict != nil || !bytes.Equal(again, snapWant) {
+		t.Fatalf("mutating returned output affected later run: err=%v conflict=%v", err, conflict)
+	}
+}
+
+func TestTextMergeConcurrentReadOnly(t *testing.T) {
+	inputs := [3]string{"a\nb\nc\nd\n", "A\nb\nc\nd\n", "a\nb\nc\nD\n"}
+	want := []byte("A\nb\nc\nD\n")
+	ids, frames := canonicalMergeInputs(t, inputs)
+	conflictIDs, conflictFrames := canonicalMergeInputs(t, [3]string{"a\nb\n", "X\nb\n", "Y\nb\n"})
+	budget := ThreeWayTextBudget{1024, 64, 1024, 16}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 25; iter++ {
+				got, c, err := MergeCanonicalText(context.Background(), ids, frames, budget)
+				if err != nil || c != nil || !bytes.Equal(got, want) {
+					errs <- fmt.Errorf("merge mismatch: err=%v c=%v", err, c)
+					return
+				}
+				gotC, c2, err := MergeCanonicalText(context.Background(), conflictIDs, conflictFrames, budget)
+				if err != nil || gotC != nil || c2 == nil || *c2 != (TextConflict{0, 0}) {
+					errs <- fmt.Errorf("conflict mismatch: err=%v c=%v", err, c2)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
 }
