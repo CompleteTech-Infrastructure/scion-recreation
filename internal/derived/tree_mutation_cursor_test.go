@@ -1,0 +1,701 @@
+//go:build darwin || linux
+
+package derived_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"canopy.local/canopy/internal/derived"
+	"canopy.local/canopy/internal/model"
+	"canopy.local/canopy/internal/storage/metadata"
+	"canopy.local/canopy/internal/storage/treepages"
+)
+
+type mutAuth struct{ denied bool }
+
+func (a *mutAuth) Authorize(_ context.Context, _ derived.TreePageID, _ string) error {
+	if a.denied {
+		return errors.New("denied")
+	}
+	return nil
+}
+
+type spyMutStore struct {
+	get               func(context.Context, derived.TreePageID) ([]byte, error)
+	put               func(context.Context, derived.TreePageID, []byte) error
+	reads, writes     uint64
+	readBytes, wBytes uint64
+}
+
+func (s *spyMutStore) GetCandidate(ctx context.Context, id derived.TreePageID) ([]byte, error) {
+	s.reads++
+	b, err := s.get(ctx, id)
+	s.readBytes += uint64(len(b))
+	return b, err
+}
+
+func (s *spyMutStore) PutCandidate(ctx context.Context, id derived.TreePageID, frame []byte) error {
+	s.writes++
+	s.wBytes += uint64(len(frame))
+	return s.put(ctx, id, frame)
+}
+
+func mutLimits() derived.TreeMutationLimits {
+	return derived.TreeMutationLimits{
+		Actions:   100000,
+		Terminals: 50000,
+		PageBytes: 100000 * derived.MaxTreePageBytes,
+		MaxDepth:  65536,
+	}
+}
+
+func mutQuantum(actions uint64) derived.TreeMutationQuantum {
+	return derived.TreeMutationQuantum{
+		Actions:   actions,
+		Terminals: actions,
+		PageBytes: actions * derived.MaxTreePageBytes,
+	}
+}
+
+func mutBlob(t *testing.T, seed string) model.BlobID {
+	t.Helper()
+	tid, err := model.NewTypedID(model.BlobKind, sha256.Sum256([]byte(seed)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := model.NewBlobID(tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func mutPath(t *testing.T, raw []byte) model.Path {
+	t.Helper()
+	p, err := model.NewPath(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func mutOp(t *testing.T, raw []byte, tag model.OperationTag, blob *model.BlobID) model.Operation {
+	t.Helper()
+	op, err := model.NewOperation(mutPath(t, raw), tag, blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return op
+}
+
+func openMutStore(t *testing.T, dir string, auth treepages.Authority, frames map[derived.TreePageID][]byte) (*treepages.Staging, *treepages.MutationStore) {
+	t.Helper()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := treepages.OpenStaging(dir, treepages.Options{MaxStoredBytes: 16 << 20, MaxCandidates: 8192, MaxConcurrentOps: 2, RecoveryBatch: 128}, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	for i := 0; ; i++ {
+		done, err := s.RecoverTemps(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done {
+			break
+		}
+		if i == 100 {
+			t.Fatal("recovery did not complete")
+		}
+	}
+	ms, err := treepages.NewMutationStore(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, b := range frames {
+		if err := ms.PutCandidate(context.Background(), id, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s, ms
+}
+
+func runMutCursor(t *testing.T, root derived.TreePageID, store derived.TreeCandidateStore, op model.Operation, limits derived.TreeMutationLimits, q derived.TreeMutationQuantum) (derived.TreeMutationProgress, int) {
+	t.Helper()
+	c, err := derived.NewTreeMutationCursor(root, store, op, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prevTotal derived.TreeMutationUsage
+	for calls := 1; calls <= 20000; calls++ {
+		p, err := c.Advance(context.Background(), q)
+		if err != nil {
+			t.Fatalf("advance %d: %v (progress=%+v)", calls, err, p)
+		}
+		if p.Quantum.Actions() > q.Actions || p.Quantum.Terminals > q.Terminals || p.Quantum.PageBytes() > q.PageBytes {
+			t.Fatalf("quantum overrun: %+v > %+v", p.Quantum, q)
+		}
+		if p.Total.Actions() < prevTotal.Actions() || p.Total.PageBytes() < prevTotal.PageBytes() {
+			t.Fatalf("non-monotonic usage: %+v -> %+v", prevTotal, p.Total)
+		}
+		prevTotal = p.Total
+		if p.Completed {
+			if p.CandidateRoot.Validate() != nil {
+				t.Fatalf("completed with invalid root: %+v", p)
+			}
+			again, err := c.Advance(context.Background(), q)
+			if err != nil || !again.Completed || again.CandidateRoot != p.CandidateRoot || again.Quantum != (derived.TreeMutationUsage{}) {
+				t.Fatalf("post-completion mismatch: %+v err=%v", again, err)
+			}
+			return p, calls
+		}
+		if p.CandidateRoot != (derived.TreePageID{}) {
+			t.Fatalf("non-zero root while pending: %+v", p)
+		}
+	}
+	t.Fatal("mutation did not complete")
+	return derived.TreeMutationProgress{}, 0
+}
+
+func readStagedGraph(t *testing.T, store *treepages.MutationStore, root derived.TreePageID) map[derived.TreePageID][]byte {
+	t.Helper()
+	frames := make(map[derived.TreePageID][]byte)
+	queue := []derived.TreePageID{root}
+	for len(queue) > 0 {
+		id := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if _, ok := frames[id]; ok {
+			continue
+		}
+		b, err := store.GetCandidate(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames[id] = b
+		p, err := derived.DecodeUnlinkedTreePage(b, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Tag == 4 {
+			queue = append(queue, p.Directory)
+		}
+		for _, ch := range p.Children {
+			queue = append(queue, ch.ID)
+		}
+	}
+	return frames
+}
+
+func TestStoredTreeMutationMatchesOracleAndPreservesFrames(t *testing.T) {
+	emptyFrame, emptyRoot, err := derived.EncodeTreePageAt(derived.UnlinkedTreePage{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1 := mutBlob(t, "file-1")
+	b2 := mutBlob(t, "file-2")
+	bExec := mutBlob(t, "exec-1")
+	bSym := mutBlob(t, "sym-1")
+	rawNonUTF := []byte{0xff, 0x5c, 'A', '/', 0x01, 'e', 0xcc, 0x81}
+
+	type step struct {
+		path []byte
+		tag  model.OperationTag
+		blob *model.BlobID
+	}
+	history := []step{
+		{[]byte("abc"), model.SetRegular, &b1},
+		{[]byte("ax"), model.SetExecutable, &bExec},
+		{[]byte("a"), model.SetSymlink, &bSym},
+		{[]byte("ab"), model.SetRegular, &b2},
+		{rawNonUTF, model.SetRegular, &b1},
+		{[]byte("a"), model.Delete, nil},
+		{[]byte("a/sub/leaf"), model.SetRegular, &b2},
+		{[]byte("a/sub/leaf"), model.SetExecutable, &bExec},
+		{[]byte("a/sub/leaf"), model.SetExecutable, &bExec}, // identical terminal no-op
+		{[]byte("a/sub"), model.Delete, nil},                // delete directory no-op
+		{[]byte("absent/path"), model.Delete, nil},          // absent delete no-op
+		{[]byte("a/sub/leaf"), model.Delete, nil},           // prune empty directory and merge "a"+"b"
+		{[]byte("ax"), model.Delete, nil},
+		{[]byte("abc"), model.Delete, nil},
+		{rawNonUTF, model.Delete, nil},
+		{[]byte("ab"), model.Delete, nil}, // deletes last leaf -> empty root
+		{[]byte("ab"), model.Delete, nil}, // delete on empty root no-op
+	}
+
+	for _, qActions := range []uint64{1, 2, 4096} {
+		t.Run(fmt.Sprintf("quantum_%d", qActions), func(t *testing.T) {
+			dir := t.TempDir()
+			s, ms := openMutStore(t, dir, &mutAuth{}, map[derived.TreePageID][]byte{emptyRoot: emptyFrame})
+			spy := &spyMutStore{get: ms.GetCandidate, put: ms.PutCandidate}
+
+			oracleRoot := emptyRoot
+			oracleFrames := map[derived.TreePageID][]byte{emptyRoot: emptyFrame}
+			curRoot := emptyRoot
+			budget := derived.TreeRewriteBudget{Pages: 4096, ReadBytes: 4096 * derived.MaxTreePageBytes, WriteBytes: 4096 * derived.MaxTreePageBytes}
+
+			for i, st := range history {
+				op := mutOp(t, st.path, st.tag, st.blob)
+				// Snapshot existing file stats before mutation.
+				entriesBefore, err := os.ReadDir(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				inodes := make(map[string]os.FileInfo, len(entriesBefore))
+				for _, e := range entriesBefore {
+					if e.Name() == ".staging" {
+						continue
+					}
+					info, err := os.Stat(filepath.Join(dir, e.Name()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					inodes[e.Name()] = info
+				}
+
+				prevRoot := curRoot
+				writesBefore := spy.writes
+				p, _ := runMutCursor(t, curRoot, spy, op, mutLimits(), mutQuantum(qActions))
+				curRoot = p.CandidateRoot
+
+				var added map[derived.TreePageID][]byte
+				if st.tag == model.Delete {
+					oracleRoot, added, err = derived.DeleteTreeLeaf(context.Background(), oracleRoot, oracleFrames, op.Path(), budget)
+				} else {
+					oracleRoot, added, err = derived.SetTreeLeaf(context.Background(), oracleRoot, oracleFrames, op.Path(), byte(st.tag), *st.blob, budget)
+				}
+				if err != nil {
+					t.Fatalf("step %d oracle: %v", i, err)
+				}
+				for id, frame := range added {
+					oracleFrames[id] = frame
+				}
+				if curRoot != oracleRoot {
+					t.Fatalf("step %d root mismatch: got %x want %x", i, curRoot, oracleRoot)
+				}
+				if curRoot == prevRoot && spy.writes != writesBefore {
+					t.Fatalf("step %d no-op performed %d writes", i, spy.writes-writesBefore)
+				}
+				for name, before := range inodes {
+					after, err := os.Stat(filepath.Join(dir, name))
+					if err != nil || !os.SameFile(before, after) {
+						t.Fatalf("step %d modified existing frame %s", i, name)
+					}
+				}
+			}
+
+			// Reopen real Staging from disk and read back a fresh tree.
+			s2, ms2 := openMutStore(t, dir, &mutAuth{}, nil)
+			_ = s
+			_ = s2
+			p, _ := runMutCursor(t, curRoot, ms2, mutOp(t, []byte("reopened/exec"), model.SetExecutable, &bExec), mutLimits(), mutQuantum(1))
+			graph := readStagedGraph(t, ms2, p.CandidateRoot)
+			row, _, err := derived.LookupTreeLeaf(context.Background(), p.CandidateRoot, graph, mutPath(t, []byte("reopened/exec")), derived.TreeLookupBudget{Pages: 64, ReadBytes: 64 * derived.MaxTreePageBytes})
+			if err != nil || row.Tag() != model.SetExecutable {
+				t.Fatalf("reopen readback failed: row=%+v err=%v", row, err)
+			}
+		})
+	}
+}
+
+func TestStoredTreeMutationAnchorsAndExtremePathsTinyQuanta(t *testing.T) {
+	_, emptyRoot, _ := derived.EncodeTreePageAt(derived.UnlinkedTreePage{}, nil, nil)
+	b1 := mutBlob(t, "anchor-1")
+	b2 := mutBlob(t, "anchor-2")
+	emptyFrame, _, _ := derived.EncodeTreePageAt(derived.UnlinkedTreePage{}, nil, nil)
+
+	for _, length := range []int{255, 256, 511, 512, 65535} {
+		t.Run(fmt.Sprintf("comp_%d", length), func(t *testing.T) {
+			_, ms := openMutStore(t, t.TempDir(), &mutAuth{}, map[derived.TreePageID][]byte{emptyRoot: emptyFrame})
+			pLong := bytes.Repeat([]byte{'a'}, length)
+			// SET long anchored component over 1-action quanta.
+			res, calls := runMutCursor(t, emptyRoot, ms, mutOp(t, pLong, model.SetRegular, &b1), mutLimits(), mutQuantum(1))
+			if length == 65535 && calls < 250 {
+				t.Fatalf("expected multi-quantum suspension on 65535 path, got %d calls", calls)
+			}
+			// Split at anchor prefix (length-1 if > 1) and verify merge on delete.
+			pShort := bytes.Repeat([]byte{'a'}, length-1)
+			pShort[len(pShort)-1] = 'b'
+			res2, _ := runMutCursor(t, res.CandidateRoot, ms, mutOp(t, pShort, model.SetSymlink, &b2), mutLimits(), mutQuantum(1))
+			res3, _ := runMutCursor(t, res2.CandidateRoot, ms, mutOp(t, pShort, model.Delete, nil), mutLimits(), mutQuantum(1))
+			if res3.CandidateRoot != res.CandidateRoot {
+				t.Fatalf("delete merge did not restore exact anchored root: got %x want %x", res3.CandidateRoot, res.CandidateRoot)
+			}
+			graph := readStagedGraph(t, ms, res3.CandidateRoot)
+			if _, err := derived.CheckTreePageGraph(context.Background(), res3.CandidateRoot, graph, derived.TreeGraphBudget{Visits: 4096, PageBytes: 4096 * derived.MaxTreePageBytes, ContextBytes: 64 << 20}); err != nil {
+				t.Fatalf("graph check failed: %v", err)
+			}
+		})
+	}
+
+	t.Run("deep_1024_components", func(t *testing.T) {
+		_, ms := openMutStore(t, t.TempDir(), &mutAuth{}, map[derived.TreePageID][]byte{emptyRoot: emptyFrame})
+		deep := bytes.Repeat([]byte("d/"), 1023)
+		deep = append(deep, 'z')
+		res, calls := runMutCursor(t, emptyRoot, ms, mutOp(t, deep, model.SetRegular, &b1), mutLimits(), mutQuantum(3))
+		if calls < 300 {
+			t.Fatalf("expected many quanta for 1024-component path, got %d", calls)
+		}
+		res2, _ := runMutCursor(t, res.CandidateRoot, ms, mutOp(t, deep, model.Delete, nil), mutLimits(), mutQuantum(3))
+		if res2.CandidateRoot != emptyRoot {
+			t.Fatalf("deep delete did not prune to empty root")
+		}
+	})
+}
+
+func TestStoredTreeMutationSyntheticMillionLogicalDAGBoundedIO(t *testing.T) {
+	// Synthetic 16,387,064 logical-entry shared-page DAG over 4 physical frames
+	// (254^3 paths). Proves bounded point I/O only, NOT 16M physical entries or verified-scale.
+	bOld := mutBlob(t, "dag-old")
+	bNew := mutBlob(t, "dag-new")
+	leafB, leafID, err := derived.EncodeTreePageAt(derived.UnlinkedTreePage{Label: []byte{'z'}, Tag: 1, Blob: bOld}, nil, []byte{1, 1, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeFan := func(target derived.TreePageID, prefix []byte) (derived.TreePageID, []byte) {
+		p := derived.UnlinkedTreePage{}
+		for i := 1; i <= 255; i++ {
+			if i == '/' {
+				continue
+			}
+			p.Children = append(p.Children, derived.TreePageChild{Edge: byte(i), ID: target})
+		}
+		b, id, err := derived.EncodeTreePageAt(p, nil, prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id, b
+	}
+	brID, brB := makeFan(leafID, []byte{1, 1})
+	midID, midB := makeFan(brID, []byte{1})
+	topID, topB := makeFan(midID, nil)
+
+	dir := t.TempDir()
+	s, ms := openMutStore(t, dir, &mutAuth{}, map[derived.TreePageID][]byte{leafID: leafB, brID: brB, midID: midB, topID: topB})
+	spy := &spyMutStore{get: ms.GetCandidate, put: ms.PutCandidate}
+
+	targetPath := []byte{1, 2, 3, 'z'}
+	res, _ := runMutCursor(t, topID, spy, mutOp(t, targetPath, model.SetExecutable, &bNew), mutLimits(), mutQuantum(2))
+	if res.Total.Reads > 10 || res.Total.Writes > 4 || spy.reads != res.Total.Reads || spy.writes != res.Total.Writes {
+		t.Fatalf("unbounded point IO on 16M logical DAG: %+v spy=%d/%d", res.Total, spy.reads, spy.writes)
+	}
+
+	// Close, reopen from disk, verify mutated path and untouched sibling path.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, ms2 := openMutStore(t, dir, &mutAuth{}, nil)
+	verifyPath := func(root derived.TreePageID, raw []byte, wantTag model.OperationTag, wantBlob model.BlobID) {
+		cur := root
+		var pos int
+		for {
+			b, err := ms2.GetCandidate(context.Background(), cur)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := derived.DecodeTreePageAt(b, cur, nil, raw[:pos])
+			if err != nil {
+				t.Fatal(err)
+			}
+			pos += len(p.Label)
+			if pos == len(raw) {
+				if p.Tag != byte(wantTag) || p.Blob != wantBlob {
+					t.Fatalf("path %x got tag=%d blob=%v want %d/%v", raw, p.Tag, p.Blob, wantTag, wantBlob)
+				}
+				return
+			}
+			for _, ch := range p.Children {
+				if ch.Edge == raw[pos] {
+					cur = ch.ID
+					pos++
+					break
+				}
+			}
+		}
+	}
+	verifyPath(res.CandidateRoot, targetPath, model.SetExecutable, bNew)
+	verifyPath(res.CandidateRoot, []byte{2, 2, 3, 'z'}, model.SetRegular, bOld)
+	t.Logf("synthetic 16,387,064 logical-entry shared-page DAG (4 base physical frames): reads=%d writes=%d", res.Total.Reads, res.Total.Writes)
+}
+
+func TestStoredTreeMutationFailuresAreStickyAndZeroRoot(t *testing.T) {
+	b1 := mutBlob(t, "f1")
+	b2 := mutBlob(t, "f2")
+	fLeaf, idLeaf, _ := derived.EncodeTreePageAt(derived.UnlinkedTreePage{Label: []byte("b"), Tag: 1, Blob: b1}, []byte("a"), nil)
+	fRoot, idRoot, _ := derived.EncodeTreePageAt(derived.UnlinkedTreePage{Label: []byte("a"), Tag: 4, Directory: idLeaf}, nil, nil)
+	baseFrames := map[derived.TreePageID][]byte{idRoot: fRoot, idLeaf: fLeaf}
+
+	cases := []string{"missing", "corruptRead", "corruptOccupiedWrite", "denied", "cancel", "cancelOnWrite", "actionsLimit", "multiQuantumActionsLimit", "terminalsLimit", "bytesLimit", "multiQuantumBytesReserveLimit", "depthLimit", "oversized", "badContext", "fileAncestorConflict", "dirTargetConflict"}
+	for _, kind := range cases {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			auth := &mutAuth{}
+			_, ms := openMutStore(t, dir, auth, baseFrames)
+			spy := &spyMutStore{get: ms.GetCandidate, put: ms.PutCandidate}
+			limits := mutLimits()
+			op := mutOp(t, []byte("a/b"), model.SetRegular, &b2)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			wantErr := error(nil)
+
+			switch kind {
+			case "missing":
+				rawID, _ := idLeaf.MarshalBinary()
+				if err := os.Remove(filepath.Join(dir, "candidate-tree-v1-"+hex.EncodeToString(rawID))); err != nil {
+					t.Fatal(err)
+				}
+				wantErr = treepages.ErrNotFound
+			case "corruptRead":
+				rawID, _ := idLeaf.MarshalBinary()
+				name := filepath.Join(dir, "candidate-tree-v1-"+hex.EncodeToString(rawID))
+				_ = os.Chmod(name, 0600)
+				_ = os.WriteFile(name, []byte("torn"), 0400)
+				_ = os.Chmod(name, 0400)
+				wantErr = treepages.ErrCorruptData
+			case "corruptOccupiedWrite":
+				// Compute exact expected new leaf frame, then pre-corrupt its candidate file on disk.
+				_, expectLeafID, _ := derived.EncodeTreePageAt(derived.UnlinkedTreePage{Label: []byte("b"), Tag: 1, Blob: b2}, []byte("a"), nil)
+				rawID, _ := expectLeafID.MarshalBinary()
+				name := filepath.Join(dir, "candidate-tree-v1-"+hex.EncodeToString(rawID))
+				if err := os.WriteFile(name, make([]byte, 24), 0400); err != nil {
+					t.Fatal(err)
+				}
+				wantErr = treepages.ErrCorruptData
+			case "denied":
+				auth.denied = true
+				wantErr = treepages.ErrPermissionDenied
+			case "cancel":
+				cancel()
+				wantErr = context.Canceled
+			case "cancelOnWrite":
+				spy.put = func(ctx context.Context, id derived.TreePageID, frame []byte) error {
+					cancel()
+					return ms.PutCandidate(ctx, id, frame)
+				}
+				wantErr = context.Canceled
+			case "actionsLimit":
+				limits.Actions = 1
+				wantErr = metadata.ErrResourceExhausted
+			case "multiQuantumActionsLimit":
+				limits.Actions = 2
+				c, err := derived.NewTreeMutationCursor(idRoot, spy, op, limits)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p, err := c.Advance(ctx, mutQuantum(1))
+				if err != nil || p.Completed {
+					t.Fatalf("first quantum failed: %+v err=%v", p, err)
+				}
+				p, err = c.Advance(ctx, mutQuantum(1))
+				if !errors.Is(err, metadata.ErrResourceExhausted) || p.Completed || p.CandidateRoot != (derived.TreePageID{}) {
+					t.Fatalf("multiQuantumActionsLimit got %+v err=%v", p, err)
+				}
+				if p2, err2 := c.Advance(context.Background(), mutQuantum(1)); err2 != err || p2.Completed || p2.CandidateRoot != (derived.TreePageID{}) {
+					t.Fatalf("multiQuantumActionsLimit not sticky: %+v err=%v", p2, err2)
+				}
+				return
+			case "terminalsLimit":
+				limits.Terminals = 1
+				wantErr = metadata.ErrResourceExhausted
+			case "bytesLimit":
+				limits.PageBytes = derived.MaxTreePageBytes
+				wantErr = metadata.ErrResourceExhausted
+			case "multiQuantumBytesReserveLimit":
+				limits.PageBytes = uint64(len(fRoot)) + 2*uint64(len(fLeaf)) + derived.MaxTreePageBytes - 1
+				c, err := derived.NewTreeMutationCursor(idRoot, spy, op, limits)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for step := 0; step < 2; step++ {
+					p, err := c.Advance(ctx, mutQuantum(1))
+					if err != nil || p.Completed {
+						t.Fatalf("quantum %d failed: %+v err=%v", step, p, err)
+					}
+				}
+				p, err := c.Advance(ctx, mutQuantum(1))
+				if !errors.Is(err, metadata.ErrResourceExhausted) || p.Completed || p.CandidateRoot != (derived.TreePageID{}) {
+					t.Fatalf("multiQuantumBytesReserveLimit got %+v err=%v", p, err)
+				}
+				if p2, err2 := c.Advance(context.Background(), mutQuantum(1)); err2 != err || p2.Completed || p2.CandidateRoot != (derived.TreePageID{}) {
+					t.Fatalf("multiQuantumBytesReserveLimit not sticky: %+v err=%v", p2, err2)
+				}
+				return
+			case "depthLimit":
+				limits.MaxDepth = 1
+				wantErr = metadata.ErrResourceExhausted
+			case "oversized":
+				spy.get = func(context.Context, derived.TreePageID) ([]byte, error) {
+					return make([]byte, derived.MaxTreePageBytes+1), nil
+				}
+				wantErr = derived.ErrTreePage
+			case "badContext":
+				// Valid page at d=0, invalid at d=2 due to 254-byte label.
+				badF, badID, _ := derived.EncodeTreePageAt(derived.UnlinkedTreePage{Label: bytes.Repeat([]byte{'z'}, 254), Tag: 1, Blob: b1}, nil, nil)
+				topF, topID, _ := derived.EncodeTreePageAt(derived.UnlinkedTreePage{Label: []byte("x"), Children: []derived.TreePageChild{{Edge: 'y', ID: badID}, {Edge: 'z', ID: badID}}}, nil, nil)
+				_ = ms.PutCandidate(context.Background(), badID, badF)
+				_ = ms.PutCandidate(context.Background(), topID, topF)
+				c, err := derived.NewTreeMutationCursor(topID, spy, mutOp(t, append([]byte("xy"), bytes.Repeat([]byte{'z'}, 254)...), model.SetRegular, &b2), limits)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p, err := c.Advance(ctx, mutQuantum(10))
+				if !errors.Is(err, derived.ErrTreePage) || p.Completed || p.CandidateRoot != (derived.TreePageID{}) {
+					t.Fatalf("badContext got %+v err=%v", p, err)
+				}
+				return
+			case "fileAncestorConflict":
+				op = mutOp(t, []byte("a/b/c"), model.SetRegular, &b2)
+				wantErr = metadata.ErrConflict
+			case "dirTargetConflict":
+				op = mutOp(t, []byte("a"), model.SetRegular, &b2)
+				wantErr = metadata.ErrConflict
+			}
+
+			c, err := derived.NewTreeMutationCursor(idRoot, spy, op, limits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := c.Advance(ctx, mutQuantum(10))
+			if !errors.Is(err, wantErr) || p.Completed || p.CandidateRoot != (derived.TreePageID{}) {
+				t.Fatalf("got p=%+v err=%v want %v", p, err, wantErr)
+			}
+			reads, writes := spy.reads, spy.writes
+			p2, err2 := c.Advance(context.Background(), mutQuantum(10))
+			if err2 != err || p2.Completed || p2.CandidateRoot != (derived.TreePageID{}) || spy.reads != reads || spy.writes != writes {
+				t.Fatalf("sticky failure violated: %+v err=%v vs %v", p2, err2, err)
+			}
+		})
+	}
+}
+
+func TestStoredTreeMutationConfigConcurrencyAndValidationBeforeIO(t *testing.T) {
+	b1 := mutBlob(t, "c1")
+	fEmpty, idEmpty, _ := derived.EncodeTreePageAt(derived.UnlinkedTreePage{}, nil, nil)
+	if _, err := treepages.NewMutationStore(nil); !errors.Is(err, treepages.ErrInvalidArgument) {
+		t.Fatal(err)
+	}
+	var nilMS *treepages.MutationStore
+	if _, err := nilMS.GetCandidate(context.Background(), idEmpty); !errors.Is(err, treepages.ErrInvalidArgument) {
+		t.Fatal(err)
+	}
+	if err := nilMS.PutCandidate(context.Background(), idEmpty, fEmpty); !errors.Is(err, treepages.ErrInvalidArgument) {
+		t.Fatal(err)
+	}
+	_, msValid := openMutStore(t, t.TempDir(), &mutAuth{}, nil)
+	if cid, err := msValid.StageCandidate(context.Background(), idEmpty, fEmpty); err != nil || cid.PageID() != idEmpty {
+		t.Fatalf("StageCandidate: %+v err=%v", cid, err)
+	}
+
+	var zero derived.TreeMutationCursor
+	if p, err := zero.Advance(context.Background(), mutQuantum(1)); !errors.Is(err, metadata.ErrInvalidArgument) || p.Completed || p.CandidateRoot != (derived.TreePageID{}) {
+		t.Fatal(p, err)
+	}
+
+	called := false
+	spy := &spyMutStore{
+		get: func(context.Context, derived.TreePageID) ([]byte, error) { called = true; return fEmpty, nil },
+		put: func(context.Context, derived.TreePageID, []byte) error { called = true; return nil },
+	}
+	var typedNil *spyMutStore
+	validOp := mutOp(t, []byte("x"), model.SetRegular, &b1)
+	for _, store := range []derived.TreeCandidateStore{nil, typedNil} {
+		if _, err := derived.NewTreeMutationCursor(idEmpty, store, validOp, mutLimits()); !errors.Is(err, metadata.ErrInvalidArgument) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := derived.NewTreeMutationCursor(derived.TreePageID{}, spy, validOp, mutLimits()); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatal(err)
+	}
+	if _, err := derived.NewTreeMutationCursor(idEmpty, spy, model.Operation{}, mutLimits()); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatal(err)
+	}
+	for _, mod := range []func(*derived.TreeMutationLimits){
+		func(l *derived.TreeMutationLimits) { l.Actions = 0 },
+		func(l *derived.TreeMutationLimits) { l.Terminals = 0 },
+		func(l *derived.TreeMutationLimits) { l.PageBytes = 1 },
+		func(l *derived.TreeMutationLimits) { l.MaxDepth = 0 },
+		func(l *derived.TreeMutationLimits) { l.MaxDepth = 65537 },
+	} {
+		l := mutLimits()
+		mod(&l)
+		if _, err := derived.NewTreeMutationCursor(idEmpty, spy, validOp, l); !errors.Is(err, metadata.ErrInvalidArgument) {
+			t.Fatal(err)
+		}
+	}
+	if called {
+		t.Fatal("constructor performed store I/O on invalid inputs")
+	}
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	blocking := &spyMutStore{
+		get: func(ctx context.Context, _ derived.TreePageID) ([]byte, error) {
+			close(entered)
+			select {
+			case <-release:
+				return fEmpty, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+		put: func(context.Context, derived.TreePageID, []byte) error { return nil },
+	}
+	c, err := derived.NewTreeMutationCursor(idEmpty, blocking, validOp, mutLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	badQ := mutQuantum(1)
+	badQ.Actions = 4097
+	if _, err := c.Advance(context.Background(), badQ); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		p, err := c.Advance(ctx, mutQuantum(1))
+		if p.Completed || p.CandidateRoot != (derived.TreePageID{}) {
+			done <- errors.New("canceled call completed")
+			return
+		}
+		done <- err
+	}()
+	<-entered
+	if p, err := c.Advance(context.Background(), mutQuantum(1)); !errors.Is(err, derived.ErrTreeMutationBusy) || p.Completed {
+		t.Fatal(p, err)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	close(release)
+
+	// Post-completion cancellation must fail and remain sticky on live context.
+	_, msDone := openMutStore(t, t.TempDir(), &mutAuth{}, map[derived.TreePageID][]byte{idEmpty: fEmpty})
+	cDone, err := derived.NewTreeMutationCursor(idEmpty, msDone, validOp, mutLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pDone, err := cDone.Advance(context.Background(), mutQuantum(10))
+	if err != nil || !pDone.Completed || pDone.CandidateRoot == (derived.TreePageID{}) {
+		t.Fatalf("expected completion: %+v err=%v", pDone, err)
+	}
+	cCanceled, cancelDone := context.WithCancel(context.Background())
+	cancelDone()
+	pPost, err := cDone.Advance(cCanceled, mutQuantum(10))
+	if !errors.Is(err, context.Canceled) || pPost.Completed || pPost.CandidateRoot != (derived.TreePageID{}) {
+		t.Fatalf("post-completion cancel ignored: %+v err=%v", pPost, err)
+	}
+	pLive, err2 := cDone.Advance(context.Background(), mutQuantum(10))
+	if err2 != err || pLive.Completed || pLive.CandidateRoot != (derived.TreePageID{}) {
+		t.Fatalf("post-completion cancel not sticky: %+v err=%v", pLive, err2)
+	}
+}
