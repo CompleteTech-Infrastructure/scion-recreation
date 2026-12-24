@@ -334,6 +334,17 @@ func TestStoredTreeCursorCumulativeAndReservationBoundaries(t *testing.T) {
 	if !errors.Is(e, metadata.ErrResourceExhausted) || pb.TopologyDone || rb.reads != 1 {
 		t.Fatalf("cumulative bytes boundary did not reject before 2nd read: p=%+v err=%v reads=%d", pb, e, rb.reads)
 	}
+	limBytesExact := cursorLimits()
+	limBytesExact.PageBytes = derived.MaxTreePageBytes + firstFrameLen
+	rbe := &cursorReader{get: s.GetCandidate}
+	cbe, e := derived.NewTreeWalkCursor(root, rbe, limBytesExact)
+	if e != nil {
+		t.Fatal(e)
+	}
+	pbe, e := cbe.Advance(context.Background(), cursorQuantum())
+	if !errors.Is(e, metadata.ErrResourceExhausted) || pbe.TopologyDone || pbe.Total.Fetches != 2 || rbe.reads != 2 {
+		t.Fatalf("exact cumulative bytes boundary failed: p=%+v err=%v reads=%d", pbe, e, rbe.reads)
+	}
 
 	// Multi-quantum cumulative PageBytes exhaustion across >= 2 quanta:
 	// Quantum 1 (Fetches=1) succeeds pending; Quantum 2 reads frame 2 then hits PageBytes limit before frame 3.
@@ -400,8 +411,60 @@ func TestStoredTreeCursorCumulativeAndReservationBoundaries(t *testing.T) {
 		t.Fatalf("cumulative terminals quantum 2: p=%+v err=%v", pt2, e)
 	}
 	pt3, e := ct.Advance(context.Background(), cursorQuantum())
-	if !errors.Is(e, metadata.ErrResourceExhausted) || pt3.TopologyDone || pt3.Total.Terminals != 2 {
-		t.Fatalf("cumulative terminals quantum 3: p=%+v err=%v", pt3, e)
+	if !errors.Is(e, metadata.ErrResourceExhausted) || pt3.TopologyDone || pt3.Total.Terminals != 2 || pt3.Total.Fetches != 5 || rt.reads != 5 {
+		t.Fatalf("cumulative terminals quantum 3: p=%+v err=%v reads=%d", pt3, e, rt.reads)
+	}
+}
+
+// A shared frame staged in treepages.Staging must still be context-validated
+// on every occurrence after quantum resumes: valid as directory target of a
+// Tag-4 page labeled "a" (offset 0), invalid as "b" continuation (prefix "ab").
+func TestStoredTreeCursorValidatesSharedFrameContextAcrossQuanta(t *testing.T) {
+	tid, _ := model.NewTypedID(model.BlobKind, sha256.Sum256([]byte("shared-context-mismatch")))
+	blob, _ := model.NewBlobID(tid)
+	termID, termFrame := cursorEncode(t, derived.UnlinkedTreePage{
+		Label: bytes.Repeat([]byte{'z'}, 254),
+		Tag:   1,
+		Blob:  blob,
+	}, nil)
+	root, rootFrame := cursorEncode(t, derived.UnlinkedTreePage{
+		Label:     []byte("a"),
+		Tag:       4,
+		Directory: termID,
+		Children:  []derived.TreePageChild{{Edge: 'b', ID: termID}},
+	}, nil)
+	frames := map[derived.TreePageID][]byte{
+		root:   rootFrame,
+		termID: termFrame,
+	}
+	s, _ := cursorStore(t, &cursorAuthority{}, frames)
+	r := &cursorReader{get: s.GetCandidate}
+	c, e := derived.NewTreeWalkCursor(root, r, cursorLimits())
+	if e != nil {
+		t.Fatal(e)
+	}
+	q1 := cursorQuantum()
+	q1.Fetches = 1
+
+	p1, e := c.Advance(context.Background(), q1)
+	if e != nil || p1.TopologyDone || p1.Total.Terminals != 1 || r.reads != 1 {
+		t.Fatalf("quantum 1 (enter Tag-4 a): p=%+v err=%v reads=%d", p1, e, r.reads)
+	}
+	p2, e := c.Advance(context.Background(), q1)
+	if e != nil || p2.TopologyDone || p2.Total.Terminals != 2 || r.reads != 2 {
+		t.Fatalf("quantum 2 (accept shared frame under dir a/): p=%+v err=%v reads=%d", p2, e, r.reads)
+	}
+	p3, e := c.Advance(context.Background(), q1)
+	if e != nil || p3.TopologyDone || r.reads != 3 {
+		t.Fatalf("quantum 3 (re-enter root before b continuation): p=%+v err=%v reads=%d", p3, e, r.reads)
+	}
+	p4, e := c.Advance(context.Background(), q1)
+	if !errors.Is(e, derived.ErrTreePage) || p4.TopologyDone || r.reads != 4 {
+		t.Fatalf("quantum 4 (reject shared frame at prefix ab): p=%+v err=%v reads=%d", p4, e, r.reads)
+	}
+	p5, e2 := c.Advance(context.Background(), cursorQuantum())
+	if !errors.Is(e2, derived.ErrTreePage) || e2 != e || p5.TopologyDone || r.reads != 4 {
+		t.Fatalf("sticky retry resumed after shared context failure: p=%+v err=%v reads=%d", p5, e2, r.reads)
 	}
 }
 func TestStoredTreeCursorEmptyDirectoryAndLongPaths(t *testing.T) {
@@ -506,13 +569,12 @@ func TestStoredTreeCursorFailuresAreStickyAndNeverComplete(t *testing.T) {
 					t.Fatal(e)
 				}
 			case "badDigest":
-				for id, b := range frames {
-					if id != root {
-						wrong := append([]byte(nil), b...)
-						r.get = func(context.Context, derived.TreePageID) ([]byte, error) { return wrong, nil }
-						break
-					}
+				rp, err := derived.DecodeUnlinkedTreePage(frames[root], root)
+				if err != nil {
+					t.Fatal(err)
 				}
+				wrong := append([]byte(nil), frames[rp.Children[0].ID]...)
+				r.get = func(context.Context, derived.TreePageID) ([]byte, error) { return wrong, nil }
 			case "badSyntax":
 				r.get = func(context.Context, derived.TreePageID) ([]byte, error) { return []byte("malformed-frame"), nil }
 			case "denied":
@@ -556,6 +618,9 @@ func TestStoredTreeCursorFailuresAreStickyAndNeverComplete(t *testing.T) {
 			p, e := c.Advance(ctx, cursorQuantum())
 			if !errors.Is(e, tc.want) || p.TopologyDone {
 				t.Fatalf("got p=%+v err=%v; want %v", p, e, tc.want)
+			}
+			if (tc.kind == "badDigest" || tc.kind == "badSyntax") && r.reads != 1 {
+				t.Fatalf("%s expected exactly 1 read before rejection, got %d", tc.kind, r.reads)
 			}
 			reads := r.reads
 			p, e2 := c.Advance(context.Background(), cursorQuantum())
