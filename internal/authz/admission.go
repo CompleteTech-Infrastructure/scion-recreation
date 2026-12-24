@@ -117,6 +117,8 @@ type admissionReservation struct {
 	requestCopied         bool
 	uploadFrame           uint64
 	session               *admissionSession
+	verifier              *SessionVerifier
+	verified              *VerifiedSession
 }
 
 // Copies share one request reservation. Release is idempotent, including
@@ -166,6 +168,31 @@ const (
 	AdmissionResponse
 )
 
+// RequestBound returns the configured uncompressed byte ceiling for kind.
+func (a *Admission) RequestBound(kind AdmissionRequestKind) (uint64, error) {
+	if a == nil {
+		return 0, ErrAdmissionInvalid
+	}
+	switch kind {
+	case AdmissionReadRequest, AdmissionBeginRequest:
+		return a.limits.Bounds[AdmissionReadRequestBytes], nil
+	case AdmissionUploadRequest:
+		return a.limits.Bounds[AdmissionUploadRequestBytes], nil
+	case AdmissionResponse:
+		return a.limits.Bounds[AdmissionResponseBytes], nil
+	default:
+		return 0, ErrAdmissionInvalid
+	}
+}
+
+// DepthBound returns the configured protobuf nesting depth ceiling.
+func (a *Admission) DepthBound() (uint64, error) {
+	if a == nil {
+		return 0, ErrAdmissionInvalid
+	}
+	return a.limits.Bounds[AdmissionDepth], nil
+}
+
 // bytes excludes the exactly five transport framing bytes. Message compression
 // is forbidden; actual streaming wire bytes must be checked as well as lengths.
 func (a *Admission) CheckRequest(kind AdmissionRequestKind, bytes, depth uint64, compressed bool) error {
@@ -198,12 +225,92 @@ func admissionPrincipalValid(p PrincipalID) bool {
 	return false
 }
 
+func (v *SessionVerifier) sessionValidNow(ctx context.Context, c SessionClaims) bool {
+	if v == nil || v.now == nil || ctx == nil || ctx.Err() != nil {
+		return false
+	}
+	now, err := v.now()
+	if err != nil || now.IsZero() || ctx.Err() != nil {
+		return false
+	}
+	u := now.Unix()
+	return u >= c.NotBeforeUnix && u < c.ExpiresAtUnix
+}
+
+// AcquireSession authenticates credential and session proof via verifier and
+// acquires a per-principal admission permit bound to that VerifiedSession.
+func (a *Admission) AcquireSession(ctx context.Context, verifier *SessionVerifier, credential *IdentityCredential, proof *SessionProof) (*AdmissionPermit, VerifiedSession, error) {
+	if a == nil {
+		return nil, VerifiedSession{}, ErrAdmissionInvalid
+	}
+	vs, err := verifier.VerifySession(ctx, credential, proof)
+	if err != nil {
+		return nil, VerifiedSession{}, err
+	}
+	p, err := a.acquireVerified(ctx, verifier, vs)
+	if err != nil {
+		return nil, VerifiedSession{}, err
+	}
+	return p, vs, nil
+}
+
+// AcquireWithVerifiedSession acquires a per-principal admission permit for a
+// session previously produced by verifier, rechecking verifier provenance and
+// current validity before and after queueing.
+func (a *Admission) AcquireWithVerifiedSession(ctx context.Context, verifier *SessionVerifier, vs VerifiedSession) (*AdmissionPermit, error) {
+	if a == nil {
+		return nil, ErrAdmissionInvalid
+	}
+	if ctx == nil {
+		return nil, ErrUnauthenticated
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if verifier == nil || !verifier.Owns(vs) || !verifier.sessionValidNow(ctx, vs.Claims()) {
+		return nil, ErrUnauthenticated
+	}
+	return a.acquireVerified(ctx, verifier, vs)
+}
+
+func (a *Admission) acquireVerified(ctx context.Context, verifier *SessionVerifier, vs VerifiedSession) (*AdmissionPermit, error) {
+	copyVS := vs
+	return a.acquire(ctx, vs.Claims().Principal, nil, verifier, &copyVS)
+}
+
+// VerifiedSession returns the authenticated session bound to this permit, if any.
+func (p *AdmissionPermit) VerifiedSession() (VerifiedSession, bool) {
+	if p == nil || p.state == nil || p.state.verified == nil {
+		return VerifiedSession{}, false
+	}
+	return *p.state.verified, true
+}
+
+func (p *AdmissionPermit) sessionValid(ctx context.Context) error {
+	if p == nil || p.state == nil {
+		return ErrAdmissionReleased
+	}
+	s := p.state
+	a := s.owner
+	a.mu.Lock()
+	closed := s.closed || (s.session != nil && s.session.ledger.closed)
+	v, vs := s.verifier, s.verified
+	a.mu.Unlock()
+	if closed {
+		return ErrAdmissionReleased
+	}
+	if v != nil && vs != nil && !v.sessionValidNow(ctx, vs.Claims()) {
+		return ErrUnauthenticated
+	}
+	return nil
+}
+
 // Acquire receives an already authenticated identity. It grants no repository
 // rights. No goroutine is spawned; rejected callers create no retained state.
 func (a *Admission) Acquire(ctx context.Context, principal PrincipalID) (*AdmissionPermit, error) {
-	return a.acquire(ctx, principal, nil)
+	return a.acquire(ctx, principal, nil, nil, nil)
 }
-func (a *Admission) acquire(ctx context.Context, principal PrincipalID, session *admissionSession) (*AdmissionPermit, error) {
+func (a *Admission) acquire(ctx context.Context, principal PrincipalID, session *admissionSession, verifier *SessionVerifier, verified *VerifiedSession) (*AdmissionPermit, error) {
 	if a == nil || ctx == nil || !admissionPrincipalValid(principal) {
 		return nil, ErrAdmissionInvalid
 	}
@@ -227,8 +334,12 @@ func (a *Admission) acquire(ctx context.Context, principal PrincipalID, session 
 		return nil, ErrAdmissionLimit
 	}
 	if a.active < a.limits.InFlight && a.principals[principal] < a.limits.PerPrincipal && (session == nil || session.active == 0) {
-		p := a.admissionGrant(principal, session)
+		p := a.admissionGrant(principal, session, verifier, verified)
 		a.mu.Unlock()
+		if p != nil && verifier != nil && verified != nil && !verifier.sessionValidNow(ctx, verified.Claims()) {
+			p.Release()
+			return nil, ErrUnauthenticated
+		}
 		return p, nil
 	}
 	if uint64(len(a.queue)) >= a.limits.Waiters || count >= a.limits.PerPrincipalWaiters {
@@ -258,16 +369,25 @@ func (a *Admission) acquire(ctx context.Context, principal PrincipalID, session 
 		return nil, err
 	}
 	p := w.permit
+	err := w.err
+	if p != nil && verifier != nil && verified != nil {
+		p.state.verifier = verifier
+		p.state.verified = verified
+	}
 	a.mu.Unlock()
-	return p, w.err
+	if p != nil && err == nil && verifier != nil && verified != nil && !verifier.sessionValidNow(ctx, verified.Claims()) {
+		p.Release()
+		return nil, ErrUnauthenticated
+	}
+	return p, err
 }
-func (a *Admission) admissionGrant(p PrincipalID, session *admissionSession) *AdmissionPermit {
+func (a *Admission) admissionGrant(p PrincipalID, session *admissionSession, verifier *SessionVerifier, verified *VerifiedSession) *AdmissionPermit {
 	a.active++
 	a.principals[p]++
 	if session != nil {
 		session.active++
 	}
-	return &AdmissionPermit{&admissionReservation{owner: a, principal: p, held: true, session: session}}
+	return &AdmissionPermit{&admissionReservation{owner: a, principal: p, held: true, session: session, verifier: verifier, verified: verified}}
 }
 func (a *Admission) admissionRemove(i int) {
 	copy(a.queue[i:], a.queue[i+1:])
@@ -324,7 +444,7 @@ func (a *Admission) admissionDrain() {
 				i++
 				continue
 			}
-			w.permit = a.admissionGrant(w.principal, w.session)
+			w.permit = a.admissionGrant(w.principal, w.session, nil, nil)
 		}
 		a.admissionRemove(i)
 		close(w.ready)
@@ -337,8 +457,8 @@ func (a *Admission) admissionDrain() {
 // request slots; this is an additional admission cap, not a protocol maximum.
 // On failure no ledger/cost is retained. No existing request costs are moved.
 func (p *AdmissionPermit) RetainSession(cost AdmissionCost) (*AdmissionSession, error) {
-	if p == nil || p.state == nil {
-		return nil, ErrAdmissionReleased
+	if err := p.sessionValid(context.Background()); err != nil {
+		return nil, err
 	}
 	s := p.state
 	a := s.owner
@@ -353,7 +473,7 @@ func (p *AdmissionPermit) RetainSession(cost AdmissionCost) (*AdmissionSession, 
 	if a.sessions >= a.limits.InFlight+a.limits.Waiters {
 		return nil, ErrAdmissionLimit
 	}
-	session := &admissionSession{ledger: admissionReservation{owner: a, principal: s.principal, held: true}, active: 1}
+	session := &admissionSession{ledger: admissionReservation{owner: a, principal: s.principal, held: true, verifier: s.verifier, verified: s.verified}, active: 1}
 	cost[AdmissionRetainedSessions] = 1
 	if err := a.admissionReserve(&session.ledger, cost); err != nil {
 		return nil, err
@@ -371,7 +491,13 @@ func (session *AdmissionSession) Acquire(ctx context.Context) (*AdmissionPermit,
 		return nil, ErrAdmissionReleased
 	}
 	s := session.state
-	return s.ledger.owner.acquire(ctx, s.ledger.principal, s)
+	if s.ledger.verifier != nil && s.ledger.verified != nil && !s.ledger.verifier.sessionValidNow(ctx, s.ledger.verified.Claims()) {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrUnauthenticated
+	}
+	return s.ledger.owner.acquire(ctx, s.ledger.principal, s, s.ledger.verifier, s.ledger.verified)
 }
 
 // Release closes a session, wakes its queued calls, and rejects future work.
@@ -394,8 +520,8 @@ func (session *AdmissionSession) Release() {
 // Unlike Reserve (per request), these credits survive release/retry/reissue.
 // Staging and retained-session counts also aggregate across this principal.
 func (p *AdmissionPermit) ReserveSession(cost AdmissionCost) error {
-	if p == nil || p.state == nil {
-		return ErrAdmissionReleased
+	if err := p.sessionValid(context.Background()); err != nil {
+		return err
 	}
 	s := p.state
 	a := s.owner
@@ -434,8 +560,8 @@ func (a *Admission) Stats() AdmissionStats {
 // Reserve is all-or-nothing, with checked subtraction before any addition. A
 // failed reservation changes nothing. Costs are consumed, never refunded here.
 func (p *AdmissionPermit) Reserve(cost AdmissionCost) error {
-	if p == nil || p.state == nil {
-		return ErrAdmissionReleased
+	if err := p.sessionValid(context.Background()); err != nil {
+		return err
 	}
 	s := p.state
 	a := s.owner
@@ -471,8 +597,8 @@ func (a *Admission) admissionReserve(s *admissionReservation, cost AdmissionCost
 
 // ReserveReadStream preserves mandatory terminals/final even when no object fits.
 func (p *AdmissionPermit) ReserveReadStream() error {
-	if p == nil || p.state == nil {
-		return ErrAdmissionReleased
+	if err := p.sessionValid(context.Background()); err != nil {
+		return err
 	}
 	s := p.state
 	a := s.owner
@@ -491,8 +617,8 @@ func (p *AdmissionPermit) ReserveReadStream() error {
 	return nil
 }
 func (p *AdmissionPermit) ReserveReadObject(encoded, chunk uint64) error {
-	if p == nil || p.state == nil {
-		return ErrAdmissionReleased
+	if err := p.sessionValid(context.Background()); err != nil {
+		return err
 	}
 	a := p.state.owner
 	if chunk == 0 || encoded == 0 {
@@ -557,8 +683,8 @@ func (p *AdmissionPermit) ReserveRange(chunks, chunk uint64) error {
 // reserve session work/staging with RetainSession/ReserveSession. The frame
 // binding and ingress/attempt costs survive retries and failed reservations.
 func (p *AdmissionPermit) ReserveUploadChunk(frame, bytes uint64) error {
-	if p == nil || p.state == nil {
-		return ErrAdmissionReleased
+	if err := p.sessionValid(context.Background()); err != nil {
+		return err
 	}
 	s := p.state
 	a := s.owner
@@ -670,6 +796,9 @@ func (p *AdmissionPermit) CopyObject(ctx context.Context, dst io.Writer, src io.
 	if err = ctx.Err(); err != nil {
 		return 0, err
 	}
+	if err = p.sessionValid(ctx); err != nil {
+		return 0, err
+	}
 	frame, err := a.admissionObject(spec)
 	if err != nil {
 		return 0, err
@@ -767,6 +896,9 @@ func (p *AdmissionPermit) CopyRequest(ctx context.Context, dst io.Writer, src io
 		return 0, ErrAdmissionInvalid
 	}
 	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := p.sessionValid(ctx); err != nil {
 		return 0, err
 	}
 	if err := p.state.owner.CheckRequest(kind, bytes, depth, compressed); err != nil {

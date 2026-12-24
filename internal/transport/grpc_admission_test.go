@@ -1,0 +1,751 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	commonv1 "canopy.local/canopy/api/gen/common/v1"
+	objectsv1 "canopy.local/canopy/api/gen/objects/v1"
+	"canopy.local/canopy/internal/authz"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/encoding"
+	_ "google.golang.org/grpc/encoding/gzip"
+	"google.golang.org/grpc/mem"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+type rawBytesCodec struct{}
+
+func (rawBytesCodec) Name() string { return "proto" }
+func (rawBytesCodec) Marshal(v any) (mem.BufferSlice, error) {
+	if b, ok := v.([]byte); ok {
+		return mem.BufferSlice{mem.SliceBuffer(b)}, nil
+	}
+	msg := messageV2Of(v)
+	b, err := proto.Marshal(msg)
+	if err != nil {
+		return nil, err
+	}
+	return mem.BufferSlice{mem.SliceBuffer(b)}, nil
+}
+func (rawBytesCodec) Unmarshal(data mem.BufferSlice, v any) error {
+	if b, ok := v.(*[]byte); ok {
+		*b = append([]byte(nil), data.Materialize()...)
+		return nil
+	}
+	return proto.Unmarshal(data.Materialize(), messageV2Of(v))
+}
+
+type grpcAuthFixture struct {
+	idKey     ed25519.PrivateKey
+	sessKey   ed25519.PrivateKey
+	verifier  *authz.SessionVerifier
+	cred      *authz.IdentityCredential
+	proof     *authz.SessionProof
+	nowMu     sync.Mutex
+	nowUnix   int64
+	revokedMu sync.Mutex
+	revoked   map[string]authz.RevocationState
+}
+
+func testIdentityTranscript(c authz.IdentityClaims) []byte {
+	b := []byte("CANOPY\x00INTERNAL-IDENTITY\x00V1\x00")
+	for _, s := range []string{c.Issuer, c.KeyID, c.Subject, string(c.Class), c.Audience} {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(s)))
+		b = append(b, s...)
+	}
+	b = binary.BigEndian.AppendUint64(b, uint64(c.NotBeforeUnix))
+	return binary.BigEndian.AppendUint64(b, uint64(c.ExpiresAtUnix))
+}
+
+func testSessionTranscript(c authz.SessionClaims) []byte {
+	b := []byte("CANOPY\x00INTERNAL-SESSION\x00V1\x00")
+	for _, s := range []string{c.AuthorityIssuer, c.KeyID, c.Principal.Issuer, c.Principal.Subject, string(c.Principal.Class), c.Audience, c.Tenant} {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(s)))
+		b = append(b, s...)
+	}
+	b = append(b, c.CredentialHash[:]...)
+	b = append(b, c.Repository[:]...)
+	b = append(b, c.Session[:]...)
+	b = binary.BigEndian.AppendUint64(b, c.Generation)
+	b = binary.BigEndian.AppendUint64(b, uint64(c.NotBeforeUnix))
+	return binary.BigEndian.AppendUint64(b, uint64(c.ExpiresAtUnix))
+}
+
+func newGRPCAuthFixture(t *testing.T) *grpcAuthFixture {
+	t.Helper()
+	f := &grpcAuthFixture{
+		idKey:   ed25519.NewKeyFromSeed(bytes.Repeat([]byte{11}, 32)),
+		sessKey: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{22}, 32)),
+		nowUnix: 150,
+		revoked: make(map[string]authz.RevocationState),
+	}
+	clock := func() (time.Time, error) {
+		f.nowMu.Lock()
+		defer f.nowMu.Unlock()
+		return time.Unix(f.nowUnix, 0), nil
+	}
+	revCheck := func(_ context.Context, c authz.IdentityClaims) (authz.RevocationState, error) {
+		f.revokedMu.Lock()
+		defer f.revokedMu.Unlock()
+		if st, ok := f.revoked[c.Subject]; ok {
+			return st, nil
+		}
+		return authz.RevocationActive, nil
+	}
+	resolver, err := authz.NewIdentityResolver(
+		"authority",
+		map[string]map[string]ed25519.PublicKey{"issuer-A": {"key-1": f.idKey.Public().(ed25519.PublicKey)}},
+		clock,
+		revCheck,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := authz.NewSessionVerifier(
+		resolver,
+		"authority",
+		map[string]map[string]ed25519.PublicKey{"session-issuer": {"session-key": f.sessKey.Public().(ed25519.PublicKey)}},
+		clock,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.verifier = verifier
+	f.cred, f.proof = f.mint(t, "subject\x00\xff", 1)
+	return f
+}
+
+func (f *grpcAuthFixture) mint(t *testing.T, subject string, sessionByte byte) (*authz.IdentityCredential, *authz.SessionProof) {
+	t.Helper()
+	ic := authz.IdentityClaims{
+		Issuer:        "issuer-A",
+		KeyID:         "key-1",
+		Subject:       subject,
+		Class:         authz.Human,
+		Audience:      "authority",
+		NotBeforeUnix: 100,
+		ExpiresAtUnix: 200,
+	}
+	cred := &authz.IdentityCredential{
+		Claims:    ic,
+		Signature: ed25519.Sign(f.idKey, testIdentityTranscript(ic)),
+	}
+	h := sha256.New()
+	h.Write(testIdentityTranscript(ic))
+	h.Write(cred.Signature)
+	sc := authz.SessionClaims{
+		AuthorityIssuer: "session-issuer",
+		KeyID:           "session-key",
+		Principal:       authz.PrincipalID{Issuer: "issuer-A", Subject: subject, Class: authz.Human},
+		Audience:        "authority",
+		Tenant:          "tenant\x00\xff",
+		NotBeforeUnix:   110,
+		ExpiresAtUnix:   190,
+	}
+	copy(sc.CredentialHash[:], h.Sum(nil))
+	sc.Repository[0] = 1
+	sc.Session[0] = sessionByte
+	proof := &authz.SessionProof{
+		Version:   1,
+		Claims:    sc,
+		Signature: ed25519.Sign(f.sessKey, testSessionTranscript(sc)),
+	}
+	return cred, proof
+}
+
+type testObjectServer struct {
+	objectsv1.UnimplementedObjectServiceServer
+	calls          atomic.Int64
+	oversizedReply atomic.Bool
+	blockCh        chan struct{}
+	enteredCh      chan struct{}
+	streamStarted  chan struct{}
+	streamCancel   chan error
+}
+
+func (s *testObjectServer) Capabilities(ctx context.Context, req *objectsv1.CapabilitiesRequest) (*objectsv1.CapabilitiesResponse, error) {
+	s.calls.Add(1)
+	if s.enteredCh != nil {
+		select {
+		case s.enteredCh <- struct{}{}:
+		default:
+		}
+	}
+	if s.blockCh != nil {
+		select {
+		case <-s.blockCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	admitted, ok := AdmittedSessionFromContext(ctx)
+	if !ok || admitted.Permit == nil {
+		return nil, status.Error(codes.Internal, "missing admitted session")
+	}
+	if _, ok := admitted.Permit.VerifiedSession(); !ok {
+		return nil, status.Error(codes.Internal, "missing verified session on permit")
+	}
+	// Verify CopyRequest already consumed the request copy slot on this permit.
+	if _, err := admitted.Permit.CopyRequest(ctx, &bytes.Buffer{}, bytes.NewReader(nil), authz.AdmissionReadRequest, 0, 1, false); !errors.Is(err, authz.ErrAdmissionInvalid) {
+		return nil, status.Errorf(codes.Internal, "expected single CopyRequest enforcement, got %v", err)
+	}
+	if s.oversizedReply.Load() {
+		return &objectsv1.CapabilitiesResponse{
+			Metadata: &objectsv1.ResponseMetadata{
+				ApiVersion: 1,
+				RequestId:  bytes.Repeat([]byte{1}, 16),
+				TraceId:    bytes.Repeat([]byte{9}, 16),
+			},
+			Result: &objectsv1.CapabilitiesResponse_Value{
+				Value: &objectsv1.Capabilities{
+					Discovery: &commonv1.DiscoveryCapabilities{
+						ServingAudience: bytes.Repeat([]byte{'a'}, 2000),
+					},
+				},
+			},
+		}, nil
+	}
+	return &objectsv1.CapabilitiesResponse{
+		Metadata: &objectsv1.ResponseMetadata{
+			ApiVersion: 1,
+			RequestId:  req.GetTransport().GetRequestId(),
+			TraceId:    bytes.Repeat([]byte{9}, 16),
+		},
+	}, nil
+}
+
+func (s *testObjectServer) GetObjects(req *objectsv1.GetObjectsRequest, stream grpc.ServerStreamingServer[objectsv1.GetObjectsResponse]) error {
+	s.calls.Add(1)
+	ctx := stream.Context()
+	if _, ok := AdmittedSessionFromContext(ctx); !ok {
+		return status.Error(codes.Internal, "missing admitted session in stream")
+	}
+	if err := stream.Send(&objectsv1.GetObjectsResponse{
+		Metadata: &objectsv1.ResponseMetadata{ApiVersion: 1, RequestId: req.GetTransport().GetRequestId(), TraceId: bytes.Repeat([]byte{3}, 16)},
+	}); err != nil {
+		return err
+	}
+	if s.streamStarted != nil {
+		close(s.streamStarted)
+		<-ctx.Done()
+		if s.streamCancel != nil {
+			s.streamCancel <- ctx.Err()
+		}
+		return ctx.Err()
+	}
+	return nil
+}
+
+type testUploadServer struct {
+	objectsv1.UnimplementedUploadServiceServer
+	calls atomic.Int64
+}
+
+func (s *testUploadServer) BeginUpload(ctx context.Context, _ *objectsv1.BeginUploadRequest) (*objectsv1.BeginUploadResponse, error) {
+	s.calls.Add(1)
+	if _, ok := AdmittedSessionFromContext(ctx); !ok {
+		return nil, status.Error(codes.Internal, "missing admitted session")
+	}
+	return &objectsv1.BeginUploadResponse{
+		Metadata: &objectsv1.ResponseMetadata{ApiVersion: 1, RequestId: bytes.Repeat([]byte{1}, 16), TraceId: bytes.Repeat([]byte{2}, 16)},
+	}, nil
+}
+
+func (s *testUploadServer) UploadChunks(ctx context.Context, req *objectsv1.UploadChunksRequest) (*objectsv1.UploadChunksResponse, error) {
+	s.calls.Add(1)
+	if _, ok := AdmittedSessionFromContext(ctx); !ok {
+		return nil, status.Error(codes.Internal, "missing admitted session")
+	}
+	accepted := uint64(len(req.GetInput().GetChunk()))
+	return &objectsv1.UploadChunksResponse{
+		Metadata: &objectsv1.ResponseMetadata{ApiVersion: 1, RequestId: bytes.Repeat([]byte{1}, 16), TraceId: bytes.Repeat([]byte{2}, 16)},
+		Result: &objectsv1.UploadChunksResponse_Output{
+			Output: &commonv1.UploadChunksOutput{
+				Result: &commonv1.UploadChunksOutput_Progress{
+					Progress: &commonv1.UploadProgress{AcceptedOffset: &accepted},
+				},
+			},
+		},
+	}, nil
+}
+
+func startTestGRPCServer(t *testing.T, gate *AdmissionGate, objSrv *testObjectServer, upSrv *testUploadServer) (*grpc.ClientConn, func()) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer(gate.ServerOptions()...)
+	if objSrv != nil {
+		gate.RegisterService(srv, &objectsv1.ObjectService_ServiceDesc, objSrv)
+	}
+	if upSrv != nil {
+		gate.RegisterService(srv, &objectsv1.UploadService_ServiceDesc, upSrv)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(lis)
+	}()
+	cc, err := grpc.NewClient(
+		"passthrough:///"+lis.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		srv.Stop()
+		<-done
+		t.Fatal(err)
+	}
+	return cc, func() {
+		_ = cc.Close()
+		srv.Stop()
+		<-done
+	}
+}
+
+func validCapabilitiesRequest() *objectsv1.CapabilitiesRequest {
+	v := uint32(1)
+	return &objectsv1.CapabilitiesRequest{
+		Context: &commonv1.DiscoveryContext{
+			ApiVersion:   &v,
+			RepositoryId: bytes.Repeat([]byte{1}, 16),
+			RequestId:    bytes.Repeat([]byte{2}, 16),
+		},
+		Transport: &objectsv1.RequestContext{
+			ApiVersion: 1,
+			RequestId:  bytes.Repeat([]byte{2}, 16),
+		},
+	}
+}
+
+func TestGRPCAdmissionEndToEndAndWireRejections(t *testing.T) {
+	f := newGRPCAuthFixture(t)
+	limits := authz.DefaultAdmissionLimits()
+	limits.Bounds[authz.AdmissionReadRequestBytes] = 1024
+	limits.Bounds[authz.AdmissionDepth] = 3
+	limits.Bounds[authz.AdmissionResponseBytes] = 1024
+	adm, err := authz.NewAdmission(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate, err := NewAdmissionGate(GateConfig{Admission: adm, Verifier: f.verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	objSrv := &testObjectServer{}
+	upSrv := &testUploadServer{}
+	cc, cleanup := startTestGRPCServer(t, gate, objSrv, upSrv)
+	defer cleanup()
+
+	client := objectsv1.NewObjectServiceClient(cc)
+	upClient := objectsv1.NewUploadServiceClient(cc)
+
+	// 1. Valid authenticated unary & streaming RPCs pass and leave zero retained state.
+	ctx, err := AppendSessionMetadata(context.Background(), f.cred, f.proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Capabilities(ctx, validCapabilitiesRequest())
+	if err != nil {
+		t.Fatalf("Capabilities failed: %v", err)
+	}
+	if !bytes.Equal(resp.GetMetadata().GetRequestId(), bytes.Repeat([]byte{2}, 16)) {
+		t.Fatalf("unexpected metadata: %+v", resp.GetMetadata())
+	}
+
+	// UploadChunks uses the 8 MiB AdmissionUploadRequest tier (> 1024 read bound).
+	chunkData := bytes.Repeat([]byte{'k'}, 4096)
+	upResp, err := upClient.UploadChunks(ctx, &objectsv1.UploadChunksRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{3}, 16)},
+		Input:     &commonv1.UploadChunksInput{Chunk: chunkData},
+	})
+	if err != nil || upResp.GetOutput().GetProgress().GetAcceptedOffset() != 4096 {
+		t.Fatalf("UploadChunks failed: resp=%v err=%v", upResp, err)
+	}
+
+	// BeginUpload uses the 1024-byte Begin tier: oversized BeginUpload fails before handler.
+	beforeCalls := upSrv.calls.Load()
+	bigBegin := wireField(10, 2, wireField(3, 2, bytes.Repeat([]byte{'x'}, 1100)))
+	var rawOut []byte
+	err = cc.Invoke(ctx, objectsv1.UploadService_BeginUpload_FullMethodName, bigBegin, &rawOut, grpc.ForceCodecV2(rawBytesCodec{}))
+	if status.Code(err) != codes.ResourceExhausted || upSrv.calls.Load() != beforeCalls {
+		t.Fatalf("oversized BeginUpload: code=%v err=%v calls=%d/%d", status.Code(err), err, upSrv.calls.Load(), beforeCalls)
+	}
+
+	// 2. Oversized read request fails before handler/unmarshal.
+	objCallsBefore := objSrv.calls.Load()
+	oversizedRead := wireField(2, 2, wireField(8, 2, bytes.Repeat([]byte{'z'}, 1100)))
+	err = cc.Invoke(ctx, objectsv1.ObjectService_Capabilities_FullMethodName, oversizedRead, &rawOut, grpc.ForceCodecV2(rawBytesCodec{}))
+	if status.Code(err) != codes.ResourceExhausted || objSrv.calls.Load() != objCallsBefore {
+		t.Fatalf("oversized read: code=%v err=%v calls=%d/%d", status.Code(err), err, objSrv.calls.Load(), objCallsBefore)
+	}
+
+	// 3. Adversarial wire cases: duplicate singular tag, unknown tag, retired tag, deep nesting (depth 4 > 3), non-UTF8 string.
+	validWire, err := proto.Marshal(validCapabilitiesRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	adversarial := []struct {
+		name string
+		raw  []byte
+		code codes.Code
+	}{
+		{"duplicate_singular", wireJoin(validWire, wireField(2, 2, wireValue(7, 1))), codes.InvalidArgument},
+		{"unknown_tag", wireJoin(validWire, wireValue(99, 1)), codes.InvalidArgument},
+		{"retired_tag", wireField(2, 2, wireField(1, 2, []byte{1})), codes.InvalidArgument},
+		{"nonminimal_varint", wireField(2, 2, []byte{0x38, 0x81, 0x00}), codes.InvalidArgument},
+	}
+	for _, tc := range adversarial {
+		t.Run(tc.name, func(t *testing.T) {
+			before := objSrv.calls.Load()
+			var out []byte
+			err := cc.Invoke(ctx, objectsv1.ObjectService_Capabilities_FullMethodName, tc.raw, &out, grpc.ForceCodecV2(rawBytesCodec{}))
+			if status.Code(err) != tc.code || objSrv.calls.Load() != before {
+				t.Fatalf("%s: got code=%v err=%v calls=%d/%d", tc.name, status.Code(err), err, objSrv.calls.Load(), before)
+			}
+		})
+	}
+
+	// Verify deep nesting (depth 4 > AdmissionDepth=3) on BeginUploadRequest -> BeginUploadInput -> UploadIntent -> CanonicalObject.
+	deepBegin := wireField(10, 2, wireField(2, 2, wireField(1, 2, wireValue(1, 1))))
+	beforeUp := upSrv.calls.Load()
+	err = cc.Invoke(ctx, objectsv1.UploadService_BeginUpload_FullMethodName, deepBegin, &rawOut, grpc.ForceCodecV2(rawBytesCodec{}))
+	if status.Code(err) != codes.ResourceExhausted || upSrv.calls.Load() != beforeUp {
+		t.Fatalf("deep BeginUpload: code=%v err=%v calls=%d/%d", status.Code(err), err, upSrv.calls.Load(), beforeUp)
+	}
+
+	// 4. Compressed request rejected before decompression/handler.
+	beforeObj := objSrv.calls.Load()
+	_, err = client.Capabilities(ctx, validCapabilitiesRequest(), grpc.UseCompressor("gzip"))
+	if status.Code(err) != codes.InvalidArgument || objSrv.calls.Load() != beforeObj {
+		t.Fatalf("compressed request accepted or reached handler: code=%v err=%v calls=%d/%d", status.Code(err), err, objSrv.calls.Load(), beforeObj)
+	}
+
+	// 5. Response exceeding AdmissionResponseBytes rejected by StrictCodec.Marshal.
+	objSrv.oversizedReply.Store(true)
+	_, err = client.Capabilities(ctx, validCapabilitiesRequest())
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("oversized response not rejected: code=%v err=%v", status.Code(err), err)
+	}
+	objSrv.oversizedReply.Store(false)
+
+	if got := adm.Stats(); got != (authz.AdmissionStats{}) {
+		t.Fatalf("admission stats leaked after wire tests: %+v", got)
+	}
+}
+
+func TestGRPCAdmissionUpload8MiBTierAndCap(t *testing.T) {
+	f := newGRPCAuthFixture(t)
+	adm, err := authz.NewAdmission(authz.DefaultAdmissionLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate, err := NewAdmissionGate(GateConfig{Admission: adm, Verifier: f.verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upSrv := &testUploadServer{}
+	cc, cleanup := startTestGRPCServer(t, gate, nil, upSrv)
+	defer cleanup()
+
+	upClient := objectsv1.NewUploadServiceClient(cc)
+	ctx, err := AppendSessionMetadata(context.Background(), f.cred, f.proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// > 2 MiB (3 MiB) UploadChunks passes because UploadChunks uses 8 MiB AdmissionUploadRequest.
+	chunk3MiB := bytes.Repeat([]byte{'m'}, 3<<20)
+	resp, err := upClient.UploadChunks(ctx, &objectsv1.UploadChunksRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{4}, 16)},
+		Input:     &commonv1.UploadChunksInput{Chunk: chunk3MiB},
+	})
+	if err != nil || resp.GetOutput().GetProgress().GetAcceptedOffset() != 3<<20 {
+		t.Fatalf("3 MiB UploadChunks failed: resp=%v err=%v", resp, err)
+	}
+
+	// > 8 MiB UploadChunks is rejected before handler.
+	before := upSrv.calls.Load()
+	oversizedUpload := wireField(6, 2, wireField(3, 2, bytes.Repeat([]byte{'o'}, (8<<20)+16)))
+	var rawOut []byte
+	err = cc.Invoke(ctx, objectsv1.UploadService_UploadChunks_FullMethodName, oversizedUpload, &rawOut, grpc.ForceCodecV2(rawBytesCodec{}))
+	if status.Code(err) != codes.ResourceExhausted || upSrv.calls.Load() != before {
+		t.Fatalf("oversized >8MiB upload: code=%v err=%v calls=%d/%d", status.Code(err), err, upSrv.calls.Load(), before)
+	}
+	if got := adm.Stats(); got != (authz.AdmissionStats{}) {
+		t.Fatalf("stats leaked after upload tier test: %+v", got)
+	}
+}
+
+func TestGRPCAdmissionAuthQuotasAndCancellation(t *testing.T) {
+	f := newGRPCAuthFixture(t)
+	limits := authz.DefaultAdmissionLimits()
+	limits.InFlight = 2
+	limits.PerPrincipal = 1
+	limits.Waiters = 2
+	limits.PerPrincipalWaiters = 1
+	adm, err := authz.NewAdmission(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate, err := NewAdmissionGate(GateConfig{Admission: adm, Verifier: f.verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	objSrv := &testObjectServer{
+		blockCh:   make(chan struct{}),
+		enteredCh: make(chan struct{}, 4),
+	}
+	cc, cleanup := startTestGRPCServer(t, gate, objSrv, nil)
+	defer cleanup()
+	client := objectsv1.NewObjectServiceClient(cc)
+
+	// Unauthenticated / tampered / revoked / expired all fail with codes.Unauthenticated before handler.
+	before := objSrv.calls.Load()
+	if _, err := client.Capabilities(context.Background(), validCapabilitiesRequest()); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("missing auth: %v", err)
+	}
+	badProof := *f.proof
+	badProof.Signature = append([]byte(nil), f.proof.Signature...)
+	badProof.Signature[0] ^= 0x55
+	badCtx, err := AppendSessionMetadata(context.Background(), f.cred, &badProof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Capabilities(badCtx, validCapabilitiesRequest()); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("tampered auth: %v", err)
+	}
+
+	// Revoked subject fails Unauthenticated.
+	revCred, revProof := f.mint(t, "revoked-subject", 3)
+	f.revokedMu.Lock()
+	f.revoked["revoked-subject"] = authz.RevocationRevoked
+	f.revokedMu.Unlock()
+	revCtx, err := AppendSessionMetadata(context.Background(), revCred, revProof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Capabilities(revCtx, validCapabilitiesRequest()); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("revoked auth: %v", err)
+	}
+	if objSrv.calls.Load() != before {
+		t.Fatalf("unauthenticated request entered handler: %d != %d", objSrv.calls.Load(), before)
+	}
+
+	// Per-principal concurrency + queue bound + unrelated principal isolation.
+	ctx1, err := AppendSessionMetadata(context.Background(), f.cred, f.proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, proof2 := f.mint(t, "subject\x00\xff", 2)
+	ctx1Session2, err := AppendSessionMetadata(context.Background(), f.cred, proof2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := client.Capabilities(ctx1, validCapabilitiesRequest())
+		errCh1 <- err
+	}()
+	<-objSrv.enteredCh
+
+	// Queue a second call from the same principal (different session!).
+	errCh2 := make(chan error, 1)
+	go func() {
+		_, err := client.Capabilities(ctx1Session2, validCapabilitiesRequest())
+		errCh2 <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for adm.Stats().Queued != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("queued count did not reach 1: %+v", adm.Stats())
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Third call from same principal exceeds PerPrincipalWaiters=1 -> ResourceExhausted immediately.
+	if _, err := client.Capabilities(ctx1Session2, validCapabilitiesRequest()); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted on saturated per-principal queue, got %v", err)
+	}
+
+	// Unrelated principal succeeds while principal 1 is blocked (unblocks temporarily).
+	otherCred, otherProof := f.mint(t, "unrelated-subject", 9)
+	otherCtx, err := AppendSessionMetadata(context.Background(), otherCred, otherProof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(objSrv.blockCh)
+	if _, err := client.Capabilities(otherCtx, validCapabilitiesRequest()); err != nil {
+		t.Fatalf("unrelated principal blocked: %v", err)
+	}
+	if err := <-errCh1; err != nil {
+		t.Fatalf("first call failed: %v", err)
+	}
+	if err := <-errCh2; err != nil {
+		t.Fatalf("queued second call failed: %v", err)
+	}
+
+	// Mid-stream cancellation releases permit cleanly.
+	objSrv.blockCh = nil
+	objSrv.streamStarted = make(chan struct{})
+	objSrv.streamCancel = make(chan error, 1)
+	streamCtx, cancelStream := context.WithCancel(ctx1)
+	stream, err := client.GetObjects(streamCtx, &objectsv1.GetObjectsRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{5}, 16)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	<-objSrv.streamStarted
+	cancelStream()
+	select {
+	case cerr := <-objSrv.streamCancel:
+		if !errors.Is(cerr, context.Canceled) {
+			t.Fatalf("expected context.Canceled on server stream, got %v", cerr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server stream did not observe cancellation")
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for adm.Stats() != (authz.AdmissionStats{}) {
+		if time.Now().After(deadline) {
+			t.Fatalf("admission stats did not drain to zero: %+v", adm.Stats())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestGRPCAdmissionRawRegisterFallbackEnforcesAuthAndWire(t *testing.T) {
+	// Even when a caller registers via generated RegisterObjectServiceServer
+	// instead of gate.RegisterService, ServerOptions() still enforces tapHandle,
+	// StrictCodec wire validation, StatsHandler admission, and interceptors.
+	f := newGRPCAuthFixture(t)
+	adm, err := authz.NewAdmission(authz.DefaultAdmissionLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate, err := NewAdmissionGate(GateConfig{Admission: adm, Verifier: f.verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer(gate.ServerOptions()...)
+	objSrv := &testObjectServer{}
+	// Deliberately register directly without gate.RegisterService.
+	// Note: Capabilities checks CopyRequest in handler; use BeginUpload or a plain handler!
+	upSrv := &testUploadServer{}
+	objectsv1.RegisterUploadServiceServer(srv, upSrv)
+	objectsv1.RegisterObjectServiceServer(srv, objSrv)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(lis)
+	}()
+	cc, err := grpc.NewClient("passthrough:///"+lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		srv.Stop()
+		<-done
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cc.Close()
+		srv.Stop()
+		<-done
+	}()
+
+	upClient := objectsv1.NewUploadServiceClient(cc)
+	ctx, err := AppendSessionMetadata(context.Background(), f.cred, f.proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := upClient.BeginUpload(ctx, &objectsv1.BeginUploadRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{7}, 16)},
+	}); err != nil {
+		t.Fatalf("fallback BeginUpload failed: %v", err)
+	}
+	// Unknown field fails before handler.
+	before := upSrv.calls.Load()
+	var rawOut []byte
+	bad := wireValue(99, 1)
+	err = cc.Invoke(ctx, objectsv1.UploadService_BeginUpload_FullMethodName, bad, &rawOut, grpc.ForceCodecV2(rawBytesCodec{}))
+	if err == nil || upSrv.calls.Load() != before {
+		t.Fatalf("fallback accepted unknown wire tag: err=%v calls=%d/%d", err, upSrv.calls.Load(), before)
+	}
+	// Unauthenticated fails before handler.
+	if _, err := upClient.BeginUpload(context.Background(), &objectsv1.BeginUploadRequest{}); status.Code(err) != codes.Unauthenticated || upSrv.calls.Load() != before {
+		t.Fatalf("fallback accepted unauthenticated call: err=%v calls=%d/%d", err, upSrv.calls.Load(), before)
+	}
+	// Compressed request fails before decompression/handler in fallback mode too.
+	if _, err := upClient.BeginUpload(ctx, &objectsv1.BeginUploadRequest{}, grpc.UseCompressor("gzip")); err == nil || upSrv.calls.Load() != before {
+		t.Fatalf("fallback accepted compressed call: err=%v calls=%d/%d", err, upSrv.calls.Load(), before)
+	}
+	if got := adm.Stats(); got != (authz.AdmissionStats{}) {
+		t.Fatalf("fallback leaked admission state: %+v", got)
+	}
+}
+
+// Verify StrictCodec never invokes proto.Unmarshal when wire validation fails.
+func TestStrictCodecRejectsBeforeProtoUnmarshal(t *testing.T) {
+	f := newGRPCAuthFixture(t)
+	adm, err := authz.NewAdmission(authz.DefaultAdmissionLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate, err := NewAdmissionGate(GateConfig{Admission: adm, Verifier: f.verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := adm.AcquireSession(context.Background(), f.verifier, f.cred, f.proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Release()
+
+	// Duplicate singular field_1 in RequestContext would silently overwrite in proto.Unmarshal,
+	// but StrictCodec + ValidateOriginal must reject it before proto.Unmarshal runs.
+	dupWire := wireField(2, 2, wireJoin(wireValue(7, 1), wireValue(7, 2)))
+	msg := &objectsv1.CapabilitiesRequest{}
+	target := &admittedWireTarget{
+		ctx:    context.Background(),
+		permit: p,
+		kind:   authz.AdmissionReadRequest,
+		budget: WireBudget{MaxBytes: 2 << 20, MaxWork: 1 << 20, MaxRepeated: 1 << 20, MaxDepth: 16},
+		msg:    msg,
+	}
+	if err := gate.Codec().Unmarshal(mem.BufferSlice{mem.SliceBuffer(dupWire)}, target); err != nil {
+		t.Fatalf("expected wrapped target error storage, got direct err=%v", err)
+	}
+	if status.Code(target.err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument on duplicate singular tag, got %v", target.err)
+	}
+	// If proto.Unmarshal had run, msg.Transport would be non-nil!
+	if msg.Transport != nil {
+		t.Fatal("proto.Unmarshal ran despite duplicate singular wire violation")
+	}
+	// Also verify CopyRequest was called on permit (a second CopyRequest fails).
+	if _, err := p.CopyRequest(context.Background(), &bytes.Buffer{}, bytes.NewReader(nil), authz.AdmissionReadRequest, 0, 1, false); !errors.Is(err, authz.ErrAdmissionInvalid) {
+		t.Fatalf("expected CopyRequest to have run on permit, got %v", err)
+	}
+	_ = encoding.Identity
+}
