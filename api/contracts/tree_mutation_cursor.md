@@ -23,13 +23,7 @@ suspending mid-path, mid-suffix build, mid-normalization, or mid-ascent with
 exhausted. The next `Advance` resumes the in-process state machine while
 retaining cumulative `TreeMutationUsage` counters across calls.
 
-Every read reserves `1` action, `1` terminal (for unentered descent or
-normalization child reads; ancestor re-reads on ascent charge actions and bytes
-without repeating terminal counts), and `10,478` bytes (`MaxTreePageBytes`) in
-both job and quantum budgets, adjusting bytes to actual returned length and
-failing stickily on oversized responses without decoding excess bytes. Every
-write charges `1` action, `1` terminal if `Tag != 0`, and exact encoded frame
-bytes before calling `PutCandidate`, including compare-if-absent reuse.
+Every read reserves `1` action, `1` terminal, and `10,478` bytes (`MaxTreePageBytes`) in both job and quantum budgets, including repeated ancestor re-reads on ascent and normalization reads. Returned frames adjust read bytes to actual length (`10,478` on error or oversize, without decoding excess bytes) and charge `1` terminal if `Tag != 0`. Every write charges `1` action, `1` terminal if `Tag != 0`, and exact encoded frame bytes before calling `PutCandidate`, including compare-if-absent reuse. Inside `treepages.MutationStore`, `Staging.Stage` performs bounded internal temp-file write, compare-if-absent link, and read-back verification (constant-factor <= 3 page transfers per charged write action).
 
 Memory stays bounded by one snapshotted `65,535`-byte path, a lazy stack of
 `TreePageID`/offset frames (depth `<= 65,536`), a matching active-ancestor ID

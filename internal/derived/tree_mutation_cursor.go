@@ -94,7 +94,8 @@ type TreeMutationCursor struct {
 	busy      atomic.Bool
 	root      TreePageID
 	store     TreeCandidateStore
-	op        model.Operation
+	tag       model.OperationTag
+	target    model.BlobID
 	raw       []byte
 	limits    TreeMutationLimits
 	used      TreeMutationUsage
@@ -175,16 +176,17 @@ func NewTreeMutationCursor(root TreePageID, store TreeCandidateStore, op model.O
 	if err != nil {
 		return nil, metadata.ErrInvalidArgument
 	}
+	var target model.BlobID
 	var targetPtr *model.BlobID
 	if op.Tag() != model.Delete {
-		target, ok := op.Target()
+		var ok bool
+		target, ok = op.Target()
 		if !ok || target.Validate() != nil {
 			return nil, metadata.ErrInvalidArgument
 		}
 		targetPtr = &target
 	}
-	snapOp, err := model.NewOperation(snapPath, op.Tag(), targetPtr)
-	if err != nil {
+	if _, err = model.NewOperation(snapPath, op.Tag(), targetPtr); err != nil {
 		return nil, metadata.ErrInvalidArgument
 	}
 	stack := make([]treeMutFrame, 1, min(limits.MaxDepth, 64))
@@ -192,7 +194,8 @@ func NewTreeMutationCursor(root TreePageID, store TreeCandidateStore, op model.O
 	return &TreeMutationCursor{
 		root:   root,
 		store:  store,
-		op:     snapOp,
+		tag:    op.Tag(),
+		target: target,
 		raw:    raw,
 		limits: limits,
 		stack:  stack,
@@ -251,15 +254,11 @@ func (c *TreeMutationCursor) Advance(ctx context.Context, q TreeMutationQuantum)
 		p.CandidateRoot = TreePageID{}
 		return p, e
 	}
-	readPage := func(id TreePageID, dir, prefix []byte, needTerminal bool) (UnlinkedTreePage, bool, error) {
-		term := uint64(0)
-		if needTerminal {
-			term = 1
-		}
-		if c.used.Actions() == c.limits.Actions || MaxTreePageBytes > c.limits.PageBytes-c.used.PageBytes() || term > c.limits.Terminals-c.used.Terminals {
+	readPage := func(id TreePageID, dir, prefix []byte) (UnlinkedTreePage, bool, error) {
+		if c.used.Actions() == c.limits.Actions || MaxTreePageBytes > c.limits.PageBytes-c.used.PageBytes() || 1 > c.limits.Terminals-c.used.Terminals {
 			return UnlinkedTreePage{}, false, metadata.ErrResourceExhausted
 		}
-		if p.Quantum.Actions() == q.Actions || MaxTreePageBytes > q.PageBytes-p.Quantum.PageBytes() || term > q.Terminals-p.Quantum.Terminals {
+		if p.Quantum.Actions() == q.Actions || MaxTreePageBytes > q.PageBytes-p.Quantum.PageBytes() || 1 > q.Terminals-p.Quantum.Terminals {
 			return UnlinkedTreePage{}, true, nil
 		}
 		c.used.Reads++
@@ -267,6 +266,9 @@ func (c *TreeMutationCursor) Advance(ctx context.Context, q TreeMutationQuantum)
 		frame, e := c.store.GetCandidate(ctx, id)
 		n := uint64(len(frame))
 		charge := min(n, uint64(MaxTreePageBytes))
+		if e != nil {
+			charge = MaxTreePageBytes
+		}
 		c.used.ReadBytes += charge
 		p.Quantum.ReadBytes += charge
 		if n > MaxTreePageBytes {
@@ -282,7 +284,7 @@ func (c *TreeMutationCursor) Advance(ctx context.Context, q TreeMutationQuantum)
 		if e != nil {
 			return UnlinkedTreePage{}, false, e
 		}
-		if needTerminal && pg.Tag != 0 {
+		if pg.Tag != 0 {
 			c.used.Terminals++
 			p.Quantum.Terminals++
 		}
@@ -362,7 +364,7 @@ func (c *TreeMutationCursor) Advance(ctx context.Context, q TreeMutationQuantum)
 		case mutDescend:
 			f := top()
 			dir, prefix := frameCtx(f)
-			pg, suspend, e := readPage(f.id, dir, prefix, true)
+			pg, suspend, e := readPage(f.id, dir, prefix)
 			if e != nil {
 				return fail(e)
 			}
@@ -374,7 +376,7 @@ func (c *TreeMutationCursor) Advance(ctx context.Context, q TreeMutationQuantum)
 			for common < len(pg.Label) && f.pos+common < f.compEnd && pg.Label[common] == c.raw[f.pos+common] {
 				common++
 			}
-			if c.op.Tag() == model.Delete {
+			if c.tag == model.Delete {
 				if common < len(pg.Label) {
 					c.completed, c.result = true, c.root
 					continue
@@ -429,12 +431,11 @@ func (c *TreeMutationCursor) Advance(ctx context.Context, q TreeMutationQuantum)
 					if pg.Tag == 4 {
 						return fail(metadata.ErrConflict)
 					}
-					target, _ := c.op.Target()
-					if pg.Tag == byte(c.op.Tag()) && pg.Blob == target {
+					if pg.Tag == byte(c.tag) && pg.Blob == c.target {
 						c.completed, c.result = true, c.root
 						continue
 					}
-					pg.Tag, pg.Blob = byte(c.op.Tag()), target
+					pg.Tag, pg.Blob = byte(c.tag), c.target
 					c.curPage = pg
 					c.active[f.id] = true
 					c.phase = mutEmitLeaf
@@ -517,8 +518,7 @@ func (c *TreeMutationCursor) Advance(ctx context.Context, q TreeMutationQuantum)
 			if last >= len(comp) {
 				pg.Label = comp[c.sufOffset:]
 				if c.sufCompEnd == len(c.raw) {
-					target, _ := c.op.Target()
-					pg.Tag, pg.Blob = byte(c.op.Tag()), target
+					pg.Tag, pg.Blob = byte(c.tag), c.target
 				} else {
 					pg.Tag, pg.Directory = 4, c.sufResult
 				}
@@ -570,8 +570,7 @@ func (c *TreeMutationCursor) Advance(ctx context.Context, q TreeMutationQuantum)
 			}
 			if splitPos == f.compEnd {
 				if f.compEnd == len(c.raw) {
-					target, _ := c.op.Target()
-					pg.Tag, pg.Blob = byte(c.op.Tag()), target
+					pg.Tag, pg.Blob = byte(c.tag), c.target
 				} else {
 					pg.Tag, pg.Directory = 4, c.replacement
 				}
@@ -674,7 +673,7 @@ func (c *TreeMutationCursor) Advance(ctx context.Context, q TreeMutationQuantum)
 				copy(childPrefix, prefix)
 				copy(childPrefix[len(prefix):], c.curPage.Label)
 				childPrefix[len(childPrefix)-1] = c.curPage.Children[0].Edge
-				child, suspend, e := readPage(childID, dir, childPrefix, true)
+				child, suspend, e := readPage(childID, dir, childPrefix)
 				if e != nil {
 					return fail(e)
 				}
@@ -723,7 +722,7 @@ func (c *TreeMutationCursor) Advance(ctx context.Context, q TreeMutationQuantum)
 			}
 			f := top()
 			dir, prefix := frameCtx(f)
-			pg, suspend, e := readPage(f.id, dir, prefix, false)
+			pg, suspend, e := readPage(f.id, dir, prefix)
 			if e != nil {
 				return fail(e)
 			}
@@ -751,7 +750,7 @@ func (c *TreeMutationCursor) Advance(ctx context.Context, q TreeMutationQuantum)
 				}
 			}
 			c.curPage = pg
-			if c.op.Tag() == model.Delete {
+			if c.tag == model.Delete {
 				c.phase = mutNormalize
 			} else {
 				c.phase = mutAscendWrite
