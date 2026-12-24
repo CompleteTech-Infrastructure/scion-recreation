@@ -193,6 +193,14 @@ func (a *Admission) DepthBound() (uint64, error) {
 	return a.limits.Bounds[AdmissionDepth], nil
 }
 
+// ConcurrencyBound returns the maximum concurrent active plus queued requests admitted.
+func (a *Admission) ConcurrencyBound() uint64 {
+	if a == nil {
+		return 0
+	}
+	return a.limits.InFlight + a.limits.Waiters
+}
+
 // bytes excludes the exactly five transport framing bytes. Message compression
 // is forbidden; actual streaming wire bytes must be checked as well as lengths.
 func (a *Admission) CheckRequest(kind AdmissionRequestKind, bytes, depth uint64, compressed bool) error {

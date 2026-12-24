@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -171,6 +172,7 @@ type testObjectServer struct {
 	calls          atomic.Int64
 	oversizedReply atomic.Bool
 	blockCh        chan struct{}
+	blockSubject   string
 	enteredCh      chan struct{}
 	streamStarted  chan struct{}
 	streamCancel   chan error
@@ -178,22 +180,23 @@ type testObjectServer struct {
 
 func (s *testObjectServer) Capabilities(ctx context.Context, req *objectsv1.CapabilitiesRequest) (*objectsv1.CapabilitiesResponse, error) {
 	s.calls.Add(1)
-	if s.enteredCh != nil {
+	admitted, ok := AdmittedSessionFromContext(ctx)
+	if !ok || admitted.Permit == nil {
+		return nil, status.Error(codes.Internal, "missing admitted session")
+	}
+	shouldBlock := s.blockCh != nil && (s.blockSubject == "" || admitted.Session.Claims().Principal.Subject == s.blockSubject)
+	if shouldBlock && s.enteredCh != nil {
 		select {
 		case s.enteredCh <- struct{}{}:
 		default:
 		}
 	}
-	if s.blockCh != nil {
+	if shouldBlock {
 		select {
 		case <-s.blockCh:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-	}
-	admitted, ok := AdmittedSessionFromContext(ctx)
-	if !ok || admitted.Permit == nil {
-		return nil, status.Error(codes.Internal, "missing admitted session")
 	}
 	if _, ok := admitted.Permit.VerifiedSession(); !ok {
 		return nil, status.Error(codes.Internal, "missing verified session on permit")
@@ -282,19 +285,14 @@ func (s *testUploadServer) UploadChunks(ctx context.Context, req *objectsv1.Uplo
 	}, nil
 }
 
-func startTestGRPCServer(t *testing.T, gate *AdmissionGate, objSrv *testObjectServer, upSrv *testUploadServer) (*grpc.ClientConn, func()) {
+func startTestGRPCServerWithOpts(t *testing.T, opts []grpc.ServerOption, regFn func(*grpc.Server)) (*grpc.ClientConn, func()) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := grpc.NewServer(gate.ServerOptions()...)
-	if objSrv != nil {
-		gate.RegisterService(srv, &objectsv1.ObjectService_ServiceDesc, objSrv)
-	}
-	if upSrv != nil {
-		gate.RegisterService(srv, &objectsv1.UploadService_ServiceDesc, upSrv)
-	}
+	srv := grpc.NewServer(opts...)
+	regFn(srv)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -314,6 +312,36 @@ func startTestGRPCServer(t *testing.T, gate *AdmissionGate, objSrv *testObjectSe
 		srv.Stop()
 		<-done
 	}
+}
+
+func startTestGRPCServer(t *testing.T, gate *AdmissionGate, objSrv *testObjectServer, upSrv *testUploadServer) (*grpc.ClientConn, func()) {
+	t.Helper()
+	return startTestGRPCServerWithOpts(t, gate.ServerOptions(), func(srv *grpc.Server) {
+		if objSrv != nil {
+			gate.RegisterService(srv, &objectsv1.ObjectService_ServiceDesc, objSrv)
+		}
+		if upSrv != nil {
+			gate.RegisterService(srv, &objectsv1.UploadService_ServiceDesc, upSrv)
+		}
+	})
+}
+
+type spyCodecV2 struct {
+	inner          encoding.CodecV2
+	unmarshalCalls atomic.Int64
+	marshalHook    func()
+}
+
+func (s *spyCodecV2) Name() string { return s.inner.Name() }
+func (s *spyCodecV2) Marshal(v any) (mem.BufferSlice, error) {
+	if s.marshalHook != nil {
+		s.marshalHook()
+	}
+	return s.inner.Marshal(v)
+}
+func (s *spyCodecV2) Unmarshal(data mem.BufferSlice, v any) error {
+	s.unmarshalCalls.Add(1)
+	return s.inner.Unmarshal(data, v)
 }
 
 func validCapabilitiesRequest() *objectsv1.CapabilitiesRequest {
@@ -349,9 +377,14 @@ func TestGRPCAdmissionEndToEndAndWireRejections(t *testing.T) {
 	upSrv := &testUploadServer{}
 	cc, cleanup := startTestGRPCServer(t, gate, objSrv, upSrv)
 	defer cleanup()
+	upCC, upCleanup := startTestGRPCServerWithOpts(t, gate.UploadServerOptions(), func(srv *grpc.Server) {
+		gate.RegisterService(srv, &objectsv1.UploadService_ServiceDesc, upSrv)
+	})
+	defer upCleanup()
 
 	client := objectsv1.NewObjectServiceClient(cc)
-	upClient := objectsv1.NewUploadServiceClient(cc)
+	upBeginClient := objectsv1.NewUploadServiceClient(cc)
+	upChunkClient := objectsv1.NewUploadServiceClient(upCC)
 
 	// 1. Valid authenticated unary & streaming RPCs pass and leave zero retained state.
 	ctx, err := AppendSessionMetadata(context.Background(), f.cred, f.proof)
@@ -366,9 +399,9 @@ func TestGRPCAdmissionEndToEndAndWireRejections(t *testing.T) {
 		t.Fatalf("unexpected metadata: %+v", resp.GetMetadata())
 	}
 
-	// UploadChunks uses the 8 MiB AdmissionUploadRequest tier (> 1024 read bound).
+	// UploadChunks uses the 8 MiB AdmissionUploadRequest tier via UploadServerOptions (> 1024 read bound).
 	chunkData := bytes.Repeat([]byte{'k'}, 4096)
-	upResp, err := upClient.UploadChunks(ctx, &objectsv1.UploadChunksRequest{
+	upResp, err := upChunkClient.UploadChunks(ctx, &objectsv1.UploadChunksRequest{
 		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{3}, 16)},
 		Input:     &commonv1.UploadChunksInput{Chunk: chunkData},
 	})
@@ -378,6 +411,7 @@ func TestGRPCAdmissionEndToEndAndWireRejections(t *testing.T) {
 
 	// BeginUpload uses the 1024-byte Begin tier: oversized BeginUpload fails before handler.
 	beforeCalls := upSrv.calls.Load()
+	_ = upBeginClient
 	bigBegin := wireField(10, 2, wireField(3, 2, bytes.Repeat([]byte{'x'}, 1100)))
 	var rawOut []byte
 	err = cc.Invoke(ctx, objectsv1.UploadService_BeginUpload_FullMethodName, bigBegin, &rawOut, grpc.ForceCodecV2(rawBytesCodec{}))
@@ -457,17 +491,52 @@ func TestGRPCAdmissionUpload8MiBTierAndCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	objSrv := &testObjectServer{}
 	upSrv := &testUploadServer{}
-	cc, cleanup := startTestGRPCServer(t, gate, nil, upSrv)
+
+	readSpy := &spyCodecV2{inner: gate.Codec()}
+	readOpts := append(gate.ServerOptions(), grpc.ForceServerCodecV2(readSpy))
+	cc, cleanup := startTestGRPCServerWithOpts(t, readOpts, func(srv *grpc.Server) {
+		gate.RegisterService(srv, &objectsv1.ObjectService_ServiceDesc, objSrv)
+		gate.RegisterService(srv, &objectsv1.UploadService_ServiceDesc, upSrv)
+	})
 	defer cleanup()
 
-	upClient := objectsv1.NewUploadServiceClient(cc)
+	upCC, upCleanup := startTestGRPCServerWithOpts(t, gate.UploadServerOptions(), func(srv *grpc.Server) {
+		gate.RegisterService(srv, &objectsv1.UploadService_ServiceDesc, upSrv)
+		gate.RegisterService(srv, &objectsv1.ObjectService_ServiceDesc, objSrv)
+	})
+	defer upCleanup()
+
+	upClient := objectsv1.NewUploadServiceClient(upCC)
 	ctx, err := AppendSessionMetadata(context.Background(), f.cred, f.proof)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// > 2 MiB (3 MiB) UploadChunks passes because UploadChunks uses 8 MiB AdmissionUploadRequest.
+	// Read/Begin listener enforces 2 MiB BEFORE decoding/allocation at the gRPC
+	// 5-byte length-prefix stage (StrictCodec.Unmarshal is never even called).
+	var rawOut []byte
+	threeMiBRead := wireField(2, 2, wireField(8, 2, bytes.Repeat([]byte{'r'}, 3<<20)))
+	err = cc.Invoke(ctx, objectsv1.ObjectService_Capabilities_FullMethodName, threeMiBRead, &rawOut, grpc.ForceCodecV2(rawBytesCodec{}))
+	if status.Code(err) != codes.ResourceExhausted || objSrv.calls.Load() != 0 || readSpy.unmarshalCalls.Load() != 0 {
+		t.Fatalf("3 MiB Read exceeded length-prefix check: code=%v err=%v calls=%d unmarshal=%d", status.Code(err), err, objSrv.calls.Load(), readSpy.unmarshalCalls.Load())
+	}
+	threeMiBBegin := wireField(10, 2, wireField(3, 2, bytes.Repeat([]byte{'b'}, 3<<20)))
+	err = cc.Invoke(ctx, objectsv1.UploadService_BeginUpload_FullMethodName, threeMiBBegin, &rawOut, grpc.ForceCodecV2(rawBytesCodec{}))
+	if status.Code(err) != codes.ResourceExhausted || upSrv.calls.Load() != 0 || readSpy.unmarshalCalls.Load() != 0 {
+		t.Fatalf("3 MiB BeginUpload exceeded length-prefix check: code=%v err=%v calls=%d unmarshal=%d", status.Code(err), err, upSrv.calls.Load(), readSpy.unmarshalCalls.Load())
+	}
+
+	// Upload listener rejects non-upload Read/Begin methods on HEADERS before DATA.
+	if _, err := objectsv1.NewObjectServiceClient(upCC).Capabilities(ctx, validCapabilitiesRequest()); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("upload listener admitted read method: %v", err)
+	}
+	if _, err := upClient.BeginUpload(ctx, &objectsv1.BeginUploadRequest{}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("upload listener admitted BeginUpload: %v", err)
+	}
+
+	// > 2 MiB (3 MiB) UploadChunks passes on UploadServerOptions because it uses 8 MiB tier.
 	chunk3MiB := bytes.Repeat([]byte{'m'}, 3<<20)
 	resp, err := upClient.UploadChunks(ctx, &objectsv1.UploadChunksRequest{
 		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{4}, 16)},
@@ -477,16 +546,19 @@ func TestGRPCAdmissionUpload8MiBTierAndCap(t *testing.T) {
 		t.Fatalf("3 MiB UploadChunks failed: resp=%v err=%v", resp, err)
 	}
 
-	// > 8 MiB UploadChunks is rejected before handler.
+	// > 8 MiB UploadChunks is rejected at length-prefix stage before handler.
 	before := upSrv.calls.Load()
 	oversizedUpload := wireField(6, 2, wireField(3, 2, bytes.Repeat([]byte{'o'}, (8<<20)+16)))
-	var rawOut []byte
-	err = cc.Invoke(ctx, objectsv1.UploadService_UploadChunks_FullMethodName, oversizedUpload, &rawOut, grpc.ForceCodecV2(rawBytesCodec{}))
+	err = upCC.Invoke(ctx, objectsv1.UploadService_UploadChunks_FullMethodName, oversizedUpload, &rawOut, grpc.ForceCodecV2(rawBytesCodec{}))
 	if status.Code(err) != codes.ResourceExhausted || upSrv.calls.Load() != before {
 		t.Fatalf("oversized >8MiB upload: code=%v err=%v calls=%d/%d", status.Code(err), err, upSrv.calls.Load(), before)
 	}
-	if got := adm.Stats(); got != (authz.AdmissionStats{}) {
-		t.Fatalf("stats leaked after upload tier test: %+v", got)
+	deadline := time.Now().Add(2 * time.Second)
+	for adm.Stats() != (authz.AdmissionStats{}) {
+		if time.Now().After(deadline) {
+			t.Fatalf("stats leaked after upload tier test: %+v", adm.Stats())
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -506,8 +578,9 @@ func TestGRPCAdmissionAuthQuotasAndCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	objSrv := &testObjectServer{
-		blockCh:   make(chan struct{}),
-		enteredCh: make(chan struct{}, 4),
+		blockCh:      make(chan struct{}),
+		blockSubject: "subject\x00\xff",
+		enteredCh:    make(chan struct{}, 4),
 	}
 	cc, cleanup := startTestGRPCServer(t, gate, objSrv, nil)
 	defer cleanup()
@@ -582,16 +655,16 @@ func TestGRPCAdmissionAuthQuotasAndCancellation(t *testing.T) {
 		t.Fatalf("expected ResourceExhausted on saturated per-principal queue, got %v", err)
 	}
 
-	// Unrelated principal succeeds while principal 1 is blocked (unblocks temporarily).
+	// Unrelated principal succeeds WHILE principal 1 is still blocked in handler.
 	otherCred, otherProof := f.mint(t, "unrelated-subject", 9)
 	otherCtx, err := AppendSessionMetadata(context.Background(), otherCred, otherProof)
 	if err != nil {
 		t.Fatal(err)
 	}
-	close(objSrv.blockCh)
 	if _, err := client.Capabilities(otherCtx, validCapabilitiesRequest()); err != nil {
-		t.Fatalf("unrelated principal blocked: %v", err)
+		t.Fatalf("unrelated principal blocked while subject 1 held permit: %v", err)
 	}
+	close(objSrv.blockCh)
 	if err := <-errCh1; err != nil {
 		t.Fatalf("first call failed: %v", err)
 	}
@@ -634,11 +707,18 @@ func TestGRPCAdmissionAuthQuotasAndCancellation(t *testing.T) {
 }
 
 func TestGRPCAdmissionRawRegisterFallbackEnforcesAuthAndWire(t *testing.T) {
-	// Even when a caller registers via generated RegisterObjectServiceServer
-	// instead of gate.RegisterService, ServerOptions() still enforces tapHandle,
-	// StrictCodec wire validation, StatsHandler admission, and interceptors.
+	// Even when a gate wraps services on Server A AND another server B sharing
+	// the same gate registers directly without WrapServiceDesc:
+	// 1. Server B streaming RPCs enforce auth, StatsHandler admission, and admittedServerStream.
+	// 2. Well-formed invalid credentials are rejected in tapHandle before handler or codec.
+	// 3. Raw-registered unary handlers fail closed before io.Copy / wire check / proto.Unmarshal.
 	f := newGRPCAuthFixture(t)
-	adm, err := authz.NewAdmission(authz.DefaultAdmissionLimits())
+	limits := authz.DefaultAdmissionLimits()
+	limits.InFlight = 2
+	limits.PerPrincipal = 1
+	limits.Waiters = 1
+	limits.PerPrincipalWaiters = 0
+	adm, err := authz.NewAdmission(limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -646,62 +726,173 @@ func TestGRPCAdmissionRawRegisterFallbackEnforcesAuthAndWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	if got := gate.maxConcurrentStreams(); got != 3 {
+		t.Fatalf("maxConcurrentStreams=%d, want 3 (InFlight+Waiters)", got)
 	}
-	srv := grpc.NewServer(gate.ServerOptions()...)
-	objSrv := &testObjectServer{}
-	// Deliberately register directly without gate.RegisterService.
-	// Note: Capabilities checks CopyRequest in handler; use BeginUpload or a plain handler!
-	upSrv := &testUploadServer{}
-	objectsv1.RegisterUploadServiceServer(srv, upSrv)
-	objectsv1.RegisterObjectServiceServer(srv, objSrv)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = srv.Serve(lis)
-	}()
-	cc, err := grpc.NewClient("passthrough:///"+lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		srv.Stop()
-		<-done
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = cc.Close()
-		srv.Stop()
-		<-done
-	}()
 
-	upClient := objectsv1.NewUploadServiceClient(cc)
+	// Server A uses wrapped registration on the shared gate.
+	wrappedObj := &testObjectServer{}
+	_, cleanupA := startTestGRPCServer(t, gate, wrappedObj, nil)
+	defer cleanupA()
+
+	// Server B shares the SAME gate with raw registration and a spy codec.
+	rawObj := &testObjectServer{}
+	rawUp := &testUploadServer{}
+	spy := &spyCodecV2{inner: gate.Codec()}
+	optsB := append(gate.ServerOptions(), grpc.ForceServerCodecV2(spy))
+	ccB, cleanupB := startTestGRPCServerWithOpts(t, optsB, func(srv *grpc.Server) {
+		objectsv1.RegisterUploadServiceServer(srv, rawUp)
+		objectsv1.RegisterObjectServiceServer(srv, rawObj)
+	})
+	defer cleanupB()
+
 	ctx, err := AppendSessionMetadata(context.Background(), f.cred, f.proof)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := upClient.BeginUpload(ctx, &objectsv1.BeginUploadRequest{
-		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{7}, 16)},
-	}); err != nil {
-		t.Fatalf("fallback BeginUpload failed: %v", err)
+	objClientB := objectsv1.NewObjectServiceClient(ccB)
+	upClientB := objectsv1.NewUploadServiceClient(ccB)
+
+	// 1. Raw streaming on Server B still requires auth even though Server A wrapped ObjectService.
+	streamNoAuth, err := objClientB.GetObjects(context.Background(), &objectsv1.GetObjectsRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{1}, 16)},
+	})
+	if err == nil {
+		_, err = streamNoAuth.Recv()
 	}
-	// Unknown field fails before handler.
-	before := upSrv.calls.Load()
-	var rawOut []byte
-	bad := wireValue(99, 1)
-	err = cc.Invoke(ctx, objectsv1.UploadService_BeginUpload_FullMethodName, bad, &rawOut, grpc.ForceCodecV2(rawBytesCodec{}))
-	if err == nil || upSrv.calls.Load() != before {
-		t.Fatalf("fallback accepted unknown wire tag: err=%v calls=%d/%d", err, upSrv.calls.Load(), before)
+	if status.Code(err) != codes.Unauthenticated || rawObj.calls.Load() != 0 {
+		t.Fatalf("raw stream bypassed unauthenticated check: err=%v calls=%d", err, rawObj.calls.Load())
 	}
-	// Unauthenticated fails before handler.
-	if _, err := upClient.BeginUpload(context.Background(), &objectsv1.BeginUploadRequest{}); status.Code(err) != codes.Unauthenticated || upSrv.calls.Load() != before {
-		t.Fatalf("fallback accepted unauthenticated call: err=%v calls=%d/%d", err, upSrv.calls.Load(), before)
+
+	badProof := *f.proof
+	badProof.Signature = append([]byte(nil), f.proof.Signature...)
+	badProof.Signature[0] ^= 0x55
+	badCtx, err := AppendSessionMetadata(context.Background(), f.cred, &badProof)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Compressed request fails before decompression/handler in fallback mode too.
-	if _, err := upClient.BeginUpload(ctx, &objectsv1.BeginUploadRequest{}, grpc.UseCompressor("gzip")); err == nil || upSrv.calls.Load() != before {
-		t.Fatalf("fallback accepted compressed call: err=%v calls=%d/%d", err, upSrv.calls.Load(), before)
+	streamBadAuth, err := objClientB.GetObjects(badCtx, &objectsv1.GetObjectsRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{2}, 16)},
+	})
+	if err == nil {
+		_, err = streamBadAuth.Recv()
 	}
-	if got := adm.Stats(); got != (authz.AdmissionStats{}) {
-		t.Fatalf("fallback leaked admission state: %+v", got)
+	if status.Code(err) != codes.Unauthenticated || rawObj.calls.Load() != 0 || spy.unmarshalCalls.Load() != 0 {
+		t.Fatalf("raw stream tampered creds reached handler/codec: err=%v calls=%d unmarshal=%d", err, rawObj.calls.Load(), spy.unmarshalCalls.Load())
+	}
+
+	// Valid streaming on Server B succeeds with AdmittedSession & Permit bound.
+	streamOK, err := objClientB.GetObjects(ctx, &objectsv1.GetObjectsRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{3}, 16)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := streamOK.Recv(); err != nil {
+		t.Fatalf("raw stream valid recv failed: %v", err)
+	}
+	if rawObj.calls.Load() != 1 || spy.unmarshalCalls.Load() != 1 {
+		t.Fatalf("expected raw stream to execute 1 handler and 1 StrictCodec call, got calls=%d unmarshal=%d", rawObj.calls.Load(), spy.unmarshalCalls.Load())
+	}
+
+	// 2. Raw unary with well-formed invalid credentials is rejected in tapHandle before codec/handler.
+	beforeUnmarshal := spy.unmarshalCalls.Load()
+	if _, err := upClientB.BeginUpload(badCtx, &objectsv1.BeginUploadRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{4}, 16)},
+	}); status.Code(err) != codes.Unauthenticated || rawUp.calls.Load() != 0 || spy.unmarshalCalls.Load() != beforeUnmarshal {
+		t.Fatalf("raw unary invalid creds reached handler/codec: err=%v calls=%d unmarshal=%d/%d", err, rawUp.calls.Load(), spy.unmarshalCalls.Load(), beforeUnmarshal)
+	}
+
+	// 3. Raw unary even with valid credentials fails closed without running handler.
+	if _, err := upClientB.BeginUpload(ctx, &objectsv1.BeginUploadRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{5}, 16)},
+	}); err == nil || !strings.Contains(err.Error(), "unwrapped unary handler rejected") || rawUp.calls.Load() != 0 {
+		t.Fatalf("raw unary fallback should fail closed before handler: err=%v calls=%d", err, rawUp.calls.Load())
+	}
+
+	// 4. Compressed non-empty unary is rejected before decompression/handler.
+	if _, err := upClientB.BeginUpload(ctx, &objectsv1.BeginUploadRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{6}, 16)},
+	}, grpc.UseCompressor("gzip")); err == nil || !strings.Contains(err.Error(), "compressed request rejected") || rawUp.calls.Load() != 0 {
+		t.Fatalf("fallback accepted compressed call: err=%v calls=%d", err, rawUp.calls.Load())
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for adm.Stats() != (authz.AdmissionStats{}) {
+		if time.Now().After(deadline) {
+			t.Fatalf("fallback leaked admission state: %+v", adm.Stats())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestGRPCAdmissionUnaryPermitHeldThroughSendMsg(t *testing.T) {
+	f := newGRPCAuthFixture(t)
+	limits := authz.DefaultAdmissionLimits()
+	limits.InFlight = 2
+	limits.PerPrincipal = 1
+	limits.Waiters = 0
+	limits.PerPrincipalWaiters = 0
+	adm, err := authz.NewAdmission(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate, err := NewAdmissionGate(GateConfig{Admission: adm, Verifier: f.verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inMarshal := make(chan struct{})
+	releaseMarshal := make(chan struct{})
+	var pauseOnce sync.Once
+	spy := &spyCodecV2{
+		inner: gate.Codec(),
+		marshalHook: func() {
+			pauseOnce.Do(func() {
+				close(inMarshal)
+				<-releaseMarshal
+			})
+		},
+	}
+	objSrv := &testObjectServer{}
+	opts := append(gate.ServerOptions(), grpc.ForceServerCodecV2(spy))
+	cc, cleanup := startTestGRPCServerWithOpts(t, opts, func(srv *grpc.Server) {
+		objectsv1.RegisterObjectServiceServer(gate.Registrar(srv), objSrv)
+	})
+	defer cleanup()
+
+	ctx, err := AppendSessionMetadata(context.Background(), f.cred, f.proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := objectsv1.NewObjectServiceClient(cc)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := client.Capabilities(ctx, validCapabilitiesRequest())
+		errCh <- err
+	}()
+	<-inMarshal
+
+	// Handler has returned and SendMsg -> Marshal is running; permit MUST still be held.
+	if got := adm.Stats(); got.Active != 1 {
+		close(releaseMarshal)
+		t.Fatalf("permit released before SendMsg completed: stats=%+v", got)
+	}
+	if _, err := client.Capabilities(ctx, validCapabilitiesRequest()); status.Code(err) != codes.ResourceExhausted {
+		close(releaseMarshal)
+		t.Fatalf("second RPC overlapped SendMsg response serialization: err=%v", err)
+	}
+	close(releaseMarshal)
+	if err := <-errCh; err != nil {
+		t.Fatalf("first RPC failed: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for adm.Stats() != (authz.AdmissionStats{}) {
+		if time.Now().After(deadline) {
+			t.Fatalf("stats did not drain to zero: %+v", adm.Stats())
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

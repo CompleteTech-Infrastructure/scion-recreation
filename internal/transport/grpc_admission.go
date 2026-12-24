@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"strings"
-	"sync"
 
 	controlv1 "canopy.local/canopy/api/gen/control/v1"
 	objectsv1 "canopy.local/canopy/api/gen/objects/v1"
@@ -79,9 +79,6 @@ type AdmissionGate struct {
 	messageKinds map[protoreflect.FullName]authz.AdmissionRequestKind
 	wireDefaults WireBudget
 	codec        *StrictCodec
-
-	mu      sync.RWMutex
-	wrapped map[string]struct{}
 }
 
 type admittedSessionContextKey struct{}
@@ -266,7 +263,6 @@ func NewAdmissionGate(cfg GateConfig) (*AdmissionGate, error) {
 		policies:     policies,
 		messageKinds: defaultMessageKinds(),
 		wireDefaults: wireDefaults,
-		wrapped:      make(map[string]struct{}),
 	}
 	g.codec = &StrictCodec{gate: g}
 	return g, nil
@@ -280,21 +276,28 @@ func (g *AdmissionGate) Codec() *StrictCodec {
 	return g.codec
 }
 
-func (g *AdmissionGate) maxRecvMsgSize() int {
+func (g *AdmissionGate) maxReadOrBeginRecvMsgSize() int {
 	var maxBytes uint64
 	for _, k := range []authz.AdmissionRequestKind{
 		authz.AdmissionReadRequest,
 		authz.AdmissionBeginRequest,
-		authz.AdmissionUploadRequest,
 	} {
 		if b, err := g.admission.RequestBound(k); err == nil && b > maxBytes {
 			maxBytes = b
 		}
 	}
-	if maxBytes == 0 || maxBytes > maxUploadWireBytes {
-		return maxUploadWireBytes
+	if maxBytes == 0 || maxBytes > maxWireBudgetBytes {
+		return maxWireBudgetBytes
 	}
 	return int(maxBytes)
+}
+
+func (g *AdmissionGate) maxUploadRecvMsgSize() int {
+	b, err := g.admission.RequestBound(authz.AdmissionUploadRequest)
+	if err != nil || b == 0 || b > maxUploadWireBytes {
+		return maxUploadWireBytes
+	}
+	return int(b)
 }
 
 func (g *AdmissionGate) maxSendMsgSize() int {
@@ -305,17 +308,48 @@ func (g *AdmissionGate) maxSendMsgSize() int {
 	return int(b)
 }
 
-// ServerOptions returns the grpc.ServerOption set enforcing pre-decode admission,
-// uncompressed wire limits, session verification, and strict original-wire checks.
+func (g *AdmissionGate) maxConcurrentStreams() uint32 {
+	total := g.admission.ConcurrencyBound()
+	if total == 0 {
+		return 1
+	}
+	if total > math.MaxUint32-1 {
+		return math.MaxUint32 - 1
+	}
+	return uint32(total)
+}
+
+// ServerOptions returns the grpc.ServerOption set for read and BeginUpload RPCs
+// (2 MiB max receive ceiling enforced before allocation at the length-prefix
+// stage), bounded stream concurrency, and strict pre-decode admission.
 func (g *AdmissionGate) ServerOptions() []grpc.ServerOption {
 	if g == nil {
 		return nil
 	}
+	return g.serverOptionsForTier(g.maxReadOrBeginRecvMsgSize(), false)
+}
+
+// UploadServerOptions returns the grpc.ServerOption set for upload chunk/finish
+// listeners (8 MiB max receive ceiling enforced at the length-prefix stage),
+// rejecting non-upload methods on HTTP/2 headers before reading DATA frames.
+func (g *AdmissionGate) UploadServerOptions() []grpc.ServerOption {
+	if g == nil {
+		return nil
+	}
+	return g.serverOptionsForTier(g.maxUploadRecvMsgSize(), true)
+}
+
+func (g *AdmissionGate) serverOptionsForTier(maxRecv int, uploadOnly bool) []grpc.ServerOption {
+	tapFn := g.tapHandle
+	if uploadOnly {
+		tapFn = g.tapHandleUpload
+	}
 	return []grpc.ServerOption{
-		grpc.MaxRecvMsgSize(g.maxRecvMsgSize()),
+		grpc.MaxRecvMsgSize(maxRecv),
 		grpc.MaxSendMsgSize(g.maxSendMsgSize()),
+		grpc.MaxConcurrentStreams(g.maxConcurrentStreams()),
 		grpc.RPCDecompressor(rejectGzipDecompressor{}),
-		grpc.InTapHandle(g.tapHandle),
+		grpc.InTapHandle(tapFn),
 		grpc.ForceServerCodecV2(g.codec),
 		grpc.StatsHandler(&gateStatsHandler{gate: g}),
 		grpc.ChainUnaryInterceptor(g.UnaryServerInterceptor()),
@@ -335,17 +369,19 @@ func (g *AdmissionGate) methodPolicy(fullMethod string) (MethodPolicy, bool) {
 	return p, ok
 }
 
-func (g *AdmissionGate) markWrapped(fullMethod string) {
-	g.mu.Lock()
-	g.wrapped[fullMethod] = struct{}{}
-	g.mu.Unlock()
+type gateRegistrar struct {
+	gate *AdmissionGate
+	reg  grpc.ServiceRegistrar
 }
 
-func (g *AdmissionGate) isWrapped(fullMethod string) bool {
-	g.mu.RLock()
-	_, ok := g.wrapped[fullMethod]
-	g.mu.RUnlock()
-	return ok
+func (r gateRegistrar) RegisterService(desc *grpc.ServiceDesc, impl any) {
+	r.gate.RegisterService(r.reg, desc, impl)
+}
+
+// Registrar adapts reg so generated pb.Register*Server helpers automatically
+// wrap service descriptors with AdmissionGate.
+func (g *AdmissionGate) Registrar(reg grpc.ServiceRegistrar) grpc.ServiceRegistrar {
+	return gateRegistrar{gate: g, reg: reg}
 }
 
 // RegisterService wraps desc so authentication, per-principal admission, and
@@ -367,7 +403,6 @@ func (g *AdmissionGate) WrapServiceDesc(desc *grpc.ServiceDesc) *grpc.ServiceDes
 		wrapped.Methods = make([]grpc.MethodDesc, len(desc.Methods))
 		for i, md := range desc.Methods {
 			fullMethod := "/" + desc.ServiceName + "/" + md.MethodName
-			g.markWrapped(fullMethod)
 			orig := md.Handler
 			policy, hasPolicy := g.methodPolicy(fullMethod)
 			wrapped.Methods[i] = grpc.MethodDesc{
@@ -376,17 +411,28 @@ func (g *AdmissionGate) WrapServiceDesc(desc *grpc.ServiceDesc) *grpc.ServiceDes
 					if !hasPolicy {
 						return nil, status.Error(codes.Unimplemented, "unimplemented")
 					}
-					if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil && slot.err != nil {
-						return nil, slot.err
-					}
 					if err := checkIncomingCompression(ctx); err != nil {
 						return nil, err
 					}
-					permit, vs, err := g.authenticateAndAcquire(ctx)
-					if err != nil {
-						return nil, err
+					var permit *authz.AdmissionPermit
+					var vs authz.VerifiedSession
+					if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil {
+						if slot.err != nil {
+							return nil, slot.err
+						}
+						if slot.permit != nil {
+							// Keep slot.permit held through stream.SendMsg until stats.End.
+							permit, vs = slot.permit, slot.session
+						}
 					}
-					defer permit.Release()
+					if permit == nil {
+						var err error
+						permit, vs, err = g.authenticateAndAcquire(ctx)
+						if err != nil {
+							return nil, err
+						}
+						defer permit.Release()
+					}
 					ctx = ContextWithAdmittedSession(ctx, permit, vs)
 					wrappedDec := func(msg any) error {
 						pm := messageV2Of(msg)
@@ -432,7 +478,6 @@ func (g *AdmissionGate) WrapServiceDesc(desc *grpc.ServiceDesc) *grpc.ServiceDes
 		wrapped.Streams = make([]grpc.StreamDesc, len(desc.Streams))
 		for i, sd := range desc.Streams {
 			fullMethod := "/" + desc.ServiceName + "/" + sd.StreamName
-			g.markWrapped(fullMethod)
 			orig := sd.Handler
 			policy, hasPolicy := g.methodPolicy(fullMethod)
 			clientStreams := sd.ClientStreams
@@ -441,21 +486,36 @@ func (g *AdmissionGate) WrapServiceDesc(desc *grpc.ServiceDesc) *grpc.ServiceDes
 				ServerStreams: sd.ServerStreams,
 				ClientStreams: sd.ClientStreams,
 				Handler: func(srv any, ss grpc.ServerStream) error {
+					ctx := ss.Context()
+					if admitted, ok := AdmittedSessionFromContext(ctx); ok && admitted.Permit != nil {
+						if _, wrappedStream := ss.(*admittedServerStream); wrappedStream {
+							return orig(srv, ss)
+						}
+					}
 					if !hasPolicy {
 						return status.Error(codes.Unimplemented, "unimplemented")
-					}
-					ctx := ss.Context()
-					if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil && slot.err != nil {
-						return slot.err
 					}
 					if err := checkIncomingCompression(ctx); err != nil {
 						return err
 					}
-					permit, vs, err := g.authenticateAndAcquire(ctx)
-					if err != nil {
-						return err
+					var permit *authz.AdmissionPermit
+					var vs authz.VerifiedSession
+					if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil {
+						if slot.err != nil {
+							return slot.err
+						}
+						if slot.permit != nil {
+							permit, vs = slot.permit, slot.session
+						}
 					}
-					defer permit.Release()
+					if permit == nil {
+						var err error
+						permit, vs, err = g.authenticateAndAcquire(ctx)
+						if err != nil {
+							return err
+						}
+						defer permit.Release()
+					}
 					ctx = ContextWithAdmittedSession(ctx, permit, vs)
 					return orig(srv, &admittedServerStream{
 						ServerStream: ss,
@@ -521,20 +581,36 @@ func (s *admittedServerStream) RecvMsg(m any) error {
 	return nil
 }
 
-// tapHandle rejects compressed requests, unknown methods, and missing/malformed
-// credential metadata on HTTP/2 HEADERS before any DATA frame is read.
+// tapHandle rejects compressed requests, unknown methods, and missing/invalid
+// credential proofs on HTTP/2 HEADERS before any DATA frame is read.
 // It never blocks on Admission queues because HTTP/2 connection mutexes are held.
 func (g *AdmissionGate) tapHandle(ctx context.Context, info *tap.Info) (context.Context, error) {
+	return g.tapCheck(ctx, info, false)
+}
+
+func (g *AdmissionGate) tapHandleUpload(ctx context.Context, info *tap.Info) (context.Context, error) {
+	return g.tapCheck(ctx, info, true)
+}
+
+func (g *AdmissionGate) tapCheck(ctx context.Context, info *tap.Info, uploadOnly bool) (context.Context, error) {
 	if info == nil {
 		return ctx, status.Error(codes.InvalidArgument, "invalid request")
 	}
 	if err := checkMetadataCompression(info.Header); err != nil {
 		return ctx, err
 	}
-	if _, ok := g.methodPolicy(info.FullMethodName); !ok {
+	p, ok := g.methodPolicy(info.FullMethodName)
+	if !ok {
 		return ctx, status.Error(codes.Unimplemented, "unimplemented")
 	}
-	if _, _, err := g.extractor(ctx, info.Header); err != nil {
+	if uploadOnly && p.Kind != authz.AdmissionUploadRequest {
+		return ctx, status.Error(codes.Unimplemented, "upload listener admits upload RPCs only")
+	}
+	cred, proof, err := g.extractor(ctx, info.Header)
+	if err != nil {
+		return ctx, status.Error(codes.Unauthenticated, "unauthenticated")
+	}
+	if _, err := g.verifier.VerifySession(ctx, cred, proof); err != nil {
 		return ctx, status.Error(codes.Unauthenticated, "unauthenticated")
 	}
 	return ctx, nil
@@ -604,9 +680,6 @@ func (h *gateStatsHandler) HandleRPC(ctx context.Context, rs stats.RPCStats) {
 		}
 	case *stats.Begin:
 		if slot.err != nil {
-			return
-		}
-		if h.gate.isWrapped(slot.fullMethod) {
 			return
 		}
 		if !slot.hasPolicy {
@@ -681,9 +754,6 @@ func (g *AdmissionGate) StreamServerInterceptor() grpc.StreamServerInterceptor {
 		}
 		if info == nil {
 			return status.Error(codes.Unimplemented, "unimplemented")
-		}
-		if g.isWrapped(info.FullMethod) {
-			return handler(srv, ss)
 		}
 		if err := checkIncomingCompression(ctx); err != nil {
 			return err
@@ -797,8 +867,10 @@ func (c *StrictCodec) unmarshalAdmitted(data mem.BufferSlice, target *admittedWi
 	if size > bound || size > target.budget.MaxBytes {
 		return status.Error(codes.ResourceExhausted, "resource exhausted")
 	}
+	reader := data.Reader()
+	defer func() { _ = reader.Close() }()
 	var rawBuf bytes.Buffer
-	copied, err := target.permit.CopyRequest(target.ctx, &rawBuf, data.Reader(), target.kind, size, 1, false)
+	copied, err := target.permit.CopyRequest(target.ctx, &rawBuf, reader, target.kind, size, 1, false)
 	if err != nil {
 		return mapWireOrAdmissionError(err)
 	}
@@ -816,53 +888,11 @@ func (c *StrictCodec) unmarshalAdmitted(data mem.BufferSlice, target *admittedWi
 	return nil
 }
 
-func (c *StrictCodec) unmarshalFallback(data mem.BufferSlice, v any) error {
-	msg := messageV2Of(v)
-	if msg == nil || c == nil || c.gate == nil {
-		return status.Error(codes.InvalidArgument, "invalid request")
-	}
-	n := data.Len()
-	if n < 0 {
-		return status.Error(codes.InvalidArgument, "invalid request")
-	}
-	size := uint64(n)
-	desc := msg.ProtoReflect().Descriptor()
-	kind, ok := c.gate.messageKinds[desc.FullName()]
-	if !ok {
-		kind = authz.AdmissionReadRequest
-	}
-	bound, err := c.gate.admission.RequestBound(kind)
-	if err != nil {
-		return mapWireOrAdmissionError(err)
-	}
-	if size > bound {
-		return status.Error(codes.ResourceExhausted, "resource exhausted")
-	}
-	budget := c.gate.wireDefaults
-	if kind == authz.AdmissionUploadRequest {
-		budget.MaxBytes = bound
-	} else if budget.MaxBytes > bound {
-		budget.MaxBytes = bound
-	}
-	if size > budget.MaxBytes {
-		return status.Error(codes.ResourceExhausted, "resource exhausted")
-	}
-	var rawBuf bytes.Buffer
-	copied, err := io.Copy(&rawBuf, io.LimitReader(data.Reader(), int64(bound)+1))
-	if err != nil {
-		return status.Error(codes.InvalidArgument, "invalid request")
-	}
-	if copied < 0 || uint64(copied) != size || uint64(copied) > bound {
-		return status.Error(codes.ResourceExhausted, "resource exhausted")
-	}
-	raw := rawBuf.Bytes()
-	if err := validateWireForKind(context.Background(), raw, desc, budget, kind); err != nil {
-		return mapWireOrAdmissionError(err)
-	}
-	if err := proto.Unmarshal(raw, msg); err != nil {
-		return status.Error(codes.InvalidArgument, "invalid request")
-	}
-	return nil
+func (c *StrictCodec) unmarshalFallback(_ mem.BufferSlice, _ any) error {
+	// Raw-registered unary handlers pass bare proto messages before
+	// UnaryServerInterceptor runs and without ctx/slot/MethodPolicy/Permit.
+	// Fail closed before reading, copying, or decoding any bytes.
+	return status.Error(codes.FailedPrecondition, "unwrapped unary handler rejected: register via AdmissionGate")
 }
 
 func validateWireForKind(ctx context.Context, raw []byte, desc protoreflect.MessageDescriptor, budget WireBudget, kind authz.AdmissionRequestKind) error {
