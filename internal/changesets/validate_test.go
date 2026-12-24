@@ -712,7 +712,8 @@ func TestValidateDetachedMergePayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in.Committer = &committer
+	committerIn := committer
+	in.Committer = &committerIn
 	wantMessage := []byte("Update the guide")
 	wantEncoding := []byte("UTF-8")
 	in.Message = append([]byte(nil), wantMessage...)
