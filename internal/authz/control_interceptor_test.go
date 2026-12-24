@@ -1,6 +1,7 @@
 package authz_test
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"sync"
@@ -328,4 +329,213 @@ func TestSourceAccessConcurrentPolicyUpdate(t *testing.T) {
 	}
 	// The completed batch is not a lease: the old engine cannot authorize again.
 	sourceCheck(t, e, authz.SourceAccess{Paths: []authz.SourcePathAccess{sourcePath("a", authz.PathRead)}}, false)
+}
+
+func assertUniformDenied(t *testing.T, err error) {
+	t.Helper()
+	if err != authz.ErrPathDenied || err.Error() != "resource unavailable" {
+		t.Fatalf("expected uniform ErrPathDenied, got %v", err)
+	}
+}
+
+func fullAccessEngine(t *testing.T, extraCaps ...authz.RepositoryCapability) (*authz.RepositoryPolicyEngine, *authz.PathPolicyEngine) {
+	t.Helper()
+	p := repositoryTestPolicy()
+	p.Roles[0].Allow = append(p.Roles[0].Allow, extraCaps...)
+	r := repositoryTestEngine(t, p, repositoryTestClock)
+	e, err := authz.NewPathPolicy(authz.PathPolicy{Scope: p.Scope, Rules: []authz.PathRule{
+		pathRule(authz.PathSelector{Root: true}, pathActions, nil),
+		pathRule(pathSelection("secret"), nil, []authz.PathAction{authz.PathRead, authz.PathWrite}),
+		pathRule(pathSelection("readonly"), []authz.PathAction{authz.PathRead}, []authz.PathAction{authz.PathWrite}),
+	}}, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r, e
+}
+
+func TestDiffAuthorizationAndOutputFiltering(t *testing.T) {
+	r, e := fullAccessEngine(t, authz.RepositoryMetadataRead, authz.RepositoryHistoryRead)
+	id, scope := pathIdentity(), repositoryTestScope()
+
+	if d, err := e.AuthorizeDiff(context.Background(), id, scope, 0, authz.DiffAccess{
+		OldRevision: "refs/heads/historical-alias", NewRevision: "refs/heads/main",
+	}); err != nil || !d.Allowed {
+		t.Fatalf("repo diff: %+v %v", d, err)
+	}
+	if _, err := e.AuthorizeDiff(context.Background(), id, scope, 0, authz.DiffAccess{
+		Paths: []authz.PathSelector{pathSelection("public/a"), pathSelection("secret/b")},
+	}); err == nil {
+		t.Fatal("expected denied path in diff input to fail")
+	} else {
+		assertUniformDenied(t, err)
+	}
+	// Invalid path error must be indistinguishable from denied path error.
+	if _, err := e.AuthorizeDiff(context.Background(), id, scope, 0, authz.DiffAccess{
+		Paths: []authz.PathSelector{pathSelection("../secret/b")},
+	}); err == nil {
+		t.Fatal("expected invalid path to fail")
+	} else {
+		assertUniformDenied(t, err)
+	}
+
+	entries := []authz.DiffOutputEntry{
+		{Path: []byte("public/ok")},
+		{Path: []byte("secret/hidden")},
+		{Path: []byte("public/from-secret"), HasOldPath: true, OldPath: []byte("secret/src")},
+		{Path: []byte("secret/to-secret"), HasOldPath: true, OldPath: []byte("public/src")},
+		{Path: []byte("public/renamed"), HasOldPath: true, OldPath: []byte("public/old")},
+	}
+	visible, dec, err := e.FilterDiffEntries(context.Background(), id, scope, 0, true, true, entries)
+	if err != nil || !dec.Allowed || len(visible) != 2 ||
+		!bytes.Equal(visible[0].Path, []byte("public/ok")) ||
+		!bytes.Equal(visible[1].Path, []byte("public/renamed")) ||
+		!bytes.Equal(visible[1].OldPath, []byte("public/old")) {
+		t.Fatalf("filtered diff mismatch: visible=%+v dec=%+v err=%v", visible, dec, err)
+	}
+	// Mutating input slices must not affect returned cloned entries.
+	entries[0].Path[0] = 'X'
+	if !bytes.Equal(visible[0].Path, []byte("public/ok")) {
+		t.Fatal("FilterDiffEntries aliased caller path bytes")
+	}
+	// All-hidden diff must be indistinguishable from an empty diff.
+	onlyHidden, decEmpty, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, []authz.DiffOutputEntry{
+		{Path: []byte("secret/only")},
+	})
+	if err != nil || !decEmpty.Allowed || len(onlyHidden) != 0 {
+		t.Fatalf("expected empty slice for all-hidden diff, got %+v %v", onlyHidden, err)
+	}
+	// Stale policy version rejected after policy update.
+	p := repositoryTestPolicy()
+	p.Version = 1
+	admin := repositoryTestIdentity("fixture-issuer", "administrator", authz.Human, repositoryTestAudience)
+	if err := r.Update(context.Background(), admin, scope, 0, p); err != nil {
+		t.Fatal(err)
+	}
+	if out, d, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, entries); out != nil || d.Allowed {
+		t.Fatalf("stale diff engine allowed: %+v %+v %v", out, d, err)
+	} else {
+		assertUniformDenied(t, err)
+	}
+}
+
+func TestHistoryAuthorizationAndHistoricalRevisionFiltering(t *testing.T) {
+	_, eNoHist := fullAccessEngine(t)
+	_, e := fullAccessEngine(t, authz.RepositoryHistoryRead)
+	id, scope := pathIdentity(), repositoryTestScope()
+
+	// History requires RepositoryHistoryRead even on readable public paths.
+	if _, err := eNoHist.AuthorizeHistory(context.Background(), id, scope, 0, authz.HistoryAccess{
+		Revision: "refs/tags/v0.1", Path: pathSelection("public/file"),
+	}); err == nil {
+		t.Fatal("expected missing history capability to deny")
+	} else {
+		assertUniformDenied(t, err)
+	}
+	if d, err := e.AuthorizeHistory(context.Background(), id, scope, 0, authz.HistoryAccess{
+		Revision: "refs/tags/v0.1", Path: pathSelection("public/file"),
+	}); err != nil || !d.Allowed {
+		t.Fatalf("history allow failed: %+v %v", d, err)
+	}
+	// Historical revision or metadata flag without RepositoryMetadataRead denies.
+	for _, acc := range []authz.HistoryAccess{
+		{Revision: "HEAD~10", Path: pathSelection("secret/file")},
+		{Revision: "HEAD", Path: authz.PathSelector{Root: true}},
+		{Revision: "HEAD", Path: pathSelection("public/file"), IncludeMetadata: true},
+	} {
+		if _, err := e.AuthorizeHistory(context.Background(), id, scope, 0, acc); err == nil {
+			t.Fatalf("expected denial for %+v", acc)
+		} else {
+			assertUniformDenied(t, err)
+		}
+	}
+
+	hist := []authz.HistoryOutputEntry{
+		{Path: []byte("public/cur")},
+		{Path: []byte("secret/old-name")},
+		{Path: []byte("public/cur"), HasSourcePath: true, SourcePath: []byte("secret/copied-from")},
+		{Path: []byte("public/cur"), HasSourcePath: true, SourcePath: []byte("public/copied-from")},
+	}
+	visible, dec, err := e.FilterHistoryEntries(context.Background(), id, scope, 0, false, hist)
+	if err != nil || !dec.Allowed || len(visible) != 2 ||
+		!bytes.Equal(visible[0].Path, []byte("public/cur")) ||
+		!bytes.Equal(visible[1].SourcePath, []byte("public/copied-from")) {
+		t.Fatalf("filtered history mismatch: %+v %+v %v", visible, dec, err)
+	}
+	// Malformed secondary path with HasSourcePath=false must fail closed.
+	if _, _, err := e.FilterHistoryEntries(context.Background(), id, scope, 0, false, []authz.HistoryOutputEntry{
+		{Path: []byte("public/cur"), HasSourcePath: false, SourcePath: []byte("secret/x")},
+	}); err == nil {
+		t.Fatal("expected ambiguous SourcePath to fail closed")
+	} else {
+		assertUniformDenied(t, err)
+	}
+}
+
+func TestMergeAuthorizationAndConflictNonDisclosure(t *testing.T) {
+	_, e := fullAccessEngine(t)
+	id, scope := pathIdentity(), repositoryTestScope()
+
+	if d, err := e.AuthorizeMerge(context.Background(), id, scope, 0, authz.MergeAccess{
+		BaseRevision:  "refs/heads/release",
+		ReadPaths:     [][]byte{[]byte("readonly/base.txt")},
+		WritePaths:    [][]byte{[]byte("public/out.txt")},
+		ConflictPaths: [][]byte{[]byte("public/conflict.txt")},
+	}); err != nil || !d.Allowed {
+		t.Fatalf("merge allow failed: %+v %v", d, err)
+	}
+
+	deniedCases := []authz.MergeAccess{
+		{},
+		{ReadPaths: [][]byte{[]byte("secret/in.txt")}, WritePaths: [][]byte{[]byte("public/out.txt")}},
+		{ReadPaths: [][]byte{[]byte("public/in.txt")}, WritePaths: [][]byte{[]byte("readonly/out.txt")}},
+		{ReadPaths: [][]byte{[]byte("public/in.txt")}, ConflictPaths: [][]byte{[]byte("readonly/conflict.txt")}},
+		{ReadPaths: [][]byte{[]byte("public/in.txt")}, ConflictPaths: [][]byte{[]byte("secret/conflict.txt")}},
+		{WritePaths: [][]byte{[]byte("public/../secret/out.txt")}},
+	}
+	for i, tc := range deniedCases {
+		if d, err := e.AuthorizeMerge(context.Background(), id, scope, 0, tc); d.Allowed {
+			t.Fatalf("case %d unexpectedly allowed: %+v", i, d)
+		} else {
+			assertUniformDenied(t, err)
+		}
+	}
+}
+
+func TestRefAuthorizationAndAliasNonDisclosure(t *testing.T) {
+	_, e := fullAccessEngine(t, authz.RepositoryHistoryRead)
+	id, scope := pathIdentity(), repositoryTestScope()
+
+	if d, err := e.AuthorizeRef(context.Background(), id, scope, 0, authz.RefAccess{
+		Name: []byte("refs/heads/main"), IncludeHistory: true,
+	}); err != nil || !d.Allowed {
+		t.Fatalf("ref read failed: %+v %v", d, err)
+	}
+	if d, err := e.AuthorizeRef(context.Background(), id, scope, 0, authz.RefAccess{
+		Name:          []byte("refs/heads/main"),
+		Write:         true,
+		AffectedPaths: []authz.SourcePathAccess{sourcePath("public/file", authz.PathWrite)},
+	}); err != nil || !d.Allowed {
+		t.Fatalf("ref write failed: %+v %v", d, err)
+	}
+
+	// Reviewer lacks RepositoryWrite; hidden/invalid ref names and denied affected paths share uniform error.
+	reviewer := repositoryTestIdentity("fixture-issuer", "reviewer", authz.Human, repositoryTestAudience)
+	for i, tc := range []struct {
+		who authz.Identity
+		acc authz.RefAccess
+	}{
+		{id, authz.RefAccess{Name: nil}},
+		{id, authz.RefAccess{Name: []byte("refs/heads/\x00bad")}},
+		{id, authz.RefAccess{Name: bytes.Repeat([]byte("r"), 65536)}},
+		{id, authz.RefAccess{Name: []byte("refs/heads/main"), IncludeMetadata: true}},
+		{id, authz.RefAccess{Name: []byte("refs/heads/alt"), Write: true, AffectedPaths: []authz.SourcePathAccess{sourcePath("secret/x", authz.PathWrite)}}},
+		{reviewer, authz.RefAccess{Name: []byte("refs/heads/main"), Write: true}},
+	} {
+		if d, err := e.AuthorizeRef(context.Background(), tc.who, scope, 0, tc.acc); d.Allowed {
+			t.Fatalf("ref case %d unexpectedly allowed", i)
+		} else {
+			assertUniformDenied(t, err)
+		}
+	}
 }
