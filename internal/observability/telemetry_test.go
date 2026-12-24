@@ -391,7 +391,7 @@ func TestCounterSaturation(t *testing.T) {
 
 // fakeObservedComponent models a local caller reporting its own state and work.
 type fakeObservedComponent struct {
-	recorder *Recorder
+	recorder  *Recorder
 	component Component
 }
 
@@ -429,7 +429,10 @@ func TestFakeComponentHealthAndTraceFlow(t *testing.T) {
 	if s.Health[0] != (ComponentHealth{Authority, Healthy}) || s.Health[3] != (ComponentHealth{NodeCache, Healthy}) {
 		t.Fatalf("health recovery not retained: %+v", s.Health)
 	}
-	if len(s.Traces) != 3 || s.DroppedTraces != 0 || s.Traces[0].Outcome != Unavailable || s.Traces[1].Component != Authority || s.Traces[2].Outcome != Success {
+	if len(s.Traces) != 3 || s.DroppedTraces != 0 ||
+		s.Traces[0].Component != NodeCache || s.Traces[0].Operation != Cache || s.Traces[0].Outcome != Unavailable ||
+		s.Traces[1].Component != Authority || s.Traces[1].Operation != Read || s.Traces[1].Outcome != Success ||
+		s.Traces[2].Component != NodeCache || s.Traces[2].Operation != Cache || s.Traces[2].Outcome != Success {
 		t.Fatalf("unexpected trace sequence: %+v", s.Traces)
 	}
 	correlation := s.Traces[0].Correlation
