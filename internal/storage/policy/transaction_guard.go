@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"reflect"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"canopy.local/canopy/internal/authz"
 	"canopy.local/canopy/internal/storage/metadata"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // MetadataScope derives selectors from this Store's authenticated record. The
@@ -51,9 +53,13 @@ func currentRealTx(tx pgx.Tx) bool {
 	}
 	v = v.Elem()
 	closed, nested, commit := v.FieldByName("closed"), v.FieldByName("savepointNum"), v.FieldByName("commitQuery")
-	return closed.IsValid() && closed.Kind() == reflect.Bool && !closed.Bool() &&
-		nested.IsValid() && nested.Kind() == reflect.Int64 && nested.Int() == 0 &&
-		commit.IsValid() && commit.Kind() == reflect.String && commit.String() == ""
+	if !closed.IsValid() || closed.Kind() != reflect.Bool || closed.Bool() ||
+		!nested.IsValid() || nested.Kind() != reflect.Int64 || nested.Int() != 0 ||
+		!commit.IsValid() || commit.Kind() != reflect.String || commit.String() != "" {
+		return false
+	}
+	c := tx.Conn()
+	return c != nil && c.PgConn() != nil && c.PgConn().TxStatus() == 'T'
 }
 
 // CurrentGuard is an opaque, noncopyable, bounded current-policy component. It
@@ -104,41 +110,68 @@ func (s *Store) RecheckCurrent(ctx context.Context, tx pgx.Tx, scope metadata.Sc
 		}
 	}()
 	// Pin search_path before evaluating any guard casts/operators, then tighten
-	// transaction-local safety settings and reset transaction_timeout through '0'
-	// so any larger preset server timer (e.g. 10s) is re-armed to <=5s from BEGIN.
+	// transaction-local safety settings. Anchor the total transaction budget once
+	// in scion.guard_tx_budget_ms so repeated admissions on the same transaction
+	// compute against the original BEGIN deadline without double-subtracting age.
 	if _, err = tx.Exec(work, `SET LOCAL search_path = pg_catalog, pg_temp`); err != nil {
 		return nil, failure(work)
 	}
-	if _, err = tx.Exec(work, `WITH target AS MATERIALIZED (
+	var remainingMS int64
+	if err = tx.QueryRow(work, `WITH anchor AS MATERIALIZED (
  SELECT
+  pg_catalog.current_setting('scion.guard_tx_budget_ms', true) AS raw_budget,
+  pg_catalog.current_setting('transaction_timeout')::pg_catalog.interval AS cur_tx_to,
   (CASE WHEN pg_catalog.current_setting('statement_timeout')::pg_catalog.interval OPERATOR(pg_catalog.=) '0'::pg_catalog.interval THEN 2000 ELSE least(pg_catalog.extract('epoch', pg_catalog.current_setting('statement_timeout')::pg_catalog.interval) OPERATOR(pg_catalog.*) 1000::pg_catalog.numeric, 2000::pg_catalog.numeric) END)::pg_catalog.int8::pg_catalog.text OPERATOR(pg_catalog.||) 'ms' AS stmt_ms,
   (CASE WHEN pg_catalog.current_setting('lock_timeout')::pg_catalog.interval OPERATOR(pg_catalog.=) '0'::pg_catalog.interval THEN 1000 ELSE least(pg_catalog.extract('epoch', pg_catalog.current_setting('lock_timeout')::pg_catalog.interval) OPERATOR(pg_catalog.*) 1000::pg_catalog.numeric, 1000::pg_catalog.numeric) END)::pg_catalog.int8::pg_catalog.text OPERATOR(pg_catalog.||) 'ms' AS lock_ms,
-  (CASE WHEN pg_catalog.current_setting('idle_in_transaction_session_timeout')::pg_catalog.interval OPERATOR(pg_catalog.=) '0'::pg_catalog.interval THEN 5000 ELSE least(pg_catalog.extract('epoch', pg_catalog.current_setting('idle_in_transaction_session_timeout')::pg_catalog.interval) OPERATOR(pg_catalog.*) 1000::pg_catalog.numeric, 5000::pg_catalog.numeric) END)::pg_catalog.int8::pg_catalog.text OPERATOR(pg_catalog.||) 'ms' AS idle_ms,
-  greatest(1::pg_catalog.numeric, pg_catalog.floor((least(
-   CASE WHEN pg_catalog.current_setting('transaction_timeout')::pg_catalog.interval OPERATOR(pg_catalog.=) '0'::pg_catalog.interval THEN 5.0::pg_catalog.numeric ELSE pg_catalog.extract('epoch', pg_catalog.current_setting('transaction_timeout')::pg_catalog.interval) END,
-   5.0::pg_catalog.numeric
-  ) OPERATOR(pg_catalog.-) pg_catalog.extract('epoch', pg_catalog.clock_timestamp() OPERATOR(pg_catalog.-) pg_catalog.transaction_timestamp())) OPERATOR(pg_catalog.*) 1000::pg_catalog.numeric))::pg_catalog.int8::pg_catalog.text OPERATOR(pg_catalog.||) 'ms' AS tx_ms
+  (CASE WHEN pg_catalog.current_setting('idle_in_transaction_session_timeout')::pg_catalog.interval OPERATOR(pg_catalog.=) '0'::pg_catalog.interval THEN 5000 ELSE least(pg_catalog.extract('epoch', pg_catalog.current_setting('idle_in_transaction_session_timeout')::pg_catalog.interval) OPERATOR(pg_catalog.*) 1000::pg_catalog.numeric, 5000::pg_catalog.numeric) END)::pg_catalog.int8::pg_catalog.text OPERATOR(pg_catalog.||) 'ms' AS idle_ms
+),
+budget AS MATERIALIZED (
+ SELECT
+  anchor.stmt_ms, anchor.lock_ms, anchor.idle_ms,
+  (CASE
+   WHEN anchor.raw_budget IS NOT NULL AND anchor.raw_budget OPERATOR(pg_catalog.~) '^[0-9]+$'::pg_catalog.text
+    THEN greatest(1::pg_catalog.numeric, least(anchor.raw_budget::pg_catalog.numeric, 5000::pg_catalog.numeric))
+   ELSE least(5000::pg_catalog.numeric, CASE WHEN anchor.cur_tx_to OPERATOR(pg_catalog.=) '0'::pg_catalog.interval THEN 5000::pg_catalog.numeric ELSE pg_catalog.extract('epoch', anchor.cur_tx_to) OPERATOR(pg_catalog.*) 1000::pg_catalog.numeric END)
+  END) AS total_ms
+ FROM anchor
+),
+calc AS MATERIALIZED (
+ SELECT
+  budget.stmt_ms, budget.lock_ms, budget.idle_ms,
+  budget.total_ms::pg_catalog.int8::pg_catalog.text AS budget_str,
+  pg_catalog.floor(budget.total_ms OPERATOR(pg_catalog.-) (pg_catalog.extract('epoch', pg_catalog.clock_timestamp() OPERATOR(pg_catalog.-) pg_catalog.transaction_timestamp()) OPERATOR(pg_catalog.*) 1000::pg_catalog.numeric))::pg_catalog.int8 AS rem_ms
+ FROM budget
 ),
 cleared AS MATERIALIZED (
- SELECT target.stmt_ms, target.lock_ms, target.idle_ms, target.tx_ms,
+ SELECT calc.stmt_ms, calc.lock_ms, calc.idle_ms, calc.budget_str, calc.rem_ms,
   pg_catalog.set_config('transaction_timeout', '0', true)
- FROM target
+ FROM calc
+ WHERE calc.rem_ms OPERATOR(pg_catalog.>) 0::pg_catalog.int8
 )
 SELECT
+ cleared.rem_ms,
+ pg_catalog.set_config('scion.guard_tx_budget_ms', cleared.budget_str, true),
  pg_catalog.set_config('statement_timeout', cleared.stmt_ms, true),
  pg_catalog.set_config('lock_timeout', cleared.lock_ms, true),
  pg_catalog.set_config('idle_in_transaction_session_timeout', cleared.idle_ms, true),
- pg_catalog.set_config('transaction_timeout', cleared.tx_ms, true),
+ pg_catalog.set_config('transaction_timeout', cleared.rem_ms::pg_catalog.text OPERATOR(pg_catalog.||) 'ms', true),
  pg_catalog.set_config('synchronous_commit', 'on', true)
-FROM cleared`); err != nil {
+FROM cleared`).Scan(&remainingMS, new(string), new(string), new(string), new(string), new(string), new(string)); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, metadata.ErrFailedPrecondition
+		}
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "25P04" {
+			return nil, metadata.ErrFailedPrecondition
+		}
 		return nil, failure(work)
 	}
 	var age float64
-	if err = tx.QueryRow(work, `SELECT pg_catalog.extract('epoch', pg_catalog.clock_timestamp() OPERATOR(pg_catalog.-) pg_catalog.transaction_timestamp())::pg_catalog.float8`).Scan(&age); err != nil || age < 0 || age >= 5 {
+	if err = tx.QueryRow(work, `SELECT pg_catalog.extract('epoch', pg_catalog.clock_timestamp() OPERATOR(pg_catalog.-) pg_catalog.transaction_timestamp())::pg_catalog.float8`).Scan(&age); err != nil || age < 0 || age >= 5 || remainingMS <= 0 {
 		return nil, metadata.ErrFailedPrecondition
 	}
 	cancel()
-	g.work, g.cancel = context.WithTimeout(ctx, transactionBudget-time.Duration(age*float64(time.Second)))
+	g.work, g.cancel = context.WithTimeout(ctx, time.Duration(remainingMS)*time.Millisecond)
 	if err = g.verifyTransaction(); err != nil {
 		return nil, err
 	}
@@ -190,16 +223,69 @@ func (g *CurrentGuard) verifyTransactionState(requireSameXID bool) error {
 	if !currentRealTx(g.tx) {
 		return metadata.ErrPermissionDenied
 	}
-	if _, err := g.tx.Exec(g.work, `SET LOCAL search_path = pg_catalog, pg_temp`); err != nil {
-		return failure(g.work)
-	}
+	var batch pgx.Batch
+	batch.Queue(`SET LOCAL search_path = pg_catalog, pg_temp`)
 	var isolation, readOnly, user, session, fsync, fullPage, syncCommit, xid string
 	var age float64
 	var bounded, rootOnly bool
-	if err := g.tx.QueryRow(g.work, txStateQuerySQL).Scan(&isolation, &readOnly, &user, &session, &fsync, &fullPage, &syncCommit, &xid, &age, &bounded, &rootOnly); err != nil {
+	rearmed := true
+	if !requireSameXID {
+		batch.Queue(txStateQuerySQL)
+	} else {
+		// Re-arm transaction_timeout from the anchored BEGIN budget when valid,
+		// so recoverable savepoint errors cannot silently clear PostgreSQL's timer.
+		batch.Queue(`WITH x AS MATERIALIZED (SELECT pg_catalog.pg_current_xact_id() AS id),
+pre AS MATERIALIZED (
+ SELECT
+  pg_catalog.current_setting('transaction_isolation') AS isolation,
+  pg_catalog.current_setting('transaction_read_only') AS read_only,
+  current_user AS cur_user,
+  session_user AS sess_user,
+  pg_catalog.current_setting('fsync') AS fsync,
+  pg_catalog.current_setting('full_page_writes') AS full_page,
+  pg_catalog.current_setting('synchronous_commit') AS sync_commit,
+  x.id::pg_catalog.text AS xid,
+  pg_catalog.extract('epoch', pg_catalog.clock_timestamp() OPERATOR(pg_catalog.-) pg_catalog.transaction_timestamp())::pg_catalog.float8 AS age,
+  (`+txTimeoutsBoundedSQL+`) AS bounded,
+  `+txRootLockSQL+` AS root_only,
+  pg_catalog.current_setting('scion.guard_tx_budget_ms', true) AS raw_budget
+ FROM x
+),
+calc AS MATERIALIZED (
+ SELECT pre.*,
+  (CASE
+   WHEN pre.raw_budget IS NOT NULL AND pre.raw_budget OPERATOR(pg_catalog.~) '^[0-9]+$'::pg_catalog.text
+    THEN pg_catalog.floor(greatest(1::pg_catalog.numeric, least(pre.raw_budget::pg_catalog.numeric, 5000::pg_catalog.numeric)) OPERATOR(pg_catalog.-) (pre.age::pg_catalog.numeric OPERATOR(pg_catalog.*) 1000::pg_catalog.numeric))::pg_catalog.int8
+   ELSE 0::pg_catalog.int8
+  END) AS rem_ms
+ FROM pre
+),
+cleared AS MATERIALIZED (
+ SELECT calc.rem_ms, pg_catalog.set_config('transaction_timeout', '0', true)
+ FROM calc
+ WHERE calc.bounded AND calc.root_only AND calc.rem_ms OPERATOR(pg_catalog.>) 0::pg_catalog.int8
+   AND calc.xid OPERATOR(pg_catalog.=) $1
+)
+SELECT
+ calc.isolation, calc.read_only, calc.cur_user, calc.sess_user,
+ calc.fsync, calc.full_page, calc.sync_commit, calc.xid, calc.age,
+ calc.bounded, calc.root_only,
+ coalesce((SELECT pg_catalog.set_config('transaction_timeout', cleared.rem_ms::pg_catalog.text OPERATOR(pg_catalog.||) 'ms', true) IS NOT NULL FROM cleared), false)
+FROM calc`, g.xid)
+	}
+	br := g.tx.SendBatch(g.work, &batch)
+	_, setErr := br.Exec()
+	var queryErr error
+	if !requireSameXID {
+		queryErr = br.QueryRow().Scan(&isolation, &readOnly, &user, &session, &fsync, &fullPage, &syncCommit, &xid, &age, &bounded, &rootOnly)
+	} else {
+		queryErr = br.QueryRow().Scan(&isolation, &readOnly, &user, &session, &fsync, &fullPage, &syncCommit, &xid, &age, &bounded, &rootOnly, &rearmed)
+	}
+	closeErr := br.Close()
+	if setErr != nil || queryErr != nil || closeErr != nil {
 		return failure(g.work)
 	}
-	if !bounded || !rootOnly || isolation != "read committed" || readOnly != "off" || user != g.owner.roles.Serving || session != user || fsync != "on" || fullPage != "on" || syncCommit != "on" || age < 0 || age >= 5 {
+	if !bounded || !rootOnly || !rearmed || isolation != "read committed" || readOnly != "off" || user != g.owner.roles.Serving || session != user || fsync != "on" || fullPage != "on" || syncCommit != "on" || age < 0 || age >= 5 {
 		return metadata.ErrFailedPrecondition
 	}
 	if requireSameXID && (g.xid == "" || xid != g.xid) {
@@ -280,7 +366,8 @@ func (g *CurrentGuard) enrolled() error {
 
 // verifyFences checks transaction binding/xid/bounds FIRST (so an unverified
 // replacement transaction never acquires locks), then confirms shared
-// HEAD -> credential -> session fences in strict lock order and root lock state.
+// HEAD -> credential -> session fences in strict lock order and re-verifies
+// full transaction state (including durability and root lock) post-fence.
 func (g *CurrentGuard) verifyFences() error {
 	if err := g.verifyTransactionState(true); err != nil {
 		return err
@@ -290,16 +377,17 @@ func (g *CurrentGuard) verifyFences() error {
 	batch.Queue(`SELECT version,digest FROM scion_policy.lock_head_shared($1,$2)`, []byte(c.Tenant), c.Repository[:])
 	batch.Queue(`SELECT * FROM scion_policy.lock_credential_shared($1,$2,$3)`, []byte(c.Tenant), c.Repository[:], c.CredentialHash[:])
 	batch.Queue(`SELECT * FROM scion_policy.lock_session_shared($1,$2,$3)`, []byte(c.Tenant), c.Repository[:], c.Session[:])
-	batch.Queue(`WITH x AS MATERIALIZED (SELECT pg_catalog.pg_current_xact_id() AS id) SELECT x.id::pg_catalog.text,` + txRootLockSQL + ` FROM x`)
+	batch.Queue(txStateQuerySQL)
 	br := g.tx.SendBatch(g.work, &batch)
-	var headErr, credErr, sessErr, rootErr error
+	var headErr, credErr, sessErr, txErr error
 	var version, digest []byte
 	headErr = br.QueryRow().Scan(&version, &digest)
 	credErr = g.scanCredential(br.QueryRow())
 	sessErr = g.scanSession(br.QueryRow())
-	var xid string
-	var rootOnly bool
-	rootErr = br.QueryRow().Scan(&xid, &rootOnly)
+	var isolation, readOnly, user, session, fsync, fullPage, syncCommit, xid string
+	var age float64
+	var bounded, rootOnly bool
+	txErr = br.QueryRow().Scan(&isolation, &readOnly, &user, &session, &fsync, &fullPage, &syncCommit, &xid, &age, &bounded, &rootOnly)
 	closeErr := br.Close()
 	if g.work.Err() != nil {
 		return failure(g.work)
@@ -313,10 +401,10 @@ func (g *CurrentGuard) verifyFences() error {
 	if sessErr != nil {
 		return sessErr
 	}
-	if rootErr != nil || closeErr != nil {
+	if txErr != nil || closeErr != nil {
 		return failure(g.work)
 	}
-	if !rootOnly || g.xid == "" || xid != g.xid {
+	if !bounded || !rootOnly || isolation != "read committed" || readOnly != "off" || user != g.owner.roles.Serving || session != user || fsync != "on" || fullPage != "on" || syncCommit != "on" || age < 0 || age >= 5 || g.xid == "" || xid != g.xid {
 		return metadata.ErrFailedPrecondition
 	}
 	return nil
