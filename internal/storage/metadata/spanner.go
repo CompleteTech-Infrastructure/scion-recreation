@@ -1308,7 +1308,7 @@ func decodeSpannerDerivedParents(repo [16]byte, raw []byte) ([]DerivedResult, er
 	return parents, nil
 }
 
-func encodeRefResult(v RefValue) ([]byte, error) {
+func encodeSpannerRefResult(v RefValue) ([]byte, error) {
 	rawID, err := v.Target.TypedID().MarshalBinary()
 	if err != nil {
 		return nil, ErrInvalidArgument
@@ -1320,7 +1320,7 @@ func encodeRefResult(v RefValue) ([]byte, error) {
 	return out, nil
 }
 
-func decodeRefResult(raw []byte) (RefValue, error) {
+func decodeSpannerRefResult(raw []byte) (RefValue, error) {
 	if len(raw) != 1+model.TypedIDSize+8 || raw[0] != spannerRefResultVersion {
 		return RefValue{}, ErrCorruptData
 	}
@@ -2004,7 +2004,7 @@ func (s *Spanner) CASRef(ctx context.Context, scope Scope, cas RefCAS) (RefValue
 			if de != nil {
 				return nil, de
 			}
-			val, de := decodeRefResult(storedResult)
+			val, de := decodeSpannerRefResult(storedResult)
 			if de != nil {
 				return nil, de
 			}
@@ -2078,7 +2078,7 @@ func (s *Spanner) CASRef(ctx context.Context, scope Scope, cas RefCAS) (RefValue
 		if e != nil {
 			return nil, e
 		}
-		encodedRef, e := encodeRefResult(nextVal)
+		encodedRef, e := encodeSpannerRefResult(nextVal)
 		if e != nil {
 			return nil, e
 		}
@@ -2598,7 +2598,7 @@ type spannerOutboxCursor struct {
 	event EventID
 }
 
-func encodeOutboxCursor(repo [16]byte, c spannerOutboxCursor) string {
+func encodeSpannerOutboxCursor(repo [16]byte, c spannerOutboxCursor) string {
 	repoDigest := sha256.Sum256(repo[:])
 	raw := make([]byte, 0, 1+8+1+32+1+len(c.event))
 	raw = append(raw, spannerOutboxCursorVer)
@@ -2610,7 +2610,7 @@ func encodeOutboxCursor(repo [16]byte, c spannerOutboxCursor) string {
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
-func decodeOutboxCursor(repo [16]byte, cursor string) (spannerOutboxCursor, bool, error) {
+func decodeSpannerOutboxCursor(repo [16]byte, cursor string) (spannerOutboxCursor, bool, error) {
 	if cursor == "" {
 		return spannerOutboxCursor{}, false, nil
 	}
@@ -2658,7 +2658,7 @@ func (s *Spanner) ListOutbox(ctx context.Context, scope Scope, query OutboxQuery
 	if err := query.Validate(); err != nil {
 		return OutboxPage{}, err
 	}
-	cur, hasCursor, err := decodeOutboxCursor(scope.Repository, query.Cursor)
+	cur, hasCursor, err := decodeSpannerOutboxCursor(scope.Repository, query.Cursor)
 	if err != nil {
 		return OutboxPage{}, err
 	}
@@ -2815,7 +2815,7 @@ func (s *Spanner) ListOutbox(ctx context.Context, scope Scope, query OutboxQuery
 		out.Items = items
 		if hasMore {
 			last := pending[len(pending)-1]
-			out.NextCursor = encodeOutboxCursor(scope.Repository, spannerOutboxCursor{
+			out.NextCursor = encodeSpannerOutboxCursor(scope.Repository, spannerOutboxCursor{
 				shard: last.shard,
 				route: last.route,
 				event: last.event,
