@@ -388,3 +388,65 @@ func TestCounterSaturation(t *testing.T) {
 		}
 	}
 }
+
+// fakeObservedComponent models a local caller reporting its own state and work.
+type fakeObservedComponent struct {
+	recorder  *Recorder
+	component Component
+}
+
+func (f fakeObservedComponent) health(t *testing.T, state Health) {
+	t.Helper()
+	if err := f.recorder.SetHealth(f.component, state); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f fakeObservedComponent) complete(t *testing.T, operation Operation, outcome Outcome, latency time.Duration, id []byte) {
+	t.Helper()
+	record(t, f.recorder, f.component, operation, outcome, latency, id)
+}
+
+// TestFakeComponentHealthAndTraceFlow checks a caller's local observations across
+// failure and recovery. The recorder does not probe component health itself.
+func TestFakeComponentHealthAndTraceFlow(t *testing.T) {
+	r := recorder(t, 3)
+	authority := fakeObservedComponent{r, Authority}
+	cache := fakeObservedComponent{r, NodeCache}
+	requestID := []byte("request-00000001")
+	authority.health(t, Healthy)
+	cache.health(t, Degraded)
+	if got := r.Snapshot().Health[3]; got != (ComponentHealth{NodeCache, Degraded}) {
+		t.Fatalf("degraded health not retained: %+v", got)
+	}
+	cache.complete(t, Cache, Unavailable, 2*time.Millisecond, requestID)
+	authority.complete(t, Read, Success, 5*time.Millisecond, requestID)
+	cache.health(t, Healthy)
+	cache.complete(t, Cache, Success, time.Millisecond, requestID)
+
+	b, s := emitted(t, r)
+	labels(t, s)
+	if s.Health[0] != (ComponentHealth{Authority, Healthy}) || s.Health[3] != (ComponentHealth{NodeCache, Healthy}) {
+		t.Fatalf("health recovery not retained: %+v", s.Health)
+	}
+	if len(s.Traces) != 3 || s.DroppedTraces != 0 ||
+		s.Traces[0].Component != NodeCache || s.Traces[0].Operation != Cache || s.Traces[0].Outcome != Unavailable ||
+		s.Traces[1].Component != Authority || s.Traces[1].Operation != Read || s.Traces[1].Outcome != Success ||
+		s.Traces[2].Component != NodeCache || s.Traces[2].Operation != Cache || s.Traces[2].Outcome != Success {
+		t.Fatalf("unexpected trace sequence: %+v", s.Traces)
+	}
+	correlation := s.Traces[0].Correlation
+	if correlation == "" || s.Traces[1].Correlation != correlation || s.Traces[2].Correlation != correlation || bytes.Contains(b, requestID) {
+		t.Fatal("cross-component correlation or request ID redaction failed")
+	}
+	counts := map[Component]map[Outcome]uint64{}
+	for _, m := range s.Metrics {
+		if counts[m.Component] == nil {
+			counts[m.Component] = map[Outcome]uint64{}
+		}
+		counts[m.Component][m.Outcome] += m.Count
+	}
+	if len(s.Metrics) != 3 || counts[NodeCache][Unavailable] != 1 || counts[NodeCache][Success] != 1 || counts[Authority][Success] != 1 {
+		t.Fatalf("unexpected metric accounting: %+v", s.Metrics)
+	}
+}
