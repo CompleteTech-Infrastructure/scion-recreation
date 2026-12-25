@@ -1642,7 +1642,7 @@ func TestPublishResolvedTreeMergeBlocksUnresolvedAndHidden(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	ctx := context.Background()
 	repoID := [16]byte{21}
-	_, pathEngine, id, authScope := testAuthFixture(t, now)
+	repoEngine, pathEngine, id, authScope := testAuthFixture(t, now)
 
 	path := func(s string) model.Path {
 		out, err := model.NewPath([]byte(s))
@@ -1760,6 +1760,7 @@ func TestPublishResolvedTreeMergeBlocksUnresolvedAndHidden(t *testing.T) {
 		tv := &fakeTreeValidator{}
 		return meta, tv, MergePublishPorts{
 			Authz:      pathEngine,
+			RepoAuthz:  repoEngine,
 			Changesets: changesets.Ports{Aliases: fakeAliasLookup{state: changesets.AliasAbsentState}, Trees: tv},
 			Metadata:   meta,
 		}
@@ -1902,6 +1903,7 @@ func TestPublishResolvedTreeMergeBlocksUnresolvedAndHidden(t *testing.T) {
 	}
 	metaBump, tvBump, portsBump := newHarness(left.ID, right.ID)
 	portsBump.Authz = bumpPath
+	portsBump.RepoAuthz = bumpRepo
 	tvBump.onValidate = func() {
 		next := bumpPolicy
 		next.Version = 1
@@ -1911,5 +1913,106 @@ func TestPublishResolvedTreeMergeBlocksUnresolvedAndHidden(t *testing.T) {
 	}
 	if res, err := PublishResolvedTreeMerge(ctx, id, fullReq, portsBump); err != authz.ErrPathDenied || res.Published || metaBump.publishCall != 0 {
 		t.Fatalf("stale policy published: res=%+v err=%v pubCalls=%d", res, err, metaBump.publishCall)
+	}
+
+	// 8. RepositoryRead-only caller and missing RepoAuthz MUST fail closed even on empty/no-op merge.
+	readOnlyPolicy := authz.RepositoryPolicy{
+		Scope:   authScope,
+		Roles:   []authz.RepositoryRole{{Name: "reader", Allow: []authz.RepositoryCapability{authz.RepositoryRead}}},
+		Members: []authz.RepositoryMember{{Principal: id.Principal, Active: true, Roles: []string{"reader"}}},
+	}
+	roRepo, err := authz.NewRepositoryPolicy(readOnlyPolicy, id.Audience, func() (time.Time, error) { return now, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	roPath, err := authz.NewPathPolicy(authz.PathPolicy{
+		Scope: authScope,
+		Rules: []authz.PathRule{
+			{Principal: id.Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse}},
+			{Principal: id.Principal, Selector: authz.PathSelector{Path: []byte("public")}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathRead, authz.PathWrite}},
+		},
+	}, roRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noopReq := baseReq
+	noopReq.Selected = [3]model.ChangesetID{base.ID, base.ID, base.ID}
+	noopReq.Sources = []derived.TreeSourceFrame{base}
+	metaNoWrite, _, portsNoWrite := newHarness(base.ID)
+	portsNoWrite.Authz = roPath
+	portsNoWrite.RepoAuthz = roRepo
+	if res, err := PublishResolvedTreeMerge(ctx, id, noopReq, portsNoWrite); err != authz.ErrPathDenied || res.Published || metaNoWrite.publishCall != 0 {
+		t.Fatalf("read-only user published no-op merge: res=%+v err=%v pubCalls=%d", res, err, metaNoWrite.publishCall)
+	}
+	portsNilRepo := portsNoWrite
+	portsNilRepo.RepoAuthz = nil
+	if res, err := PublishResolvedTreeMerge(ctx, id, noopReq, portsNilRepo); err != authz.ErrPathDenied || res.Published || metaNoWrite.publishCall != 0 {
+		t.Fatalf("nil RepoAuthz published no-op merge: res=%+v err=%v pubCalls=%d", res, err, metaNoWrite.publishCall)
+	}
+
+	// 9. Caller-supplied Parents must keep FirstParent == Selected[1] (and empty for BaseRoot).
+	badParentReq := fullReq
+	badParentReq.Parents = []model.ChangesetID{right.ID, left.ID}
+	if res, err := PublishResolvedTreeMerge(ctx, id, badParentReq, ports); err != ErrFileState || res.Published || meta.publishCall != 0 {
+		t.Fatalf("mismatched first parent accepted: res=%+v err=%v pubCalls=%d", res, err, meta.publishCall)
+	}
+	badRootReq := fullReq
+	badRootReq.Base = changesets.BaseExpectation{Mode: changesets.BaseRoot}
+	badRootReq.Parents = []model.ChangesetID{left.ID}
+	if res, err := PublishResolvedTreeMerge(ctx, id, badRootReq, ports); err != ErrFileState || res.Published || meta.publishCall != 0 {
+		t.Fatalf("BaseRoot with non-empty parents accepted: res=%+v err=%v pubCalls=%d", res, err, meta.publishCall)
+	}
+
+	// 10. Batched SourceAccess handles >1 MiB aggregate path bytes in FilterFileConflicts and PublishResolvedTreeMerge.
+	var largeConflicts []PathFileConflict
+	var largeOpsRight []model.Operation
+	reg1, reg2 := fileFixture(t, model.SetRegular, "x"), fileFixture(t, model.SetRegular, "y")
+	comp := string(bytes.Repeat([]byte{'d'}, 255))
+	basePrefix := "public/"
+	for d := 0; d < 28; d++ {
+		basePrefix += comp + "/"
+	}
+	for d := 0; d < 10; d++ {
+		dirPrefix := basePrefix + string([]byte{'s', byte('0' + d)}) + "/"
+		for f := 0; f < 16; f++ {
+			name := dirPrefix + string([]byte{'f', byte('a' + f)})
+			lp := path(name)
+			largeConflicts = append(largeConflicts, PathFileConflict{Path: lp, Sides: FileConflict{fileFixture(t, model.SetRegular, "b"), reg1, reg2}})
+			if len(largeOpsRight) < 80 {
+				largeOpsRight = append(largeOpsRight, opSet(lp, model.SetRegular, "del2"))
+			}
+		}
+	}
+	filteredLarge, err := FilterFileConflicts(ctx, pathEngine, id, authScope, 0, largeConflicts)
+	if err != nil || len(filteredLarge) != 160 {
+		t.Fatalf("large FilterFileConflicts (>1 MiB path bytes) failed: len=%d err=%v", len(filteredLarge), err)
+	}
+	largeBase := makeCommit(nil)
+	largeLeft := makeCommit([]model.ChangesetID{largeBase.ID})
+	largeRight := makeCommit([]model.ChangesetID{largeBase.ID}, largeOpsRight...)
+	metaLarge, tvLarge, portsLarge := newHarness(largeLeft.ID, largeRight.ID)
+	largeEnum := derived.TreeEntriesBudget{Graph: graph.Graph, Entries: 512, PathBytes: 4 << 20}
+	largeReplay := mergeBudget.Replay
+	largeReplay.SourceBytes = 8 << 20
+	largeMergeBudget := TreeFilesMergeBudget{
+		Replay:      largeReplay,
+		Enumeration: [3]derived.TreeEntriesBudget{largeEnum, largeEnum, largeEnum},
+		Merge:       FileMergeBudget{Entries: 512, PathBytes: 2 << 20, Payload: 64 << 10},
+	}
+	largeReq := MergePublishRequest{
+		Scope:           scope,
+		AuthScope:       authScope,
+		Selected:        [3]model.ChangesetID{largeBase.ID, largeLeft.ID, largeRight.ID},
+		Sources:         []derived.TreeSourceFrame{largeBase, largeLeft, largeRight},
+		Blobs:           blobs,
+		Mutation:        metadata.Mutation{Key: "merge-large", RequestDigest: [32]byte{2}},
+		Event:           "evt-merge-large",
+		Base:            changesets.BaseExpectation{Mode: changesets.BaseDetached},
+		MergeBudget:     largeMergeBudget,
+		PrepBudget:      FilePreparationBudget{Entries: 512, PathBytes: 2 << 20, Payload: 64 << 10, Frames: 128 << 10},
+		ChangesetBudget: changesets.Budget{MaxPayloadBytes: 4 << 20, MaxParents: 8, MaxOperations: 512, MaxAliasBytes: 256, MaxDuration: 5 * time.Second, Tree: csBudget.Tree},
+	}
+	if res, err := PublishResolvedTreeMerge(ctx, id, largeReq, portsLarge); err != nil || !res.Published || metaLarge.publishCall != 1 || tvLarge.calls != 1 {
+		t.Fatalf("large PublishResolvedTreeMerge (>1 MiB path bytes) failed: res=%+v err=%v pubCalls=%d", res, err, metaLarge.publishCall)
 	}
 }

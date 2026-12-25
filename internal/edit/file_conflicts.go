@@ -1191,26 +1191,13 @@ func FilterFileConflicts(ctx context.Context, engine *authz.PathPolicyEngine, id
 			Action:    authz.PathRead,
 		})
 	}
-	if len(checks) > 0 {
-		if _, err := engine.EvaluateSourceAccess(ctx, identity, scope, policyVersion, authz.SourceAccess{Paths: checks}); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
-			}
-			return nil, authz.ErrPathDenied
-		}
-	} else if _, err := engine.Evaluate(ctx, identity, scope, policyVersion, authz.PathSelector{Root: true}, authz.PathTraverse); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		return nil, authz.ErrPathDenied
-	}
-	if err := ctx.Err(); err != nil {
+	if err := evaluateSourceAccessBatched(ctx, engine, identity, scope, policyVersion, checks); err != nil {
 		return nil, err
 	}
 	return visible, nil
 }
 
-func authorizePathActions(ctx context.Context, engine *authz.PathPolicyEngine, identity authz.Identity, scope authz.RepositoryScope, policyVersion uint64, reads, writes []model.Path) error {
+func evaluateSourceAccessBatched(ctx context.Context, engine *authz.PathPolicyEngine, identity authz.Identity, scope authz.RepositoryScope, policyVersion uint64, checks []authz.SourcePathAccess) error {
 	if engine == nil {
 		return authz.ErrPathDenied
 	}
@@ -1218,6 +1205,51 @@ func authorizePathActions(ctx context.Context, engine *authz.PathPolicyEngine, i
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
+		return authz.ErrPathDenied
+	}
+	if len(checks) == 0 {
+		return ctx.Err()
+	}
+	batches := 0
+	for i := 0; i < len(checks); {
+		var batchBytes int
+		end := i
+		for end < len(checks) && end-i < authz.MaxSourceAccessPaths {
+			n := len(checks[end].Selection.Path)
+			if n > authz.MaxSourceAccessBytes {
+				return ErrFileBudget
+			}
+			if batchBytes+n > authz.MaxSourceAccessBytes {
+				break
+			}
+			batchBytes += n
+			end++
+		}
+		if end == i {
+			return ErrFileBudget
+		}
+		if _, err := engine.EvaluateSourceAccess(ctx, identity, scope, policyVersion, authz.SourceAccess{Paths: checks[i:end]}); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return authz.ErrPathDenied
+		}
+		batches++
+		i = end
+	}
+	if batches > 1 {
+		if _, err := engine.Evaluate(ctx, identity, scope, policyVersion, authz.PathSelector{Root: true}, authz.PathTraverse); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return authz.ErrPathDenied
+		}
+	}
+	return ctx.Err()
+}
+
+func authorizePathActions(ctx context.Context, engine *authz.PathPolicyEngine, identity authz.Identity, scope authz.RepositoryScope, policyVersion uint64, reads, writes []model.Path) error {
+	if engine == nil {
 		return authz.ErrPathDenied
 	}
 	var checks []authz.SourcePathAccess
@@ -1233,39 +1265,20 @@ func authorizePathActions(ctx context.Context, engine *authz.PathPolicyEngine, i
 		}
 		checks = append(checks, authz.SourcePathAccess{Selection: authz.PathSelector{Path: p.Bytes()}, Action: authz.PathWrite})
 	}
-	for start := 0; start < len(checks); start += authz.MaxSourceAccessPaths {
-		end := min(start+authz.MaxSourceAccessPaths, len(checks))
-		if _, err := engine.EvaluateSourceAccess(ctx, identity, scope, policyVersion, authz.SourceAccess{Paths: checks[start:end]}); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			return authz.ErrPathDenied
-		}
-	}
-	if len(checks) > authz.MaxSourceAccessPaths {
-		if _, err := engine.Evaluate(ctx, identity, scope, policyVersion, authz.PathSelector{Root: true}, authz.PathTraverse); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			return authz.ErrPathDenied
-		}
-	}
-	return ctx.Err()
+	return evaluateSourceAccessBatched(ctx, engine, identity, scope, policyVersion, checks)
 }
 
 func authorizeMergeExecution(ctx context.Context, ports MergePublishPorts, identity authz.Identity, scope authz.RepositoryScope, policyVersion uint64, reads, writes []model.Path) error {
-	if err := authorizePathActions(ctx, ports.Authz, identity, scope, policyVersion, reads, writes); err != nil {
-		return err
+	if ports.RepoAuthz == nil {
+		return authz.ErrPathDenied
 	}
-	if len(writes) == 0 && ports.RepoAuthz != nil {
-		if _, err := ports.RepoAuthz.Evaluate(ctx, identity, scope, policyVersion, authz.RepositoryWrite); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			return authz.ErrPathDenied
+	if _, err := ports.RepoAuthz.Evaluate(ctx, identity, scope, policyVersion, authz.RepositoryWrite); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
+		return authz.ErrPathDenied
 	}
-	return ctx.Err()
+	return authorizePathActions(ctx, ports.Authz, identity, scope, policyVersion, reads, writes)
 }
 
 // MergePublishRequest binds an authorized merge, optional explicit resolutions,
@@ -1321,7 +1334,7 @@ func PublishResolvedTreeMerge(ctx context.Context, identity authz.Identity, req 
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
-	if ports.Authz == nil {
+	if ports.Authz == nil || ports.RepoAuthz == nil {
 		return zero, authz.ErrPathDenied
 	}
 	if uint64(len(req.Resolutions)) > 4096 {
@@ -1334,10 +1347,23 @@ func PublishResolvedTreeMerge(ctx context.Context, identity authz.Identity, req 
 		}
 		resPaths = append(resPaths, r.Path)
 	}
-	if err := authorizePathActions(ctx, ports.Authz, identity, req.AuthScope, req.Scope.PolicyVersion, resPaths, resPaths); err != nil {
+	if err := authorizeMergeExecution(ctx, ports, identity, req.AuthScope, req.Scope.PolicyVersion, resPaths, resPaths); err != nil {
 		return zero, err
 	}
 	if ports.Metadata == nil || req.Scope.Principal == "" || req.Scope.Session == "" {
+		return zero, ErrFileState
+	}
+	parents := append([]model.ChangesetID(nil), req.Parents...)
+	if req.Base.Mode == changesets.BaseRoot {
+		if len(parents) > 0 {
+			return zero, ErrFileState
+		}
+	} else if len(parents) == 0 {
+		parents = []model.ChangesetID{req.Selected[1]}
+		if req.Selected[2] != req.Selected[1] {
+			parents = append(parents, req.Selected[2])
+		}
+	} else if parents[0] != req.Selected[1] {
 		return zero, ErrFileState
 	}
 	rawEntries, usage, err := deriveCanonicalTreeFileEntries(ctx, req.Scope.Repository, req.Selected, req.Sources, req.Blobs, req.MergeBudget)
@@ -1375,13 +1401,6 @@ func PublishResolvedTreeMerge(ctx context.Context, identity authz.Identity, req 
 	}
 	if err := checkPresentAncestors(ctx, resolved); err != nil {
 		return zero, err
-	}
-	parents := append([]model.ChangesetID(nil), req.Parents...)
-	if len(parents) == 0 && req.Base.Mode != changesets.BaseRoot {
-		parents = []model.ChangesetID{req.Selected[1]}
-		if req.Selected[2] != req.Selected[1] {
-			parents = append(parents, req.Selected[2])
-		}
 	}
 	var readPaths, writePaths []model.Path
 	var deltaEntries []ResolvedFileEntry
