@@ -1,0 +1,247 @@
+# Canopy reproducible local deployment (OPS-02 / R48).
+# Starts durable PostgreSQL 18.7 metadata, private filesystem blob storage,
+# authority, regional cache, and node-daemon cache with strict health-gated
+# startup/restart ordering and fail-closed missing-dependency rejection.
+# Required images and database credentials must be provided explicitly (`:?`);
+# no mock services or silent fallback defaults are permitted.
+
+name: canopy-local
+
+networks:
+  canopy-authority-net:
+    driver: bridge
+    internal: true
+  canopy-cache-net:
+    driver: bridge
+    internal: true
+
+volumes:
+  pg-metadata-data:
+  blob-store-data:
+  regional-cache-data:
+  node-cache-data:
+  node-socket-run:
+
+services:
+  postgres-metadata:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: ${CANOPY_POSTGRES_USER:?CANOPY_POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${CANOPY_POSTGRES_PASSWORD:?CANOPY_POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${CANOPY_POSTGRES_DB:-canopy_metadata}
+      PGDATA: /var/lib/postgresql/18/docker
+    command:
+      - postgres
+      - -c
+      - fsync=on
+      - -c
+      - synchronous_commit=on
+      - -c
+      - full_page_writes=on
+      - -c
+      - listen_addresses=*
+      - -c
+      - max_connections=100
+      - -c
+      - statement_timeout=5000
+      - -c
+      - lock_timeout=1000
+      - -c
+      - transaction_timeout=10000
+      - -c
+      - idle_in_transaction_session_timeout=5000
+    volumes:
+      - pg-metadata-data:/var/lib/postgresql:rw
+    networks:
+      - canopy-authority-net
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >
+          pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" &&
+          test "$$(PGPASSWORD="$$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc
+          "SELECT count(*) FROM pg_settings WHERE (name IN ('fsync','synchronous_commit','full_page_writes') AND setting = 'on') OR (name = 'data_directory' AND setting = '/var/lib/postgresql/18/docker')")" = '4'
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  blob-storage:
+    image: alpine:3.21
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+    volumes:
+      - blob-store-data:/var/lib/canopy/blobs:rw
+      - regional-cache-data:/var/lib/canopy/regional-cache:rw
+      - node-cache-data:/var/lib/canopy/node-cache:rw
+      - node-socket-run:/var/run/canopy:rw
+    networks:
+      - canopy-authority-net
+    command:
+      - /bin/sh
+      - -eu
+      - -c
+      - >
+        mkdir -p /var/lib/canopy/blobs/.staging /var/lib/canopy/regional-cache /var/lib/canopy/node-cache /var/run/canopy &&
+        chown "${CANOPY_UID:-65532}:${CANOPY_GID:-65532}" /var/lib/canopy/blobs /var/lib/canopy/blobs/.staging /var/lib/canopy/regional-cache /var/lib/canopy/node-cache /var/run/canopy &&
+        chmod 0700 /var/lib/canopy/blobs /var/lib/canopy/blobs/.staging /var/lib/canopy/regional-cache /var/lib/canopy/node-cache /var/run/canopy &&
+        trap 'exit 0' TERM INT;
+        while :; do sleep 3600 & wait $$!; done
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >
+          test -d /var/lib/canopy/blobs/.staging &&
+          test "$$(stat -c '%a:%u:%g' /var/lib/canopy/blobs)" = "700:${CANOPY_UID:-65532}:${CANOPY_GID:-65532}" &&
+          test "$$(stat -c '%a:%u:%g' /var/lib/canopy/blobs/.staging)" = "700:${CANOPY_UID:-65532}:${CANOPY_GID:-65532}" &&
+          test "$$(stat -c '%a:%u:%g' /var/lib/canopy/regional-cache)" = "700:${CANOPY_UID:-65532}:${CANOPY_GID:-65532}" &&
+          test "$$(stat -c '%a:%u:%g' /var/lib/canopy/node-cache)" = "700:${CANOPY_UID:-65532}:${CANOPY_GID:-65532}" &&
+          test "$$(stat -c '%a:%u:%g' /var/run/canopy)" = "700:${CANOPY_UID:-65532}:${CANOPY_GID:-65532}"
+      interval: 5s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  authority:
+    image: ${CANOPY_AUTHORITY_IMAGE:?CANOPY_AUTHORITY_IMAGE is required (mock fallback forbidden)}
+    user: "${CANOPY_UID:-65532}:${CANOPY_GID:-65532}"
+    restart: on-failure:3
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      postgres-metadata:
+        condition: service_healthy
+        restart: true
+      blob-storage:
+        condition: service_healthy
+        restart: true
+    networks:
+      - canopy-authority-net
+    volumes:
+      - blob-store-data:/var/lib/canopy/blobs:rw
+    environment:
+      CANOPY_COMPONENT: authority
+      CANOPY_TIER: authority
+      CANOPY_LISTEN_ADDR: 0.0.0.0:9443
+      CANOPY_HEALTH_ADDR: 127.0.0.1:9444
+      CANOPY_AUDIENCE: ${CANOPY_AUTHORITY_AUDIENCE:-canopy://authority.local/v1}
+      CANOPY_POSTGRES_DSN: postgres://${CANOPY_POSTGRES_USER:?CANOPY_POSTGRES_USER is required}:${CANOPY_POSTGRES_PASSWORD:?CANOPY_POSTGRES_PASSWORD is required}@postgres-metadata:5432/${CANOPY_POSTGRES_DB:-canopy_metadata}?sslmode=disable
+      CANOPY_BLOB_ROOT: /var/lib/canopy/blobs
+      CANOPY_ALLOW_MOCK_SERVICES: "false"
+      CANOPY_FAIL_ON_MISSING_DEP: "true"
+      CANOPY_REQUIRE_REAL_STORAGE: "true"
+      CANOPY_ADMISSION_IN_FLIGHT: "8"
+      CANOPY_ADMISSION_WAITERS: "64"
+      CANOPY_REVOCATION_MAX_SECONDS: "30"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O - http://127.0.0.1:9444/readyz | grep -q '"healthy":true'
+      interval: 5s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  regional-cache:
+    image: ${CANOPY_REGIONAL_CACHE_IMAGE:?CANOPY_REGIONAL_CACHE_IMAGE is required (mock fallback forbidden)}
+    user: "${CANOPY_UID:-65532}:${CANOPY_GID:-65532}"
+    restart: on-failure:3
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      authority:
+        condition: service_healthy
+        restart: true
+      blob-storage:
+        condition: service_healthy
+        restart: true
+    networks:
+      - canopy-authority-net
+      - canopy-cache-net
+    volumes:
+      - regional-cache-data:/var/lib/canopy/regional-cache:rw
+    environment:
+      CANOPY_COMPONENT: regional_cache
+      CANOPY_TIER: regional
+      CANOPY_LISTEN_ADDR: 0.0.0.0:9445
+      CANOPY_HEALTH_ADDR: 127.0.0.1:9446
+      CANOPY_AUDIENCE: ${CANOPY_REGIONAL_AUDIENCE:-canopy://regional-cache.local/v1}
+      CANOPY_UPSTREAM_TIER: authority
+      CANOPY_UPSTREAM_ADDR: authority:9443
+      CANOPY_UPSTREAM_AUDIENCE: ${CANOPY_AUTHORITY_AUDIENCE:-canopy://authority.local/v1}
+      CANOPY_CACHE_DIR: /var/lib/canopy/regional-cache
+      CANOPY_CACHE_MAX_DISK_BYTES: ${CANOPY_REGIONAL_MAX_DISK_BYTES:-4294967296}
+      CANOPY_MAX_CONCURRENT_MISSES: "64"
+      CANOPY_MAX_WAITERS_PER_MISS: "16"
+      CANOPY_MAX_TOTAL_PENDING_WAITERS: "128"
+      CANOPY_UPSTREAM_TIMEOUT: 15s
+      CANOPY_ALLOW_MOCK_SERVICES: "false"
+      CANOPY_FAIL_ON_MISSING_DEP: "true"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O - http://127.0.0.1:9446/readyz | grep -q '"healthy":true'
+      interval: 5s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  node-cache:
+    image: ${CANOPY_NODE_CACHE_IMAGE:?CANOPY_NODE_CACHE_IMAGE is required (mock fallback forbidden)}
+    user: "${CANOPY_UID:-65532}:${CANOPY_GID:-65532}"
+    restart: on-failure:3
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      regional-cache:
+        condition: service_healthy
+        restart: true
+      blob-storage:
+        condition: service_healthy
+        restart: true
+    networks:
+      - canopy-cache-net
+    volumes:
+      - node-cache-data:/var/lib/canopy/node-cache:rw
+      - node-socket-run:/var/run/canopy:rw
+    environment:
+      CANOPY_COMPONENT: node_cache
+      CANOPY_TIER: node
+      CANOPY_SOCKET_DIR: /var/run/canopy
+      CANOPY_SOCKET_NAME: node.sock
+      CANOPY_SOCKET_DIR_MODE: "0700"
+      CANOPY_SOCKET_MODE: "0600"
+      CANOPY_ALLOWED_PEER_UIDS: ${CANOPY_ALLOWED_PEER_UIDS:?CANOPY_ALLOWED_PEER_UIDS is required (non-root UID)}
+      CANOPY_HEALTH_ADDR: 127.0.0.1:9448
+      CANOPY_AUDIENCE: ${CANOPY_NODE_AUDIENCE:-canopy://node-cache.local/v1}
+      CANOPY_UPSTREAM_TIER: regional
+      CANOPY_UPSTREAM_ADDR: regional-cache:9445
+      CANOPY_UPSTREAM_AUDIENCE: ${CANOPY_REGIONAL_AUDIENCE:-canopy://regional-cache.local/v1}
+      CANOPY_CACHE_DIR: /var/lib/canopy/node-cache
+      CANOPY_CACHE_MAX_DISK_BYTES: ${CANOPY_NODE_MAX_DISK_BYTES:-2147483648}
+      CANOPY_ALLOW_AUTHORITY_BYPASS: "false"
+      CANOPY_ALLOW_MOCK_SERVICES: "false"
+      CANOPY_FAIL_ON_MISSING_DEP: "true"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - test -S /var/run/canopy/node.sock && wget -q -O - http://127.0.0.1:9448/readyz | grep -q '"healthy":true'
+      interval: 5s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
