@@ -564,9 +564,9 @@ func (p *Postgres) Publish(ctx context.Context, s Scope, r PublishRequest) (Publ
 		return Publication{}, err
 	}
 	var ret PostgresRetention
-	var committed, ambiguous bool
+	var committed, transferred, ambiguous bool
 	defer func() {
-		if !nilDependency(ret) && !committed && !ambiguous {
+		if !nilDependency(ret) && !(committed && transferred) && !ambiguous {
 			relCtx, stop := context.WithTimeout(context.Background(), time.Second)
 			defer stop()
 			_ = ret.Release(relCtx)
@@ -630,6 +630,7 @@ func (p *Postgres) Publish(ctx context.Context, s Scope, r PublishRequest) (Publ
 		if e = ret.Transfer(ctx, tx); e != nil {
 			return e
 		}
+		transferred = true
 		out = recorded
 		return nil
 	})

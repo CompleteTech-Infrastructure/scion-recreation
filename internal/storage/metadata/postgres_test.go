@@ -587,14 +587,19 @@ func TestPostgresPublishReplayContentReuseAndParentsReal(t *testing.T) {
 		t.Fatalf("outbox row missing: %d %v", outboxCount, err)
 	}
 
-	// Exact replay returns original Publication without transferring a 2nd retention.
+	// Exact replay returns original Publication without transferring a 2nd retention,
+	// and releases the newly acquired preflight retention cleanly.
 	xferBefore := trust.transferred
+	relReplayBefore := trust.released
 	replayPub, err := p.Publish(ctx, s, rootReq)
 	if err != nil || replayPub != pubRoot {
 		t.Fatalf("exact replay mismatch: got %+v err=%v want %+v", replayPub, err, pubRoot)
 	}
 	if trust.transferred != xferBefore {
 		t.Fatalf("replay transferred redundant retention: %d -> %d", xferBefore, trust.transferred)
+	}
+	if trust.released != relReplayBefore+1 {
+		t.Fatalf("replay leaked preflight retention: released %d -> %d", relReplayBefore, trust.released)
 	}
 
 	// Same key with DIFFERENT intent conflicts BEFORE content reuse (even if content already exists).
@@ -608,7 +613,8 @@ func TestPostgresPublishReplayContentReuseAndParentsReal(t *testing.T) {
 		t.Fatalf("same key / different intent: got %v, want ErrConflict", err)
 	}
 
-	// Fresh key with SAME content returns original publication/event WITHOUT binding proposed event.
+	// Fresh key with SAME content returns original publication/event WITHOUT binding proposed event,
+	// and releases the unused preflight retention cleanly.
 	freshKeySameContent := rootReq
 	freshKeySameContent.Mutation.Key = "k-root-2"
 	freshKeySameContent.Event = "evt-unused-later"
@@ -616,9 +622,13 @@ func TestPostgresPublishReplayContentReuseAndParentsReal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	relReuseBefore := trust.released
 	reusedPub, err := p.Publish(ctx, s, freshKeySameContent)
 	if err != nil || reusedPub != pubRoot {
 		t.Fatalf("content reuse mismatch: got %+v err=%v want %+v", reusedPub, err, pubRoot)
+	}
+	if trust.released != relReuseBefore+1 {
+		t.Fatalf("fresh-key content reuse leaked preflight retention: released %d -> %d", relReuseBefore, trust.released)
 	}
 
 	// Child publication with parent=rootReq.ID (and using "evt-unused-later" proving it wasn't bound).
@@ -702,7 +712,10 @@ func TestPostgresPublishConcurrencyRollbackAndUnknownCommitReal(t *testing.T) {
 	ctx := context.Background()
 	s := Scope{Repository: [16]byte{0x09}, Principal: "principal-c", Session: "sess-c"}
 
-	// 1) Concurrent duplicate content under distinct keys: both return same winner, 1 pub, 1 outbox, 2 mutations.
+	// 1) Concurrent duplicate content under distinct keys: both return same winner, 1 pub, 1 outbox, 2 mutations,
+	// 1 retention transferred, and 1 loser preflight retention released.
+	relConcBefore := trust.released
+	xferConcBefore := trust.transferred
 	reqA := buildPublishReq(t, s, "conc-k1", "conc-e1", []byte("concurrent-same"))
 	reqB := buildPublishReq(t, s, "conc-k2", "conc-e2", []byte("concurrent-same"))
 	var wg sync.WaitGroup
@@ -714,6 +727,9 @@ func TestPostgresPublishConcurrencyRollbackAndUnknownCommitReal(t *testing.T) {
 	wg.Wait()
 	if errs[0] != nil || errs[1] != nil || pubs[0] != pubs[1] || pubs[0].ID == "" {
 		t.Fatalf("concurrent duplicate content mismatch: pubs=%+v errs=%v", pubs, errs)
+	}
+	if trust.transferred != xferConcBefore+1 || trust.released != relConcBefore+1 {
+		t.Fatalf("concurrent duplicate content retention accounting wrong: xfer=%d->%d rel=%d->%d", xferConcBefore, trust.transferred, relConcBefore, trust.released)
 	}
 	var pubCount, mutCount, outboxCount int
 	if err := c.QueryRow(ctx, `SELECT count(*) FROM scion_metadata.publications WHERE repository=$1`, s.Repository[:]).Scan(&pubCount); err != nil || pubCount != 1 {
