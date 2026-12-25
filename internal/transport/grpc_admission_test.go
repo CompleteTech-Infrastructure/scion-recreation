@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/encoding"
 	_ "google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/mem"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -795,22 +796,53 @@ func TestGRPCAdmissionRawRegisterFallbackEnforcesAuthAndWire(t *testing.T) {
 		t.Fatalf("expected raw stream to execute 1 handler and 1 StrictCodec call, got calls=%d unmarshal=%d", rawObj.calls.Load(), spy.unmarshalCalls.Load())
 	}
 
-	// 2. Raw unary with well-formed invalid credentials is rejected in tapHandle before codec/handler.
-	beforeUnmarshal := spy.unmarshalCalls.Load()
+	// 2. Raw unary with well-formed invalid credentials returns exact Unauthenticated
+	// (never masked as Internal) and never enters handler.
 	if _, err := upClientB.BeginUpload(badCtx, &objectsv1.BeginUploadRequest{
 		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{4}, 16)},
-	}); status.Code(err) != codes.Unauthenticated || rawUp.calls.Load() != 0 || spy.unmarshalCalls.Load() != beforeUnmarshal {
-		t.Fatalf("raw unary invalid creds reached handler/codec: err=%v calls=%d unmarshal=%d/%d", err, rawUp.calls.Load(), spy.unmarshalCalls.Load(), beforeUnmarshal)
+	}); status.Code(err) != codes.Unauthenticated || rawUp.calls.Load() != 0 {
+		t.Fatalf("raw unary invalid creds: code=%v err=%v calls=%d", status.Code(err), err, rawUp.calls.Load())
 	}
 
-	// 3. Raw unary even with valid credentials fails closed without running handler.
+	// 3. Raw unary when admission is saturated returns exact ResourceExhausted (not Internal).
+	rawObj.streamStarted = make(chan struct{})
+	satCtx, satCancel := context.WithCancel(ctx)
+	satStream, err := objClientB.GetObjects(satCtx, &objectsv1.GetObjectsRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{9}, 16)},
+	})
+	if err != nil {
+		satCancel()
+		t.Fatal(err)
+	}
+	if _, err := satStream.Recv(); err != nil {
+		satCancel()
+		t.Fatal(err)
+	}
+	<-rawObj.streamStarted
+	if _, err := upClientB.BeginUpload(ctx, &objectsv1.BeginUploadRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{11}, 16)},
+	}); status.Code(err) != codes.ResourceExhausted || rawUp.calls.Load() != 0 {
+		satCancel()
+		t.Fatalf("raw unary saturated admission: code=%v err=%v calls=%d", status.Code(err), err, rawUp.calls.Load())
+	}
+	satCancel()
+	rawObj.streamStarted = nil
+	waitSatZero := time.Now().Add(2 * time.Second)
+	for adm.Stats() != (authz.AdmissionStats{}) {
+		if time.Now().After(waitSatZero) {
+			t.Fatalf("saturated admission state did not drain: %+v", adm.Stats())
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 4. Raw unary even with valid credentials fails closed with exact FailedPrecondition.
 	if _, err := upClientB.BeginUpload(ctx, &objectsv1.BeginUploadRequest{
 		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{5}, 16)},
-	}); err == nil || !strings.Contains(err.Error(), "unwrapped unary handler rejected") || rawUp.calls.Load() != 0 {
-		t.Fatalf("raw unary fallback should fail closed before handler: err=%v calls=%d", err, rawUp.calls.Load())
+	}); status.Code(err) != codes.FailedPrecondition || rawUp.calls.Load() != 0 {
+		t.Fatalf("raw unary fallback should fail closed with FailedPrecondition and 0 handler calls: code=%v err=%v calls=%d", status.Code(err), err, rawUp.calls.Load())
 	}
 
-	// 4. Compressed non-empty unary is rejected before decompression/handler.
+	// 5. Compressed non-empty unary is rejected before decompression/handler.
 	if _, err := upClientB.BeginUpload(ctx, &objectsv1.BeginUploadRequest{
 		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{6}, 16)},
 	}, grpc.UseCompressor("gzip")); err == nil || !strings.Contains(err.Error(), "compressed request rejected") || rawUp.calls.Load() != 0 {
@@ -939,4 +971,204 @@ func TestStrictCodecRejectsBeforeProtoUnmarshal(t *testing.T) {
 		t.Fatalf("expected CopyRequest to have run on permit, got %v", err)
 	}
 	_ = encoding.Identity
+}
+
+func TestGRPCAdmissionTapDoesNotBlockMultiplexedIO(t *testing.T) {
+	f := newGRPCAuthFixture(t)
+	inRevCheck := make(chan struct{})
+	releaseRevCheck := make(chan struct{})
+	var blockOnce sync.Once
+	clock := func() (time.Time, error) { return time.Unix(150, 0), nil }
+	resolver, err := authz.NewIdentityResolver(
+		"authority",
+		map[string]map[string]ed25519.PublicKey{"issuer-A": {"key-1": f.idKey.Public().(ed25519.PublicKey)}},
+		clock,
+		func(ctx context.Context, _ authz.IdentityClaims) (authz.RevocationState, error) {
+			blockOnce.Do(func() {
+				close(inRevCheck)
+				select {
+				case <-releaseRevCheck:
+				case <-ctx.Done():
+				}
+			})
+			return authz.RevocationActive, nil
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := authz.NewSessionVerifier(
+		resolver,
+		"authority",
+		map[string]map[string]ed25519.PublicKey{"session-issuer": {"session-key": f.sessKey.Public().(ed25519.PublicKey)}},
+		clock,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adm, err := authz.NewAdmission(authz.DefaultAdmissionLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate, err := NewAdmissionGate(GateConfig{Admission: adm, Verifier: verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	objSrv := &testObjectServer{}
+	cc, cleanup := startTestGRPCServer(t, gate, objSrv, nil)
+	defer cleanup()
+
+	ctx, err := AppendSessionMetadata(context.Background(), f.cred, f.proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := objectsv1.NewObjectServiceClient(cc)
+	firstDone := make(chan error, 1)
+	go func() {
+		_, e := client.Capabilities(ctx, validCapabilitiesRequest())
+		firstDone <- e
+	}()
+	<-inRevCheck
+
+	// While RPC 1 is blocked inside VerifySession/revCheck, RPC 2 on the same
+	// connection must still hit tapHandle and return Unauthenticated immediately.
+	fastCtx, fastCancel := context.WithTimeout(context.Background(), time.Second)
+	defer fastCancel()
+	if _, err := client.Capabilities(fastCtx, validCapabilitiesRequest()); status.Code(err) != codes.Unauthenticated {
+		close(releaseRevCheck)
+		t.Fatalf("multiplexed RPC 2 stalled or wrong code while RPC 1 blocked in VerifySession: %v", err)
+	}
+	close(releaseRevCheck)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first RPC failed: %v", err)
+	}
+}
+
+func TestGRPCAdmissionCrossGateIsolation(t *testing.T) {
+	fA := newGRPCAuthFixture(t)
+	fB := newGRPCAuthFixture(t)
+	fB.idKey = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{33}, 32))
+	fB.sessKey = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{44}, 32))
+	clock := func() (time.Time, error) { return time.Unix(150, 0), nil }
+	resB, err := authz.NewIdentityResolver("authority", map[string]map[string]ed25519.PublicKey{"issuer-A": {"key-1": fB.idKey.Public().(ed25519.PublicKey)}}, clock, func(context.Context, authz.IdentityClaims) (authz.RevocationState, error) {
+		return authz.RevocationActive, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verB, err := authz.NewSessionVerifier(resB, "authority", map[string]map[string]ed25519.PublicKey{"session-issuer": {"session-key": fB.sessKey.Public().(ed25519.PublicKey)}}, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	admA, _ := authz.NewAdmission(authz.DefaultAdmissionLimits())
+	admB, _ := authz.NewAdmission(authz.DefaultAdmissionLimits())
+	gateA, err := NewAdmissionGate(GateConfig{Admission: admA, Verifier: fA.verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateB, err := NewAdmissionGate(GateConfig{Admission: admB, Verifier: verB})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Server options come from gateA, but ObjectService is wrapped with gateB:
+	// gateB MUST NOT trust gateA's slot or admittedServerStream.
+	objSrv := &testObjectServer{}
+	cc, cleanup := startTestGRPCServerWithOpts(t, gateA.ServerOptions(), func(srv *grpc.Server) {
+		gateB.RegisterService(srv, &objectsv1.ObjectService_ServiceDesc, objSrv)
+	})
+	defer cleanup()
+
+	ctxA, err := AppendSessionMetadata(context.Background(), fA.cred, fA.proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := objectsv1.NewObjectServiceClient(cc)
+	if _, err := client.Capabilities(ctxA, validCapabilitiesRequest()); status.Code(err) != codes.Unauthenticated || objSrv.calls.Load() != 0 {
+		t.Fatalf("gateB trusted gateA unary slot: code=%v err=%v calls=%d", status.Code(err), err, objSrv.calls.Load())
+	}
+	streamA, err := client.GetObjects(ctxA, &objectsv1.GetObjectsRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{1}, 16)},
+	})
+	if err == nil {
+		_, err = streamA.Recv()
+	}
+	if status.Code(err) != codes.Unauthenticated || objSrv.calls.Load() != 0 {
+		t.Fatalf("gateB trusted gateA stream wrapper: code=%v err=%v calls=%d", status.Code(err), err, objSrv.calls.Load())
+	}
+}
+
+func TestGRPCAdmissionPolicyOverrideAndUploadOnlyDefense(t *testing.T) {
+	f := newGRPCAuthFixture(t)
+	adm, err := authz.NewAdmission(authz.DefaultAdmissionLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reclassifying built-in Read or BeginUpload to AdmissionUploadRequest must fail.
+	for _, method := range []string{
+		objectsv1.ObjectService_Capabilities_FullMethodName,
+		objectsv1.UploadService_BeginUpload_FullMethodName,
+	} {
+		if _, err := NewAdmissionGate(GateConfig{
+			Admission: adm,
+			Verifier:  f.verifier,
+			MethodPolicies: map[string]MethodPolicy{
+				method: {Kind: authz.AdmissionUploadRequest},
+			},
+		}); !errors.Is(err, authz.ErrAdmissionInvalid) {
+			t.Fatalf("reclassifying %s to Upload should fail closed, got %v", method, err)
+		}
+	}
+
+	gate, err := NewAdmissionGate(GateConfig{Admission: adm, Verifier: f.verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify uploadOnly defense-in-depth outside InTapHandle (ServeHTTP path).
+	sh := &gateStatsHandler{gate: gate, uploadOnly: true}
+	ctx := sh.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: objectsv1.ObjectService_Capabilities_FullMethodName})
+	slot, _ := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot)
+	if slot == nil || !slot.uploadRejected || status.Code(slot.err) != codes.Unimplemented {
+		t.Fatalf("uploadOnly TagRPC failed to reject Read RPC: %+v", slot)
+	}
+	if _, err := gate.unaryServerInterceptor(true)(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: objectsv1.UploadService_BeginUpload_FullMethodName}, func(context.Context, any) (any, error) {
+		t.Fatal("handler must not execute")
+		return nil, nil
+	}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("uploadOnly UnaryServerInterceptor code=%v, want Unimplemented", status.Code(err))
+	}
+
+	// Verify AdmittedServer enforces WrapServiceDesc via RegisterService.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admSrv := gate.NewServer()
+	objSrv := &testObjectServer{}
+	objectsv1.RegisterObjectServiceServer(admSrv, objSrv)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = admSrv.Serve(lis)
+	}()
+	cc, err := grpc.NewClient("passthrough:///"+lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		admSrv.Stop()
+		<-done
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cc.Close()
+		admSrv.Stop()
+		<-done
+	}()
+	ctxAuth, err := AppendSessionMetadata(context.Background(), f.cred, f.proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := objectsv1.NewObjectServiceClient(cc).Capabilities(ctxAuth, validCapabilitiesRequest()); err != nil || objSrv.calls.Load() != 1 {
+		t.Fatalf("AdmittedServer Capabilities failed: err=%v calls=%d", err, objSrv.calls.Load())
+	}
 }

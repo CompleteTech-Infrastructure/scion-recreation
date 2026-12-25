@@ -87,17 +87,20 @@ type rpcAdmissionSlotKey struct{}
 // AdmittedSession holds the verified session and active request permit bound to
 // an admitted gRPC invocation.
 type AdmittedSession struct {
+	gate    *AdmissionGate
 	Permit  *authz.AdmissionPermit
 	Session authz.VerifiedSession
 }
 
 type rpcAdmissionSlot struct {
-	fullMethod string
-	policy     MethodPolicy
-	hasPolicy  bool
-	permit     *authz.AdmissionPermit
-	session    authz.VerifiedSession
-	err        error
+	gate           *AdmissionGate
+	fullMethod     string
+	policy         MethodPolicy
+	hasPolicy      bool
+	uploadRejected bool
+	permit         *authz.AdmissionPermit
+	session        authz.VerifiedSession
+	err            error
 }
 
 type admittedWireTarget struct {
@@ -113,6 +116,10 @@ type admittedWireTarget struct {
 // ContextWithAdmittedSession attaches an admitted permit and verified session to ctx.
 func ContextWithAdmittedSession(ctx context.Context, permit *authz.AdmissionPermit, session authz.VerifiedSession) context.Context {
 	return context.WithValue(ctx, admittedSessionContextKey{}, AdmittedSession{Permit: permit, Session: session})
+}
+
+func contextWithGateAdmittedSession(ctx context.Context, gate *AdmissionGate, permit *authz.AdmissionPermit, session authz.VerifiedSession) context.Context {
+	return context.WithValue(ctx, admittedSessionContextKey{}, AdmittedSession{gate: gate, Permit: permit, Session: session})
 }
 
 // AdmittedSessionFromContext returns the authenticated session and admission
@@ -225,6 +232,11 @@ func NewAdmissionGate(cfg GateConfig) (*AdmissionGate, error) {
 
 	rawPolicies := DefaultMethodPolicies()
 	if len(cfg.MethodPolicies) != 0 {
+		for method, p := range cfg.MethodPolicies {
+			if bp, isBuiltin := rawPolicies[method]; isBuiltin && bp.Kind != authz.AdmissionUploadRequest && p.Kind == authz.AdmissionUploadRequest {
+				return nil, authz.ErrAdmissionInvalid
+			}
+		}
 		maps.Copy(rawPolicies, cfg.MethodPolicies)
 	}
 	policies := make(map[string]MethodPolicy, len(rawPolicies))
@@ -351,10 +363,36 @@ func (g *AdmissionGate) serverOptionsForTier(maxRecv int, uploadOnly bool) []grp
 		grpc.RPCDecompressor(rejectGzipDecompressor{}),
 		grpc.InTapHandle(tapFn),
 		grpc.ForceServerCodecV2(g.codec),
-		grpc.StatsHandler(&gateStatsHandler{gate: g}),
-		grpc.ChainUnaryInterceptor(g.UnaryServerInterceptor()),
-		grpc.ChainStreamInterceptor(g.StreamServerInterceptor()),
+		grpc.StatsHandler(&gateStatsHandler{gate: g, uploadOnly: uploadOnly}),
+		grpc.ChainUnaryInterceptor(g.unaryServerInterceptor(uploadOnly)),
+		grpc.ChainStreamInterceptor(g.streamServerInterceptor(uploadOnly)),
 	}
+}
+
+// AdmittedServer wraps *grpc.Server so RegisterService always applies
+// AdmissionGate.WrapServiceDesc, preventing accidental unwrapped unary handlers.
+type AdmittedServer struct {
+	*grpc.Server
+	gate *AdmissionGate
+}
+
+// RegisterService wraps desc via AdmissionGate and registers impl on the server.
+func (s *AdmittedServer) RegisterService(desc *grpc.ServiceDesc, impl any) {
+	s.gate.RegisterService(s.Server, desc, impl)
+}
+
+// NewServer constructs a Read/Begin gRPC server configured with ServerOptions
+// whose RegisterService enforces WrapServiceDesc before protobuf decoding.
+func (g *AdmissionGate) NewServer(extra ...grpc.ServerOption) *AdmittedServer {
+	opts := append(g.ServerOptions(), extra...)
+	return &AdmittedServer{Server: grpc.NewServer(opts...), gate: g}
+}
+
+// NewUploadServer constructs an Upload gRPC server configured with
+// UploadServerOptions whose RegisterService enforces WrapServiceDesc.
+func (g *AdmissionGate) NewUploadServer(extra ...grpc.ServerOption) *AdmittedServer {
+	opts := append(g.UploadServerOptions(), extra...)
+	return &AdmittedServer{Server: grpc.NewServer(opts...), gate: g}
 }
 
 type rejectGzipDecompressor struct{}
@@ -416,7 +454,7 @@ func (g *AdmissionGate) WrapServiceDesc(desc *grpc.ServiceDesc) *grpc.ServiceDes
 					}
 					var permit *authz.AdmissionPermit
 					var vs authz.VerifiedSession
-					if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil {
+					if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil && slot.gate == g {
 						if slot.err != nil {
 							return nil, slot.err
 						}
@@ -433,7 +471,7 @@ func (g *AdmissionGate) WrapServiceDesc(desc *grpc.ServiceDesc) *grpc.ServiceDes
 						}
 						defer permit.Release()
 					}
-					ctx = ContextWithAdmittedSession(ctx, permit, vs)
+					ctx = contextWithGateAdmittedSession(ctx, g, permit, vs)
 					wrappedDec := func(msg any) error {
 						pm := messageV2Of(msg)
 						if pm == nil {
@@ -487,8 +525,8 @@ func (g *AdmissionGate) WrapServiceDesc(desc *grpc.ServiceDesc) *grpc.ServiceDes
 				ClientStreams: sd.ClientStreams,
 				Handler: func(srv any, ss grpc.ServerStream) error {
 					ctx := ss.Context()
-					if admitted, ok := AdmittedSessionFromContext(ctx); ok && admitted.Permit != nil {
-						if _, wrappedStream := ss.(*admittedServerStream); wrappedStream {
+					if admitted, ok := ctx.Value(admittedSessionContextKey{}).(AdmittedSession); ok && admitted.Permit != nil && admitted.gate == g {
+						if wrappedStream, ok := ss.(*admittedServerStream); ok && wrappedStream.gate == g {
 							return orig(srv, ss)
 						}
 					}
@@ -500,7 +538,7 @@ func (g *AdmissionGate) WrapServiceDesc(desc *grpc.ServiceDesc) *grpc.ServiceDes
 					}
 					var permit *authz.AdmissionPermit
 					var vs authz.VerifiedSession
-					if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil {
+					if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil && slot.gate == g {
 						if slot.err != nil {
 							return slot.err
 						}
@@ -516,7 +554,7 @@ func (g *AdmissionGate) WrapServiceDesc(desc *grpc.ServiceDesc) *grpc.ServiceDes
 						}
 						defer permit.Release()
 					}
-					ctx = ContextWithAdmittedSession(ctx, permit, vs)
+					ctx = contextWithGateAdmittedSession(ctx, g, permit, vs)
 					return orig(srv, &admittedServerStream{
 						ServerStream: ss,
 						ctx:          ctx,
@@ -592,6 +630,9 @@ func (g *AdmissionGate) tapHandleUpload(ctx context.Context, info *tap.Info) (co
 	return g.tapCheck(ctx, info, true)
 }
 
+// tapCheck performs only O(1) bounded local checks on HTTP/2 HEADERS (compression,
+// policy/tier membership, and credential envelope framing) so multiplexed I/O on
+// the connection goroutine never blocks on revocation lookups or queues.
 func (g *AdmissionGate) tapCheck(ctx context.Context, info *tap.Info, uploadOnly bool) (context.Context, error) {
 	if info == nil {
 		return ctx, status.Error(codes.InvalidArgument, "invalid request")
@@ -606,11 +647,7 @@ func (g *AdmissionGate) tapCheck(ctx context.Context, info *tap.Info, uploadOnly
 	if uploadOnly && p.Kind != authz.AdmissionUploadRequest {
 		return ctx, status.Error(codes.Unimplemented, "upload listener admits upload RPCs only")
 	}
-	cred, proof, err := g.extractor(ctx, info.Header)
-	if err != nil {
-		return ctx, status.Error(codes.Unauthenticated, "unauthenticated")
-	}
-	if _, err := g.verifier.VerifySession(ctx, cred, proof); err != nil {
+	if _, _, err := g.extractor(ctx, info.Header); err != nil {
 		return ctx, status.Error(codes.Unauthenticated, "unauthenticated")
 	}
 	return ctx, nil
@@ -653,7 +690,8 @@ func (g *AdmissionGate) authenticateAndAcquire(ctx context.Context) (*authz.Admi
 }
 
 type gateStatsHandler struct {
-	gate *AdmissionGate
+	gate       *AdmissionGate
+	uploadOnly bool
 }
 
 func (h *gateStatsHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
@@ -661,11 +699,17 @@ func (h *gateStatsHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) c
 		return ctx
 	}
 	p, ok := h.gate.methodPolicy(info.FullMethodName)
-	return context.WithValue(ctx, rpcAdmissionSlotKey{}, &rpcAdmissionSlot{
+	slot := &rpcAdmissionSlot{
+		gate:       h.gate,
 		fullMethod: info.FullMethodName,
 		policy:     p,
 		hasPolicy:  ok,
-	})
+	}
+	if h.uploadOnly && ok && p.Kind != authz.AdmissionUploadRequest {
+		slot.uploadRejected = true
+		slot.err = status.Error(codes.Unimplemented, "upload listener admits upload RPCs only")
+	}
+	return context.WithValue(ctx, rpcAdmissionSlotKey{}, slot)
 }
 
 func (h *gateStatsHandler) HandleRPC(ctx context.Context, rs stats.RPCStats) {
@@ -710,47 +754,62 @@ func (h *gateStatsHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) co
 }
 func (h *gateStatsHandler) HandleConn(context.Context, stats.ConnStats) {}
 
-// UnaryServerInterceptor ensures authenticated session admission even if a
-// service was registered directly without WrapServiceDesc.
+// UnaryServerInterceptor ensures authenticated session admission and rejects
+// unwrapped unary handlers without masking slot or FailedPrecondition errors.
 func (g *AdmissionGate) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
+	return g.unaryServerInterceptor(false)
+}
+
+func (g *AdmissionGate) unaryServerInterceptor(uploadOnly bool) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if _, ok := AdmittedSessionFromContext(ctx); ok {
+		if admitted, ok := ctx.Value(admittedSessionContextKey{}).(AdmittedSession); ok && admitted.Permit != nil && admitted.gate == g {
+			if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil && slot.gate == g && slot.uploadRejected {
+				return nil, slot.err
+			}
 			return handler(ctx, req)
 		}
 		if err := checkIncomingCompression(ctx); err != nil {
 			return nil, err
 		}
-		if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil {
-			if slot.err != nil {
-				return nil, slot.err
-			}
-			if slot.permit != nil {
-				ctx = ContextWithAdmittedSession(ctx, slot.permit, slot.session)
-				return handler(ctx, req)
-			}
-		}
 		if info == nil {
 			return nil, status.Error(codes.Unimplemented, "unimplemented")
 		}
-		if _, ok := g.methodPolicy(info.FullMethod); !ok {
+		p, ok := g.methodPolicy(info.FullMethod)
+		if !ok {
 			return nil, status.Error(codes.Unimplemented, "unimplemented")
 		}
-		permit, vs, err := g.authenticateAndAcquire(ctx)
-		if err != nil {
-			return nil, err
+		if uploadOnly && p.Kind != authz.AdmissionUploadRequest {
+			return nil, status.Error(codes.Unimplemented, "upload listener admits upload RPCs only")
 		}
-		defer permit.Release()
-		return handler(ContextWithAdmittedSession(ctx, permit, vs), req)
+		if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil && slot.gate == g {
+			if slot.err != nil {
+				return nil, slot.err
+			}
+		} else {
+			permit, vs, err := g.authenticateAndAcquire(ctx)
+			if err != nil {
+				return nil, err
+			}
+			permit.Release()
+			_ = vs
+		}
+		return nil, status.Error(codes.FailedPrecondition, "unwrapped unary handler rejected: register via AdmissionGate")
 	}
 }
 
 // StreamServerInterceptor ensures authenticated session admission and
 // pre-decode request checks for streaming RPCs even without WrapServiceDesc.
 func (g *AdmissionGate) StreamServerInterceptor() grpc.StreamServerInterceptor {
+	return g.streamServerInterceptor(false)
+}
+
+func (g *AdmissionGate) streamServerInterceptor(uploadOnly bool) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		ctx := ss.Context()
-		if _, ok := AdmittedSessionFromContext(ctx); ok {
-			return handler(srv, ss)
+		if admitted, ok := ctx.Value(admittedSessionContextKey{}).(AdmittedSession); ok && admitted.Permit != nil && admitted.gate == g {
+			if wrappedStream, ok := ss.(*admittedServerStream); ok && wrappedStream.gate == g {
+				return handler(srv, ss)
+			}
 		}
 		if info == nil {
 			return status.Error(codes.Unimplemented, "unimplemented")
@@ -762,12 +821,15 @@ func (g *AdmissionGate) StreamServerInterceptor() grpc.StreamServerInterceptor {
 		if !hasPolicy {
 			return status.Error(codes.Unimplemented, "unimplemented")
 		}
-		if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil {
+		if uploadOnly && policy.Kind != authz.AdmissionUploadRequest {
+			return status.Error(codes.Unimplemented, "upload listener admits upload RPCs only")
+		}
+		if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil && slot.gate == g {
 			if slot.err != nil {
 				return slot.err
 			}
 			if slot.permit != nil {
-				ctx = ContextWithAdmittedSession(ctx, slot.permit, slot.session)
+				ctx = contextWithGateAdmittedSession(ctx, g, slot.permit, slot.session)
 				return handler(srv, &admittedServerStream{
 					ServerStream: ss,
 					ctx:          ctx,
@@ -783,7 +845,7 @@ func (g *AdmissionGate) StreamServerInterceptor() grpc.StreamServerInterceptor {
 			return err
 		}
 		defer permit.Release()
-		ctx = ContextWithAdmittedSession(ctx, permit, vs)
+		ctx = contextWithGateAdmittedSession(ctx, g, permit, vs)
 		return handler(srv, &admittedServerStream{
 			ServerStream: ss,
 			ctx:          ctx,
@@ -889,10 +951,12 @@ func (c *StrictCodec) unmarshalAdmitted(data mem.BufferSlice, target *admittedWi
 }
 
 func (c *StrictCodec) unmarshalFallback(_ mem.BufferSlice, _ any) error {
-	// Raw-registered unary handlers pass bare proto messages before
-	// UnaryServerInterceptor runs and without ctx/slot/MethodPolicy/Permit.
-	// Fail closed before reading, copying, or decoding any bytes.
-	return status.Error(codes.FailedPrecondition, "unwrapped unary handler rejected: register via AdmissionGate")
+	// Raw-registered unary handlers invoke dec(in) before UnaryServerInterceptor
+	// runs and without ctx/slot/MethodPolicy/Permit. Return nil without reading,
+	// copying, validating, or unmarshaling any bytes so UnaryServerInterceptor
+	// surfaces slot.err (e.g. ResourceExhausted/Unauthenticated) or FailedPrecondition
+	// without grpc-go masking it as codes.Internal.
+	return nil
 }
 
 func validateWireForKind(ctx context.Context, raw []byte, desc protoreflect.MessageDescriptor, budget WireBudget, kind authz.AdmissionRequestKind) error {
