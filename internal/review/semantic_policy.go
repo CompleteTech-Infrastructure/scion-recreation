@@ -999,7 +999,7 @@ func (e *SemanticPolicyEvaluator) EvaluateWithAuthz(ctx context.Context, engine 
 	return e.Evaluate(ctx, req)
 }
 
-func validPrincipal(p authz.PrincipalID) bool {
+func validSemanticPrincipal(p authz.PrincipalID) bool {
 	if len(p.Issuer) == 0 || len(p.Issuer) > MaxSemanticPrincipalStr ||
 		len(p.Subject) == 0 || len(p.Subject) > MaxSemanticPrincipalStr {
 		return false
@@ -1047,7 +1047,7 @@ func VerifyApprovals(ctx context.Context, eval SemanticEvaluation, approvals []S
 		if ctx.Err() != nil {
 			return SemanticApprovalOutcome{}, ErrSemanticDenied
 		}
-		if ap.ApprovalID == "" || !validPolicyTag(ap.ApprovalID) || !validPrincipal(ap.Reviewer) || !validPrincipal(ap.Author) {
+		if ap.ApprovalID == "" || !validPolicyTag(ap.ApprovalID) || !validSemanticPrincipal(ap.Reviewer) || !validSemanticPrincipal(ap.Author) {
 			return SemanticApprovalOutcome{}, ErrSemanticInvalidArgument
 		}
 		switch ap.Decision {
