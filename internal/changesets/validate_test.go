@@ -62,7 +62,13 @@ func fixture() (metadata.Scope, model.ChangesetInput, Budget) {
 	return s, model.ChangesetInput{RepoID: s.Repository}, b
 }
 func publication(s metadata.Scope, id model.ChangesetID) metadata.Publication {
-	return metadata.Publication{Repository: s.Repository, Changeset: id, ID: "publication", Event: "event"}
+	suffix := id.TypedID().String()
+	return metadata.Publication{
+		Repository: s.Repository,
+		Changeset:  id,
+		ID:         metadata.PublicationID("publication-" + suffix),
+		Event:      metadata.EventID("event-" + suffix),
+	}
 }
 func assertFailure(t *testing.T, value model.Changeset, err, want error) {
 	t.Helper()
@@ -765,7 +771,7 @@ func TestValidateDetachedMergePayload(t *testing.T) {
 func TestValidateCanonicalPathModesAndRoot(t *testing.T) {
 	s, in, b := fixture()
 	// Exact byte paths: "A", "a", "a\\b" (backslash is not '/'), NFC vs NFD, raw 0xff.
-	in.Operations = []model.Operation{
+	wantOps := []model.Operation{
 		edit(t, "A", model.SetRegular),
 		edit(t, "a", model.SetExecutable),
 		edit(t, "a\\b", model.SetSymlink),
@@ -773,31 +779,34 @@ func TestValidateCanonicalPathModesAndRoot(t *testing.T) {
 		edit(t, "\xc3\xa9", model.SetRegular),
 		edit(t, "\xff", model.SetSymlink),
 	}
+	in.Operations = append([]model.Operation(nil), wantOps...)
 	treeCalls := 0
 	p := noCalls(t)
 	p.Trees = treeFake(func(_ context.Context, got metadata.Scope, tree TreeInput, tb TreeBudget) error {
 		treeCalls++
-		if got != s || !tree.Root || tree.FirstParent != (model.ChangesetID{}) || tb != b.Tree {
+		if got != s || !tree.Root || tree.FirstParent != (model.ChangesetID{}) || tb != b.Tree ||
+			!reflect.DeepEqual(tree.Changeset.Snapshot().Operations, wantOps) {
 			t.Fatal("root tree input mismatch")
 		}
 		return nil
 	})
 	got, err := Validate(context.Background(), s, in, BaseExpectation{Mode: BaseRoot}, b, p)
-	if err != nil || treeCalls != 1 {
+	if err != nil || treeCalls != 1 || !reflect.DeepEqual(got.Snapshot().Operations, wantOps) {
 		t.Fatalf("root literal paths failed: calls=%d err=%v", treeCalls, err)
 	}
-	// Round-trip validated changeset through canonical encoder/decoder.
+	// Round-trip validated changeset through canonical encoder/decoder against wantOps.
 	raw := encoded(t, got)
 	id, err := model.HashChangeset(context.Background(), got)
 	if err != nil {
 		t.Fatal(err)
 	}
 	decoded, err := model.DecodeChangeset(context.Background(), bytes.NewReader(raw), id, b.MaxPayloadBytes)
-	if err != nil || !reflect.DeepEqual(decoded.Snapshot(), got.Snapshot()) {
+	if err != nil || !reflect.DeepEqual(decoded.Snapshot().Operations, wantOps) || !reflect.DeepEqual(decoded.Snapshot(), got.Snapshot()) {
 		t.Fatalf("canonical round-trip mismatch: %v", err)
 	}
 
-	// Deep non-immediate SET ancestor (SET "a" + SET "a/b/c") fails in checkSets before ports.
+	// Deep non-immediate SET ancestor (SET "a" + SET "a/b/c") fails canonical
+	// model validation before checkSets or ports are reached.
 	s2, in2, b2 := fixture()
 	in2.Parents = []model.ChangesetID{parentID(1)}
 	in2.Operations = []model.Operation{edit(t, "a", model.SetExecutable), edit(t, "a/b/c", model.SetSymlink)}
@@ -816,20 +825,23 @@ func TestValidateCanonicalPathModesAndRoot(t *testing.T) {
 
 func TestValidateExactBudgetAndMetadataBoundaries(t *testing.T) {
 	s, in, b := fixture()
-	in.Parents = []model.ChangesetID{parentID(1), parentID(2)}
+	wantParents := []model.ChangesetID{parentID(1), parentID(2)}
+	in.Parents = append([]model.ChangesetID(nil), wantParents...)
 	in.Operations = []model.Operation{edit(t, "a", model.SetRegular), edit(t, "b", model.Delete)}
 	in.Encoding = bytes.Repeat([]byte("e"), int(model.MaxEncodingBytes))
-	size, err := model.ValidateChangeset(in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b.MaxPayloadBytes = size
+	// Independently derived canonical v1 payload byte length:
+	// 16 (repo) + 4+2*35 (parents) + 4+8+2 (empty author) + 1 (absent committer) +
+	// 4 (empty msg) + 1+4+256 (encoding) + 4 (op count) + (4+1+1+35) (SET "a") + (4+1+1) (DELETE "b") = 421.
+	const exactSize uint64 = 421
+	b.MaxPayloadBytes = exactSize
 	b.MaxParents = 2
 	b.MaxOperations = 2
 	b.MaxAliasBytes = 4
 	base := BaseExpectation{Mode: BaseAliasAbsent, Alias: "abcd"}
+	var seenParents []model.ChangesetID
 	p := Ports{
 		Parents: parentFake(func(_ context.Context, sc metadata.Scope, id model.ChangesetID) (metadata.Publication, error) {
+			seenParents = append(seenParents, id)
 			return publication(sc, id), nil
 		}),
 		Aliases: aliasFake(func(context.Context, metadata.Scope, string) (metadata.RefValue, uint8, error) {
@@ -837,12 +849,19 @@ func TestValidateExactBudgetAndMetadataBoundaries(t *testing.T) {
 		}),
 		Trees: treeFake(func(context.Context, metadata.Scope, TreeInput, TreeBudget) error { return nil }),
 	}
-	if _, err := Validate(context.Background(), s, in, base, b, p); err != nil {
+	got, err := Validate(context.Background(), s, in, base, b, p)
+	if err != nil {
 		t.Fatalf("exact budget rejected: %v", err)
+	}
+	if !reflect.DeepEqual(seenParents, wantParents) {
+		t.Fatalf("parent lookup order=%v want=%v", seenParents, wantParents)
+	}
+	if gotPayload := uint64(len(encoded(t, got)) - 22); gotPayload != exactSize {
+		t.Fatalf("encoded payload=%d want=%d", gotPayload, exactSize)
 	}
 	// One byte under payload budget fails with ErrResourceExhausted before ports.
 	underPayload := b
-	underPayload.MaxPayloadBytes = size - 1
+	underPayload.MaxPayloadBytes = exactSize - 1
 	v, err := Validate(context.Background(), s, in, base, underPayload, noCalls(t))
 	assertFailure(t, v, err, metadata.ErrResourceExhausted)
 
@@ -850,7 +869,7 @@ func TestValidateExactBudgetAndMetadataBoundaries(t *testing.T) {
 	badEnc := in
 	badEnc.Encoding = bytes.Repeat([]byte("e"), int(model.MaxEncodingBytes)+1)
 	bBig := b
-	bBig.MaxPayloadBytes = size + 16
+	bBig.MaxPayloadBytes = exactSize + 16
 	v2, err := Validate(context.Background(), s, badEnc, base, bBig, noCalls(t))
 	assertFailure(t, v2, err, metadata.ErrInvalidArgument)
 }
