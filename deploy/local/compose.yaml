@@ -32,6 +32,7 @@ services:
       POSTGRES_USER: ${CANOPY_POSTGRES_USER:?CANOPY_POSTGRES_USER is required}
       POSTGRES_PASSWORD: ${CANOPY_POSTGRES_PASSWORD:?CANOPY_POSTGRES_PASSWORD is required}
       POSTGRES_DB: ${CANOPY_POSTGRES_DB:-canopy_metadata}
+      PGDATA: /var/lib/postgresql/18/docker
     command:
       - postgres
       - -c
@@ -53,7 +54,7 @@ services:
       - -c
       - idle_in_transaction_session_timeout=5000
     volumes:
-      - pg-metadata-data:/var/lib/postgresql/data:rw
+      - pg-metadata-data:/var/lib/postgresql:rw
     networks:
       - canopy-authority-net
     healthcheck:
@@ -61,8 +62,8 @@ services:
         - CMD-SHELL
         - >
           pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" &&
-          test "$$(psql -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc
-          "SELECT count(*) FROM pg_settings WHERE name IN ('fsync','synchronous_commit','full_page_writes') AND setting = 'on'")" = '3'
+          test "$$(PGPASSWORD="$$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc
+          "SELECT count(*) FROM pg_settings WHERE (name IN ('fsync','synchronous_commit','full_page_writes') AND setting = 'on') OR (name = 'data_directory' AND setting = '/var/lib/postgresql/18/docker')")" = '4'
       interval: 5s
       timeout: 5s
       retries: 10
@@ -78,9 +79,11 @@ services:
     cap_add:
       - CHOWN
       - FOWNER
-      - DAC_OVERRIDE
     volumes:
       - blob-store-data:/var/lib/canopy/blobs:rw
+      - regional-cache-data:/var/lib/canopy/regional-cache:rw
+      - node-cache-data:/var/lib/canopy/node-cache:rw
+      - node-socket-run:/var/run/canopy:rw
     networks:
       - canopy-authority-net
     command:
@@ -88,9 +91,9 @@ services:
       - -eu
       - -c
       - >
-        mkdir -p /var/lib/canopy/blobs/.staging &&
-        chown "${CANOPY_UID:-65532}:${CANOPY_GID:-65532}" /var/lib/canopy/blobs /var/lib/canopy/blobs/.staging &&
-        chmod 0700 /var/lib/canopy/blobs /var/lib/canopy/blobs/.staging &&
+        mkdir -p /var/lib/canopy/blobs/.staging /var/lib/canopy/regional-cache /var/lib/canopy/node-cache /var/run/canopy &&
+        chown "${CANOPY_UID:-65532}:${CANOPY_GID:-65532}" /var/lib/canopy/blobs /var/lib/canopy/blobs/.staging /var/lib/canopy/regional-cache /var/lib/canopy/node-cache /var/run/canopy &&
+        chmod 0700 /var/lib/canopy/blobs /var/lib/canopy/blobs/.staging /var/lib/canopy/regional-cache /var/lib/canopy/node-cache /var/run/canopy &&
         trap 'exit 0' TERM INT;
         while :; do sleep 3600 & wait $$!; done
     healthcheck:
@@ -99,7 +102,10 @@ services:
         - >
           test -d /var/lib/canopy/blobs/.staging &&
           test "$$(stat -c '%a:%u:%g' /var/lib/canopy/blobs)" = "700:${CANOPY_UID:-65532}:${CANOPY_GID:-65532}" &&
-          test "$$(stat -c '%a:%u:%g' /var/lib/canopy/blobs/.staging)" = "700:${CANOPY_UID:-65532}:${CANOPY_GID:-65532}"
+          test "$$(stat -c '%a:%u:%g' /var/lib/canopy/blobs/.staging)" = "700:${CANOPY_UID:-65532}:${CANOPY_GID:-65532}" &&
+          test "$$(stat -c '%a:%u:%g' /var/lib/canopy/regional-cache)" = "700:${CANOPY_UID:-65532}:${CANOPY_GID:-65532}" &&
+          test "$$(stat -c '%a:%u:%g' /var/lib/canopy/node-cache)" = "700:${CANOPY_UID:-65532}:${CANOPY_GID:-65532}" &&
+          test "$$(stat -c '%a:%u:%g' /var/run/canopy)" = "700:${CANOPY_UID:-65532}:${CANOPY_GID:-65532}"
       interval: 5s
       timeout: 5s
       retries: 6
@@ -108,7 +114,7 @@ services:
   authority:
     image: ${CANOPY_AUTHORITY_IMAGE:?CANOPY_AUTHORITY_IMAGE is required (mock fallback forbidden)}
     user: "${CANOPY_UID:-65532}:${CANOPY_GID:-65532}"
-    restart: on-failure:5
+    restart: on-failure:3
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -130,7 +136,7 @@ services:
       CANOPY_LISTEN_ADDR: 0.0.0.0:9443
       CANOPY_HEALTH_ADDR: 127.0.0.1:9444
       CANOPY_AUDIENCE: ${CANOPY_AUTHORITY_AUDIENCE:-canopy://authority.local/v1}
-      CANOPY_POSTGRES_DSN: postgres://${CANOPY_POSTGRES_USER}:${CANOPY_POSTGRES_PASSWORD}@postgres-metadata:5432/${CANOPY_POSTGRES_DB:-canopy_metadata}?sslmode=disable
+      CANOPY_POSTGRES_DSN: postgres://${CANOPY_POSTGRES_USER:?CANOPY_POSTGRES_USER is required}:${CANOPY_POSTGRES_PASSWORD:?CANOPY_POSTGRES_PASSWORD is required}@postgres-metadata:5432/${CANOPY_POSTGRES_DB:-canopy_metadata}?sslmode=disable
       CANOPY_BLOB_ROOT: /var/lib/canopy/blobs
       CANOPY_ALLOW_MOCK_SERVICES: "false"
       CANOPY_FAIL_ON_MISSING_DEP: "true"
@@ -149,13 +155,17 @@ services:
 
   regional-cache:
     image: ${CANOPY_REGIONAL_CACHE_IMAGE:?CANOPY_REGIONAL_CACHE_IMAGE is required (mock fallback forbidden)}
-    restart: on-failure:5
+    user: "${CANOPY_UID:-65532}:${CANOPY_GID:-65532}"
+    restart: on-failure:3
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     depends_on:
       authority:
+        condition: service_healthy
+        restart: true
+      blob-storage:
         condition: service_healthy
         restart: true
     networks:
@@ -173,6 +183,7 @@ services:
       CANOPY_UPSTREAM_ADDR: authority:9443
       CANOPY_UPSTREAM_AUDIENCE: ${CANOPY_AUTHORITY_AUDIENCE:-canopy://authority.local/v1}
       CANOPY_CACHE_DIR: /var/lib/canopy/regional-cache
+      CANOPY_CACHE_MAX_DISK_BYTES: ${CANOPY_REGIONAL_MAX_DISK_BYTES:-4294967296}
       CANOPY_MAX_CONCURRENT_MISSES: "64"
       CANOPY_MAX_WAITERS_PER_MISS: "16"
       CANOPY_MAX_TOTAL_PENDING_WAITERS: "128"
@@ -190,13 +201,17 @@ services:
 
   node-cache:
     image: ${CANOPY_NODE_CACHE_IMAGE:?CANOPY_NODE_CACHE_IMAGE is required (mock fallback forbidden)}
-    restart: on-failure:5
+    user: "${CANOPY_UID:-65532}:${CANOPY_GID:-65532}"
+    restart: on-failure:3
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     depends_on:
       regional-cache:
+        condition: service_healthy
+        restart: true
+      blob-storage:
         condition: service_healthy
         restart: true
     networks:
@@ -209,12 +224,16 @@ services:
       CANOPY_TIER: node
       CANOPY_SOCKET_DIR: /var/run/canopy
       CANOPY_SOCKET_NAME: node.sock
+      CANOPY_SOCKET_DIR_MODE: "0700"
+      CANOPY_SOCKET_MODE: "0600"
+      CANOPY_ALLOWED_PEER_UIDS: ${CANOPY_ALLOWED_PEER_UIDS:?CANOPY_ALLOWED_PEER_UIDS is required (non-root UID)}
       CANOPY_HEALTH_ADDR: 127.0.0.1:9448
       CANOPY_AUDIENCE: ${CANOPY_NODE_AUDIENCE:-canopy://node-cache.local/v1}
       CANOPY_UPSTREAM_TIER: regional
       CANOPY_UPSTREAM_ADDR: regional-cache:9445
       CANOPY_UPSTREAM_AUDIENCE: ${CANOPY_REGIONAL_AUDIENCE:-canopy://regional-cache.local/v1}
       CANOPY_CACHE_DIR: /var/lib/canopy/node-cache
+      CANOPY_CACHE_MAX_DISK_BYTES: ${CANOPY_NODE_MAX_DISK_BYTES:-2147483648}
       CANOPY_ALLOW_AUTHORITY_BYPASS: "false"
       CANOPY_ALLOW_MOCK_SERVICES: "false"
       CANOPY_FAIL_ON_MISSING_DEP: "true"
