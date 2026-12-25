@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1752,5 +1755,312 @@ func TestAdmissionOverflowRejectionIsSticky(t *testing.T) {
 				t.Fatalf("repeated sentinel reads: %d", reads)
 			}
 		})
+	}
+}
+
+func TestAdmissionVerifiedSessionBindingAndLimits(t *testing.T) {
+	v, cred, proof, sessKey := sessionFixture(t)
+	a := admissionTestNew(t, func(l *AdmissionLimits) {
+		l.InFlight, l.PerPrincipal, l.Waiters, l.PerPrincipalWaiters = 2, 2, 1, 1
+	})
+	if bound, err := a.RequestBound(AdmissionReadRequest); err != nil || bound != 2<<20 {
+		t.Fatalf("read bound: %d %v", bound, err)
+	}
+	if bound, err := a.RequestBound(AdmissionUploadRequest); err != nil || bound != 8<<20 {
+		t.Fatalf("upload bound: %d %v", bound, err)
+	}
+	if _, err := a.RequestBound(99); !errors.Is(err, ErrAdmissionInvalid) {
+		t.Fatalf("invalid kind bound: %v", err)
+	}
+	if depth, err := a.DepthBound(); err != nil || depth != 16 {
+		t.Fatalf("depth bound: %d %v", depth, err)
+	}
+
+	// Reject tampered signature, wrong verifier, nil ctx, or revoked identity with zero retained state.
+	badProof := *proof
+	badProof.Signature = append([]byte(nil), proof.Signature...)
+	badProof.Signature[0] ^= 0xff
+	if p, _, err := a.AcquireSession(context.Background(), v, cred, &badProof); !errors.Is(err, ErrUnauthenticated) || p != nil {
+		t.Fatalf("tampered session accepted: p=%v err=%v", p, err)
+	}
+	if p, _, err := a.AcquireSession(context.Background(), nil, cred, proof); !errors.Is(err, ErrUnauthenticated) || p != nil {
+		t.Fatalf("nil verifier accepted: p=%v err=%v", p, err)
+	}
+	otherVerifier, _, _, _ := sessionFixture(t)
+	vsOwned, err := otherVerifier.VerifySession(context.Background(), cred, proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := a.AcquireWithVerifiedSession(context.Background(), v, vsOwned); !errors.Is(err, ErrUnauthenticated) || p != nil {
+		t.Fatalf("foreign VerifiedSession accepted: p=%v err=%v", p, err)
+	}
+	if got := a.Stats(); got != (AdmissionStats{}) {
+		t.Fatalf("rejected sessions leaked state: %+v", got)
+	}
+
+	// Two distinct sessions for the same principal share PerPrincipal quota.
+	p1, _, err := a.AcquireSession(context.Background(), v, cred, proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p1.Release()
+	if got, ok := p1.VerifiedSession(); !ok || got.Claims() != proof.Claims {
+		t.Fatalf("permit missing verified session: ok=%v claims=%+v", ok, got.Claims())
+	}
+
+	claims2 := proof.Claims
+	claims2.Session[1] = 0x77
+	proof2 := &SessionProof{Version: 1, Claims: claims2, Signature: ed25519.Sign(sessKey, sessionVector(claims2))}
+	p2, _, err := a.AcquireSession(context.Background(), v, cred, proof2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Release()
+
+	// Third concurrent session hits PerPrincipalWaiters=1 -> queues then releases, or overflows when full.
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer waitCancel()
+	queued := make(chan admissionAcquireResult, 1)
+	go func() {
+		p, _, err := a.AcquireSession(waitCtx, v, cred, proof2)
+		queued <- admissionAcquireResult{p, err}
+	}()
+	admissionWaitQueued(t, a, 1)
+	if p, _, err := a.AcquireSession(context.Background(), v, cred, proof2); !errors.Is(err, ErrAdmissionLimit) || p != nil {
+		t.Fatalf("per-principal waiter limit bypassed across sessions: p=%v err=%v", p, err)
+	}
+	p1.Release()
+	res := <-queued
+	if res.err != nil || res.permit == nil {
+		t.Fatalf("queued session not admitted: %+v", res)
+	}
+	res.permit.Release()
+	p2.Release()
+	if got := a.Stats(); got != (AdmissionStats{}) {
+		t.Fatalf("session cleanup leaked: %+v", got)
+	}
+}
+
+func TestAdmissionVerifiedSessionExpiryRejectsQueuedAndOperations(t *testing.T) {
+	nowUnix := int64(150)
+	var mu sync.Mutex
+	clock := func() (time.Time, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return time.Unix(nowUnix, 0), nil
+	}
+	idKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
+	sessKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{99}, 32))
+	idClaims := vectorClaims()
+	cred := &IdentityCredential{
+		Claims:    idClaims,
+		Signature: ed25519.Sign(idKey, vectorTranscript(idClaims)),
+	}
+	resolver, err := NewIdentityResolver(
+		"authority",
+		map[string]map[string]ed25519.PublicKey{"issuer-A": {"key-1": idKey.Public().(ed25519.PublicKey)}},
+		clock,
+		func(context.Context, IdentityClaims) (RevocationState, error) { return RevocationActive, nil },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.New()
+	h.Write(vectorTranscript(idClaims))
+	h.Write(cred.Signature)
+	sClaims := SessionClaims{
+		AuthorityIssuer: "session-issuer",
+		KeyID:           "session-key",
+		Principal:       PrincipalID{"issuer-A", "opaque-secret-subject", Human},
+		Audience:        "authority",
+		Tenant:          "tenant",
+		NotBeforeUnix:   110,
+		ExpiresAtUnix:   190,
+	}
+	copy(sClaims.CredentialHash[:], h.Sum(nil))
+	sClaims.Repository[0] = 1
+	sClaims.Session[0] = 2
+	proof := &SessionProof{Version: 1, Claims: sClaims, Signature: ed25519.Sign(sessKey, sessionVector(sClaims))}
+	verifier, err := NewSessionVerifier(
+		resolver,
+		"authority",
+		map[string]map[string]ed25519.PublicKey{"session-issuer": {"session-key": sessKey.Public().(ed25519.PublicKey)}},
+		clock,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a := admissionTestNew(t, func(l *AdmissionLimits) {
+		l.InFlight, l.PerPrincipal, l.Waiters, l.PerPrincipalWaiters = 1, 1, 1, 1
+	})
+	p, vs, err := a.AcquireSession(context.Background(), verifier, cred, proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Expire the session while a second call is waiting in the queue.
+	waiter := make(chan admissionAcquireResult, 1)
+	go func() {
+		q, err := a.AcquireWithVerifiedSession(context.Background(), verifier, vs)
+		waiter <- admissionAcquireResult{q, err}
+	}()
+	admissionWaitQueued(t, a, 1)
+	mu.Lock()
+	nowUnix = 190
+	mu.Unlock()
+	p.Release()
+	res := <-waiter
+	if res.permit != nil || !errors.Is(res.err, ErrUnauthenticated) {
+		t.Fatalf("expired queued session admitted: %+v", res)
+	}
+	if got := a.Stats(); got != (AdmissionStats{}) {
+		t.Fatalf("expired queued session leaked slot: %+v", got)
+	}
+
+	// Reset clock, acquire permit & retained session, then expire before CopyRequest / Reserve / session.Acquire.
+	mu.Lock()
+	nowUnix = 150
+	mu.Unlock()
+	p, _, err = a.AcquireSession(context.Background(), verifier, cred, proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retained, err := p.RetainSession(AdmissionCost{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	nowUnix = 190
+	mu.Unlock()
+	if err := p.Reserve(AdmissionCost{AdmissionWork: 1}); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("expired session allowed Reserve: %v", err)
+	}
+	src := &admissionCountReader{reader: bytes.NewReader([]byte("wire"))}
+	if n, err := p.CopyRequest(context.Background(), io.Discard, src, AdmissionReadRequest, 4, 1, false); n != 0 || !errors.Is(err, ErrUnauthenticated) || src.calls != 0 {
+		t.Fatalf("expired session performed CopyRequest: n=%d calls=%d err=%v", n, src.calls, err)
+	}
+	p.Release()
+	if q, err := retained.Acquire(context.Background()); q != nil || !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("expired retained session acquired: q=%v err=%v", q, err)
+	}
+	retained.Release()
+	if got := a.Stats(); got != (AdmissionStats{}) {
+		t.Fatalf("expired session cleanup leaked: %+v", got)
+	}
+}
+
+func TestAdmissionQueuedWaiterDoesNotDoubleCountVerifying(t *testing.T) {
+	clock := func() (time.Time, error) { return time.Unix(150, 0), nil }
+	idKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
+	sessKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{99}, 32))
+	mint := func(subject string, sessionByte byte) (*IdentityCredential, *SessionProof) {
+		ic := IdentityClaims{
+			Issuer:        "issuer-A",
+			KeyID:         "key-1",
+			Subject:       subject,
+			Class:         Human,
+			Audience:      "authority",
+			NotBeforeUnix: 100,
+			ExpiresAtUnix: 200,
+		}
+		cred := &IdentityCredential{Claims: ic, Signature: ed25519.Sign(idKey, vectorTranscript(ic))}
+		h := sha256.New()
+		h.Write(vectorTranscript(ic))
+		h.Write(cred.Signature)
+		sc := SessionClaims{
+			AuthorityIssuer: "session-issuer",
+			KeyID:           "session-key",
+			Principal:       PrincipalID{"issuer-A", subject, Human},
+			Audience:        "authority",
+			Tenant:          "tenant",
+			NotBeforeUnix:   110,
+			ExpiresAtUnix:   190,
+		}
+		copy(sc.CredentialHash[:], h.Sum(nil))
+		sc.Repository[0] = 1
+		sc.Session[0] = sessionByte
+		proof := &SessionProof{Version: 1, Claims: sc, Signature: ed25519.Sign(sessKey, sessionVector(sc))}
+		return cred, proof
+	}
+
+	var verifyCalls atomic.Int64
+	resolver, err := NewIdentityResolver(
+		"authority",
+		map[string]map[string]ed25519.PublicKey{"issuer-A": {"key-1": idKey.Public().(ed25519.PublicKey)}},
+		clock,
+		func(context.Context, IdentityClaims) (RevocationState, error) {
+			verifyCalls.Add(1)
+			return RevocationActive, nil
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := NewSessionVerifier(
+		resolver,
+		"authority",
+		map[string]map[string]ed25519.PublicKey{"session-issuer": {"session-key": sessKey.Public().(ed25519.PublicKey)}},
+		clock,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Capacity = InFlight(1) + Waiters(2) = 3.
+	a := admissionTestNew(t, func(l *AdmissionLimits) {
+		l.InFlight, l.PerPrincipal, l.Waiters, l.PerPrincipalWaiters = 1, 1, 2, 1
+	})
+	credA, proofA := mint("subj-A", 1)
+	credB, proofB := mint("subj-B", 2)
+	credC, proofC := mint("subj-C", 3)
+	credD, proofD := mint("subj-D", 4)
+
+	pA, _, err := a.AcquireSession(context.Background(), verifier, credA, proofA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Queued waiter B finishes VerifySession and enters a.queue (active=1, queued=1, verifying=0).
+	resB := make(chan admissionAcquireResult, 1)
+	go func() {
+		q, _, e := a.AcquireSession(context.Background(), verifier, credB, proofB)
+		resB <- admissionAcquireResult{q, e}
+	}()
+	admissionWaitQueued(t, a, 1)
+
+	// Unrelated principal C must NOT be blocked by double-counting B in both queue and verifying.
+	resC := make(chan admissionAcquireResult, 1)
+	go func() {
+		q, _, e := a.AcquireSession(context.Background(), verifier, credC, proofC)
+		resC <- admissionAcquireResult{q, e}
+	}()
+	admissionWaitQueued(t, a, 2)
+
+	// Now active(1) + queued(2) = 3 == InFlight+Waiters: caller D fails ErrAdmissionLimit before VerifySession.
+	beforeD := verifyCalls.Load()
+	if _, _, err := a.AcquireSession(context.Background(), verifier, credD, proofD); !errors.Is(err, ErrAdmissionLimit) {
+		pA.Release()
+		t.Fatalf("expected ErrAdmissionLimit at full InFlight+Waiters, got %v", err)
+	}
+	if verifyCalls.Load() != beforeD {
+		pA.Release()
+		t.Fatalf("caller D bypassed concurrency bound into VerifySession: calls=%d/%d", verifyCalls.Load(), beforeD)
+	}
+
+	pA.Release()
+	bOut := <-resB
+	if bOut.err != nil || bOut.permit == nil {
+		t.Fatalf("waiter B failed: %+v", bOut)
+	}
+	bOut.permit.Release()
+	cOut := <-resC
+	if cOut.err != nil || cOut.permit == nil {
+		t.Fatalf("waiter C failed: %+v", cOut)
+	}
+	cOut.permit.Release()
+
+	if got := a.Stats(); got != (AdmissionStats{}) {
+		t.Fatalf("stats leaked: %+v", got)
 	}
 }
