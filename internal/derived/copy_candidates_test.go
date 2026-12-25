@@ -1,8 +1,8 @@
 package derived
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -446,12 +446,7 @@ func (m *copyCandBlobMap) ReadBlob(_ context.Context, id model.BlobID) ([]byte, 
 
 func copyCandMakeBlob(t *testing.T, content []byte) (model.BlobID, []byte) {
 	t.Helper()
-	sum := sha256.Sum256(content)
-	tid, err := model.NewTypedID(model.BlobKind, sum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bid, err := model.NewBlobID(tid)
+	bid, err := model.HashBlob(context.Background(), uint64(len(content)), bytes.NewReader(content))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -677,6 +672,45 @@ func TestCopyCandidateIndexExactSimilarityAndDeterministicRanking(t *testing.T) 
 	if len(simRes.Candidates) == 0 || simRes.Candidates[0].Kind != CopyMatchSimilar || string(simRes.Candidates[0].Path.Bytes()) != "pkg/far/helper.go" {
 		t.Fatalf("new content top candidate = %+v, want pkg/far/helper.go (similar)", simRes.Candidates)
 	}
+
+	// Regression (#611 Finding 1): early low/sub-MinScore blobs in buckets must not
+	// prematurely drop higher-scoring >=MinScore matches under tight MaxFanout.
+	prefixLowText := []byte("package alpha\n// unrelated boilerplate block 00001111222233334444\n")
+	prefixLow2Text := []byte("package alpha\n// another low score stub aaaaabbbbbcccccddddd\n")
+	bPrefixLow, dPrefixLow := copyCandMakeBlob(t, prefixLowText)
+	bPrefixLow2, dPrefixLow2 := copyCandMakeBlob(t, prefixLow2Text)
+	bucketBlobs := &copyCandBlobMap{
+		blobs: map[model.BlobID][]byte{
+			bPrefixLow:  dPrefixLow,
+			bPrefixLow2: dPrefixLow2,
+			bNear:       dNear,
+		},
+	}
+	bucketRows := []model.Operation{
+		copyCandOp(t, "a_low1.go", bPrefixLow),
+		copyCandOp(t, "b_low2.go", bPrefixLow2),
+		copyCandOp(t, "z_high.go", bNear),
+	}
+	bucketIdx, _, err := NewCopyCandidateIndex(ctx, copyCandBuildCS(t), bucketRows, bucketBlobs, copyCandDefaultBudget())
+	if err != nil {
+		t.Fatalf("NewCopyCandidateIndex bucket order: %v", err)
+	}
+	tightSim, err := bucketIdx.QueryCandidates(ctx, scope, allowAll, CopyCandidateQuery{
+		TargetPath:     copyCandPath(t, "target/moved.go"),
+		TargetBlob:     bExact,
+		TargetContent:  dExact,
+		IncludeExact:   true,
+		IncludeSimilar: true,
+		MinScore:       5000,
+		MaxCandidates:  5,
+		MaxFanout:      1,
+	})
+	if err != nil {
+		t.Fatalf("QueryCandidates tight MaxFanout: %v", err)
+	}
+	if len(tightSim.Candidates) != 1 || string(tightSim.Candidates[0].Path.Bytes()) != "z_high.go" || tightSim.FanoutCapped {
+		t.Fatalf("tight MaxFanout similarity = %+v, want [z_high.go] without premature FanoutCapped", tightSim)
+	}
 }
 
 func TestCopyCandidateIndexDeniedPathsHiddenAndFanoutBounded(t *testing.T) {
@@ -826,6 +860,71 @@ func TestCopyCandidateIndexDeniedPathsHiddenAndFanoutBounded(t *testing.T) {
 		MaxFanout:     4,
 	}); !errors.Is(err, metadata.ErrUnavailable) {
 		t.Fatalf("errAuth err = %v, want ErrUnavailable", err)
+	}
+
+	// 7. Regression (#611 Finding 2): bare TargetBlob must not probe private sketches,
+	// mismatched TargetContent is rejected, and denied-only matches under tight MaxFanout
+	// do not leak existence via FanoutCapped/Truncated.
+	onlyPrivPayload := []byte("top secret content only in denied paths alpha beta gamma")
+	onlyPrivNear := []byte("top secret content only in denied paths alpha beta delta")
+	bPrivOnly, dPrivOnly := copyCandMakeBlob(t, onlyPrivPayload)
+	bPrivNear, dPrivNear := copyCandMakeBlob(t, onlyPrivNear)
+	privRows := []model.Operation{
+		copyCandOp(t, "private/only_1.txt", bPrivOnly),
+		copyCandOp(t, "private/only_2.txt", bPrivOnly),
+		copyCandOp(t, "private/only_near.txt", bPrivNear),
+		copyCandOp(t, "public/near_public.txt", bPrivNear),
+	}
+	privBlobs := &copyCandBlobMap{blobs: map[model.BlobID][]byte{bPrivOnly: dPrivOnly, bPrivNear: dPrivNear}}
+	privIdx, _, err := NewCopyCandidateIndex(ctx, copyCandBuildCS(t), privRows, privBlobs, copyCandDefaultBudget())
+	if err != nil {
+		t.Fatalf("NewCopyCandidateIndex privIdx: %v", err)
+	}
+
+	// (a) Bare TargetBlob on untracked TargetPath without TargetContent/BlobReader must not use index.sketches[bPrivOnly].
+	bareRes, err := privIdx.QueryCandidates(ctx, scope, acl, CopyCandidateQuery{
+		TargetPath:     copyCandPath(t, "public/probe.txt"),
+		TargetBlob:     bPrivOnly,
+		IncludeExact:   true,
+		IncludeSimilar: true,
+		MinScore:       5000,
+		MaxCandidates:  10,
+		MaxFanout:      10,
+	})
+	if err != nil || len(bareRes.Candidates) != 0 || bareRes.FanoutCapped || bareRes.Truncated {
+		t.Fatalf("bare TargetBlob probe = (%+v, %v), want empty without exposing sketch", bareRes, err)
+	}
+	// Mismatched TargetContent vs TargetBlob rejected.
+	if _, err := privIdx.QueryCandidates(ctx, scope, acl, CopyCandidateQuery{
+		TargetPath:     copyCandPath(t, "public/probe.txt"),
+		TargetBlob:     bPrivOnly,
+		TargetContent:  []byte("forged mismatching content"),
+		IncludeExact:   true,
+		IncludeSimilar: true,
+		MinScore:       5000,
+		MaxCandidates:  10,
+		MaxFanout:      10,
+	}); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatalf("mismatched TargetContent err = %v, want ErrInvalidArgument", err)
+	}
+
+	// (b) Denied-only matches under MaxFanout=1 keep auth probes bounded without leaking via FanoutCapped/Truncated.
+	authCalls.Store(0)
+	deniedOnlyRes, err := privIdx.QueryCandidates(ctx, scope, acl, CopyCandidateQuery{
+		TargetPath:     copyCandPath(t, "public/probe.txt"),
+		TargetBlob:     bPrivOnly,
+		TargetContent:  dPrivOnly,
+		IncludeExact:   true,
+		IncludeSimilar: false,
+		MinScore:       CopyExactScore,
+		MaxCandidates:  10,
+		MaxFanout:      1,
+	})
+	if err != nil || len(deniedOnlyRes.Candidates) != 0 || deniedOnlyRes.FanoutCapped || deniedOnlyRes.Truncated {
+		t.Fatalf("deniedOnlyRes = (%+v, %v), want empty with FanoutCapped=false, Truncated=false", deniedOnlyRes, err)
+	}
+	if authCalls.Load() > 2 {
+		t.Fatalf("authCalls = %d exceeded 1 + MaxFanout(1)", authCalls.Load())
 	}
 }
 

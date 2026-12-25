@@ -625,17 +625,63 @@ func (index *CopyCandidateIndex) QueryCandidates(ctx context.Context, scope meta
 	}
 
 	targetBlob := q.TargetBlob
+	blobFromTargetPath := false
 	if targetBlob == (model.BlobID{}) {
 		b, ok := index.targets[q.TargetPath]
 		if !ok {
 			return zero, metadata.ErrNotFound
 		}
 		targetBlob = b
+		blobFromTargetPath = true
+	} else if b, ok := index.targets[q.TargetPath]; ok && b == targetBlob {
+		blobFromTargetPath = true
+	}
+
+	var targetSketch []uint64
+	hasTargetSketch := false
+	if q.IncludeSimilar && q.MinScore < CopyExactScore && len(index.sketches) > 0 {
+		switch {
+		case q.TargetContent != nil:
+			hashed, err := model.HashBlob(ctx, uint64(len(q.TargetContent)), bytes.NewReader(q.TargetContent))
+			if err != nil {
+				return zero, err
+			}
+			if hashed != targetBlob {
+				return zero, metadata.ErrInvalidArgument
+			}
+			if index.budget.ShinglesPerBlob > 0 {
+				targetSketch = buildCopyContentSketch(q.TargetContent, index.budget.ShinglesPerBlob)
+				hasTargetSketch = true
+			}
+		case blobFromTargetPath:
+			// TargetPath was authorized above and legitimately holds targetBlob.
+			if s, ok := index.sketches[targetBlob]; ok {
+				targetSketch = s
+				hasTargetSketch = true
+			}
+		case !isNilInterfaceValue(q.BlobReader) && index.budget.ShinglesPerBlob > 0:
+			data, err := q.BlobReader.ReadBlob(ctx, targetBlob)
+			if err != nil {
+				return zero, err
+			}
+			if uint64(len(data)) > maxTargetBlobSize {
+				return zero, metadata.ErrResourceExhausted
+			}
+			hashed, err := model.HashBlob(ctx, uint64(len(data)), bytes.NewReader(data))
+			if err != nil {
+				return zero, err
+			}
+			if hashed != targetBlob {
+				return zero, metadata.ErrCorruptData
+			}
+			targetSketch = buildCopyContentSketch(data, index.budget.ShinglesPerBlob)
+			hasTargetSketch = true
+		}
 	}
 
 	var authorized []CopyCandidate
 	inspected := 0
-	fanoutCapped := false
+	fanoutHit := false
 
 	if q.IncludeExact {
 		for _, candPath := range index.exactPaths[targetBlob] {
@@ -646,7 +692,7 @@ func (index *CopyCandidateIndex) QueryCandidates(ctx context.Context, scope meta
 				continue
 			}
 			if inspected >= q.MaxFanout {
-				fanoutCapped = true
+				fanoutHit = true
 				break
 			}
 			inspected++
@@ -666,97 +712,64 @@ func (index *CopyCandidateIndex) QueryCandidates(ctx context.Context, scope meta
 		}
 	}
 
-	if q.IncludeSimilar && q.MinScore < CopyExactScore && len(index.sketches) > 0 && !fanoutCapped {
-		targetSketch, ok := index.sketches[targetBlob]
-		if !ok && q.TargetContent != nil && index.budget.ShinglesPerBlob > 0 {
-			targetSketch = buildCopyContentSketch(q.TargetContent, index.budget.ShinglesPerBlob)
-			ok = true
-		} else if !ok && !isNilInterfaceValue(q.BlobReader) && index.budget.ShinglesPerBlob > 0 {
-			data, err := q.BlobReader.ReadBlob(ctx, targetBlob)
-			if err != nil {
+	if q.IncludeSimilar && q.MinScore < CopyExactScore && hasTargetSketch && len(targetSketch) > 0 && !fanoutHit {
+		seenCandBlob := make(map[model.BlobID]bool)
+		type scoredSimBlob struct {
+			blob  model.BlobID
+			score uint32
+		}
+		var scored []scoredSimBlob
+		for _, h := range targetSketch {
+			if err := ctx.Err(); err != nil {
 				return zero, err
 			}
-			if index.budget.MaxBlobSize > 0 && uint64(len(data)) > index.budget.MaxBlobSize {
-				return zero, metadata.ErrResourceExhausted
-			}
-			targetSketch = buildCopyContentSketch(data, index.budget.ShinglesPerBlob)
-			ok = true
-		}
-
-		if ok && len(targetSketch) > 0 {
-			seenCandBlob := make(map[model.BlobID]bool)
-			var simBlobs []model.BlobID
-			for _, h := range targetSketch {
-				if err := ctx.Err(); err != nil {
-					return zero, err
+			for _, candBlob := range index.buckets[h] {
+				if candBlob == targetBlob || seenCandBlob[candBlob] {
+					continue
 				}
-				for _, candBlob := range index.buckets[h] {
-					if candBlob == targetBlob || seenCandBlob[candBlob] {
-						continue
-					}
-					if inspected+len(simBlobs) >= q.MaxFanout {
-						fanoutCapped = true
-						break
-					}
-					seenCandBlob[candBlob] = true
-					simBlobs = append(simBlobs, candBlob)
-				}
-				if fanoutCapped {
-					break
-				}
-			}
-
-			type scoredSimBlob struct {
-				blob  model.BlobID
-				score uint32
-			}
-			var scored []scoredSimBlob
-			for _, candBlob := range simBlobs {
-				if err := ctx.Err(); err != nil {
-					return zero, err
-				}
+				seenCandBlob[candBlob] = true
 				score := copySketchSimilarity(targetSketch, index.sketches[candBlob])
 				if score >= q.MinScore {
 					scored = append(scored, scoredSimBlob{blob: candBlob, score: score})
 				}
 			}
-			sort.Slice(scored, func(i, j int) bool {
-				if scored[i].score != scored[j].score {
-					return scored[i].score > scored[j].score
-				}
-				return compareBlobID(scored[i].blob, scored[j].blob) < 0
-			})
+		}
+		sort.Slice(scored, func(i, j int) bool {
+			if scored[i].score != scored[j].score {
+				return scored[i].score > scored[j].score
+			}
+			return compareBlobID(scored[i].blob, scored[j].blob) < 0
+		})
 
-			for _, sb := range scored {
-				for _, candPath := range index.exactPaths[sb.blob] {
-					if err := ctx.Err(); err != nil {
-						return zero, err
-					}
-					if candPath == q.TargetPath {
-						continue
-					}
-					if inspected >= q.MaxFanout {
-						fanoutCapped = true
-						break
-					}
-					inspected++
-					allowed, err := auth.AuthorizeCopyPath(ctx, scope, candPath)
-					if err != nil {
-						return zero, err
-					}
-					if !allowed {
-						continue
-					}
-					authorized = append(authorized, CopyCandidate{
-						Path:  candPath,
-						Blob:  sb.blob,
-						Kind:  CopyMatchSimilar,
-						Score: sb.score,
-					})
+		for _, sb := range scored {
+			for _, candPath := range index.exactPaths[sb.blob] {
+				if err := ctx.Err(); err != nil {
+					return zero, err
 				}
-				if fanoutCapped {
+				if candPath == q.TargetPath {
+					continue
+				}
+				if inspected >= q.MaxFanout {
+					fanoutHit = true
 					break
 				}
+				inspected++
+				allowed, err := auth.AuthorizeCopyPath(ctx, scope, candPath)
+				if err != nil {
+					return zero, err
+				}
+				if !allowed {
+					continue
+				}
+				authorized = append(authorized, CopyCandidate{
+					Path:  candPath,
+					Blob:  sb.blob,
+					Kind:  CopyMatchSimilar,
+					Score: sb.score,
+				})
+			}
+			if fanoutHit {
+				break
 			}
 		}
 	}
@@ -784,6 +797,8 @@ func (index *CopyCandidateIndex) QueryCandidates(ctx context.Context, scope meta
 		return a.Path.Compare(b.Path) < 0
 	})
 
+	// Do not leak existence of denied-only copies when zero authorized candidates exist.
+	fanoutCapped := fanoutHit && len(authorized) > 0
 	truncated := fanoutCapped
 	if len(authorized) > q.MaxCandidates {
 		authorized = authorized[:q.MaxCandidates]
