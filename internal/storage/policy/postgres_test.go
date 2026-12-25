@@ -183,7 +183,7 @@ func TestPostgresAuthorizerValidationAndLegacyBoundaries(t *testing.T) {
 
 	// Legacy string-only PostgresAuthorization rejects mutations/unknown strings,
 	// allows explicit read-only ops with real PG fences, and never satisfies FinalizeIntent.
-	for _, forbidden := range []string{"", "write", "publish", "publication", "admin", "unknown"} {
+	for _, forbidden := range []string{"", "write", "publish", "publication", "cas-ref", "ack-outbox", "put-derived", "admin", "unknown"} {
 		if err := fix.auth.Authorize(writerCtx, scope, forbidden); !errors.Is(err, metadata.ErrPermissionDenied) {
 			t.Fatalf("legacy Authorize(%q) succeeded: %v", forbidden, err)
 		}
@@ -473,6 +473,112 @@ func TestPostgresAuthorizerIntentPathsAndCapabilities(t *testing.T) {
 	if err := fix.auth.FinalizeIntent(writerCtx, tx, writerScope, pubIntent); err != nil {
 		t.Fatalf("writer FinalizeIntent: %v", err)
 	}
+	t.Run("ref_outbox_derived_capabilities", func(t *testing.T) {
+		cs, err := model.NewChangeset(model.ChangesetInput{RepoID: writerScope.Repository, Message: []byte("cap-cs")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		csID, err := model.HashChangeset(context.Background(), cs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		val, err := metadata.NewDerivedValueID(append([]byte{0x43, 0x54, 0x50, 0x00, 0x00, 0x01, 0x01}, make([]byte, 32)...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		makeIntents := func(ctx context.Context, s metadata.Scope) []struct {
+			name       string
+			intent     metadata.OperationIntent
+			needsWrite bool
+		} {
+			casI, err := metadata.NewRefCASIntent(ctx, s, metadata.RefCAS{Name: "refs/heads/main", Expected: metadata.AbsentRef(), Target: csID, Mutation: metadata.Mutation{Key: "cap-cas"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			refGetI, err := metadata.NewRefLookupIntent(ctx, s, "refs/heads/main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			outListI, err := metadata.NewOutboxListIntent(ctx, s, metadata.OutboxQuery{Limit: 10})
+			if err != nil {
+				t.Fatal(err)
+			}
+			outAckI, err := metadata.NewOutboxAckIntent(ctx, s, "evt-cap")
+			if err != nil {
+				t.Fatal(err)
+			}
+			drvKey := metadata.DerivedIdentity{Repository: s.Repository, Changeset: csID, Kind: "cap-kind", Version: 1}
+			drvWI, err := metadata.NewDerivedWriteIntent(ctx, s, metadata.DerivedWrite{Result: metadata.DerivedResult{Identity: drvKey, Value: val}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			drvRI, err := metadata.NewDerivedReadIntent(ctx, s, drvKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return []struct {
+				name       string
+				intent     metadata.OperationIntent
+				needsWrite bool
+			}{
+				{"RefCAS", casI, true},
+				{"RefLookup", refGetI, false},
+				{"OutboxList", outListI, false},
+				{"OutboxAck", outAckI, true},
+				{"DerivedWrite", drvWI, true},
+				{"DerivedRead", drvRI, false},
+			}
+		}
+
+		for _, tc := range makeIntents(writerCtx, writerScope) {
+			if err := fix.auth.AuthorizeIntent(writerCtx, writerScope, tc.intent); err != nil {
+				t.Fatalf("writer AuthorizeIntent(%s): %v", tc.name, err)
+			}
+			txW := guardTx(t, fix.mgmt, pgx.TxOptions{})
+			if err := fix.auth.RecheckIntent(writerCtx, txW, writerScope, tc.intent); err != nil {
+				_ = txW.Rollback(context.Background())
+				t.Fatalf("writer RecheckIntent(%s): %v", tc.name, err)
+			}
+			if err := fix.auth.FinalizeIntent(writerCtx, txW, writerScope, tc.intent); err != nil {
+				_ = txW.Rollback(context.Background())
+				t.Fatalf("writer FinalizeIntent(%s): %v", tc.name, err)
+			}
+			if err := txW.Commit(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for _, tc := range makeIntents(readerCtx, readerScope) {
+			authErr := fix.auth.AuthorizeIntent(readerCtx, readerScope, tc.intent)
+			if tc.needsWrite {
+				if !errors.Is(authErr, metadata.ErrPermissionDenied) {
+					t.Fatalf("reader AuthorizeIntent(%s) admitted write: %v", tc.name, authErr)
+				}
+				txR := guardTx(t, fix.mgmt, pgx.TxOptions{})
+				if err := fix.auth.RecheckIntent(readerCtx, txR, readerScope, tc.intent); !errors.Is(err, metadata.ErrPermissionDenied) {
+					_ = txR.Rollback(context.Background())
+					t.Fatalf("reader RecheckIntent(%s) admitted write: %v", tc.name, err)
+				}
+				_ = txR.Rollback(context.Background())
+				continue
+			}
+			if authErr != nil {
+				t.Fatalf("reader AuthorizeIntent(%s): %v", tc.name, authErr)
+			}
+			txR := guardTx(t, fix.mgmt, pgx.TxOptions{})
+			if err := fix.auth.RecheckIntent(readerCtx, txR, readerScope, tc.intent); err != nil {
+				_ = txR.Rollback(context.Background())
+				t.Fatalf("reader RecheckIntent(%s): %v", tc.name, err)
+			}
+			if err := fix.auth.FinalizeIntent(readerCtx, txR, readerScope, tc.intent); err != nil {
+				_ = txR.Rollback(context.Background())
+				t.Fatalf("reader FinalizeIntent(%s): %v", tc.name, err)
+			}
+			if err := txR.Commit(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 	if err := tx.Commit(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -990,6 +1096,191 @@ func (*noopAuthorizerPreflight) Publication(context.Context, metadata.Scope, met
 }
 func (*noopAuthorizerPreflight) Derived(context.Context, metadata.Scope, metadata.DerivedWrite) (metadata.PostgresRetention, error) {
 	return nil, metadata.ErrFailedPrecondition
+}
+
+type e2eAuthorizerPreflight struct {
+	mu          sync.Mutex
+	transferred int
+	released    int
+}
+
+type e2eAuthorizerRetention struct {
+	owner       *e2eAuthorizerPreflight
+	transferred bool
+	released    bool
+}
+
+func (p *e2eAuthorizerPreflight) Publication(context.Context, metadata.Scope, metadata.PublishRequest) (metadata.PostgresRetention, error) {
+	return &e2eAuthorizerRetention{owner: p}, nil
+}
+
+func (p *e2eAuthorizerPreflight) Derived(context.Context, metadata.Scope, metadata.DerivedWrite) (metadata.PostgresRetention, error) {
+	return &e2eAuthorizerRetention{owner: p}, nil
+}
+
+func (r *e2eAuthorizerRetention) Transfer(ctx context.Context, tx pgx.Tx) error {
+	var one int
+	if err := tx.QueryRow(ctx, `SELECT 1`).Scan(&one); err != nil || one != 1 {
+		return metadata.ErrFailedPrecondition
+	}
+	r.owner.mu.Lock()
+	r.transferred = true
+	r.owner.transferred++
+	r.owner.mu.Unlock()
+	return nil
+}
+
+func (r *e2eAuthorizerRetention) Release(context.Context) error {
+	r.owner.mu.Lock()
+	if !r.transferred && !r.released {
+		r.released = true
+		r.owner.released++
+	}
+	r.owner.mu.Unlock()
+	return nil
+}
+
+func TestPostgresAuthorizerEndToEndWithMetadataPostgres(t *testing.T) {
+	fix := setupPostgresAuthorizerFixture(t, 8)
+	ctx := context.Background()
+	writerCtx, err := fix.store.Authenticate(ctx, fix.writer.Identity, fix.writer.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writerScope, err := fix.store.MetadataScope(writerCtx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerCtx, err := fix.store.Authenticate(ctx, fix.reader.Identity, fix.reader.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerScope, err := fix.store.MetadataScope(readerCtx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	preflight := &e2eAuthorizerPreflight{}
+	ownerStore, err := metadata.OpenPostgres(ctx, fix.mgmt.dsn(fix.mgmt.admin.Config().User), fix.auth, preflight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, initFn := range []func(context.Context) error{
+		ownerStore.InitializeSchema,
+		ownerStore.InitializePublicationSupportSchema,
+		ownerStore.InitializeRefSupportSchema,
+		ownerStore.InitializeDerivedSupportSchema,
+	} {
+		if err := initFn(ctx); err != nil {
+			_ = ownerStore.Close()
+			t.Fatal(err)
+		}
+	}
+	_ = ownerStore.Close()
+	serveRole := pgx.Identifier{fix.mgmt.roles.Serving}.Sanitize()
+	for _, schema := range []string{"scion_metadata", "scion_metadata_support", "scion_metadata_refs", "scion_metadata_derived"} {
+		qSchema := pgx.Identifier{schema}.Sanitize()
+		if _, err := fix.mgmt.db.Exec(ctx, "GRANT USAGE ON SCHEMA "+qSchema+" TO "+serveRole); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fix.mgmt.db.Exec(ctx, "GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA "+qSchema+" TO "+serveRole); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pgStore, err := metadata.OpenPostgres(ctx, fix.mgmt.dsn(fix.mgmt.roles.Serving), fix.auth, preflight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pgStore.Close()
+
+	cs, err := model.NewChangeset(model.ChangesetInput{RepoID: writerScope.Repository, Message: []byte("e2e-pub")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	csID, err := model.HashChangeset(ctx, cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubReq := metadata.PublishRequest{
+		Mutation:  metadata.Mutation{Key: "e2e-pub-key"},
+		ID:        csID,
+		Changeset: cs,
+		Event:     "e2e-evt-1",
+	}
+	digest, err := metadata.PublicationRequestDigest(ctx, writerScope, pubReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubReq.Mutation.RequestDigest = digest
+
+	// Reader cannot Publish, CASRef, AckOutbox, or PutDerived.
+	if _, err := pgStore.Publish(readerCtx, readerScope, pubReq); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("reader Publish succeeded: %v", err)
+	}
+	pub, err := pgStore.Publish(writerCtx, writerScope, pubReq)
+	if err != nil || pub.Event != "e2e-evt-1" {
+		t.Fatalf("writer Publish: %+v %v", pub, err)
+	}
+	if gotPub, err := pgStore.GetPublication(readerCtx, readerScope, csID); err != nil || gotPub != pub {
+		t.Fatalf("reader GetPublication: %+v %v", gotPub, err)
+	}
+	if st, err := pgStore.GetPublicationStatus(writerCtx, writerScope, "e2e-pub-key"); err != nil || st.Result != pub {
+		t.Fatalf("writer GetPublicationStatus: %+v %v", st, err)
+	}
+	if _, err := pgStore.GetPublicationStatus(readerCtx, readerScope, "e2e-missing-key"); !errors.Is(err, metadata.ErrNotFound) {
+		t.Fatalf("reader GetPublicationStatus missing: %v", err)
+	}
+
+	casReq := metadata.RefCAS{Name: "refs/heads/main", Expected: metadata.AbsentRef(), Target: csID, Mutation: metadata.Mutation{Key: "e2e-cas-key"}}
+	if _, err := pgStore.CASRef(readerCtx, readerScope, casReq); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("reader CASRef succeeded: %v", err)
+	}
+	refVal, err := pgStore.CASRef(writerCtx, writerScope, casReq)
+	if err != nil || refVal.Target != csID || refVal.Generation != 0 {
+		t.Fatalf("writer CASRef: %+v %v", refVal, err)
+	}
+	if gotRef, err := pgStore.GetRef(readerCtx, readerScope, "refs/heads/main"); err != nil || gotRef != refVal {
+		t.Fatalf("reader GetRef: %+v %v", gotRef, err)
+	}
+
+	if page, err := pgStore.ListOutbox(readerCtx, readerScope, metadata.OutboxQuery{Limit: 10}); err != nil || len(page.Items) != 1 || page.Items[0].ID != "e2e-evt-1" {
+		t.Fatalf("reader ListOutbox before ack: %+v %v", page, err)
+	}
+	if err := pgStore.AckOutbox(readerCtx, readerScope, "e2e-evt-1"); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("reader AckOutbox succeeded: %v", err)
+	}
+	if err := pgStore.AckOutbox(writerCtx, writerScope, "e2e-evt-1"); err != nil {
+		t.Fatalf("writer AckOutbox: %v", err)
+	}
+	if page, err := pgStore.ListOutbox(readerCtx, readerScope, metadata.OutboxQuery{Limit: 10}); err != nil || len(page.Items) != 0 {
+		t.Fatalf("reader ListOutbox after ack: %+v %v", page, err)
+	}
+
+	valRaw := make([]byte, 39)
+	copy(valRaw, []byte{0x43, 0x54, 0x50, 0x00, 0x00, 0x01, 0x01})
+	val, err := metadata.NewDerivedValueID(valRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drvKey := metadata.DerivedIdentity{Repository: writerScope.Repository, Changeset: csID, Kind: "e2e-drv", Version: 1}
+	drvWrite := metadata.DerivedWrite{Result: metadata.DerivedResult{Identity: drvKey, Value: val}}
+	if _, err := pgStore.PutDerived(readerCtx, readerScope, drvWrite); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("reader PutDerived succeeded: %v", err)
+	}
+	resDrv, err := pgStore.PutDerived(writerCtx, writerScope, drvWrite)
+	if err != nil || resDrv != drvWrite.Result {
+		t.Fatalf("writer PutDerived: %+v %v", resDrv, err)
+	}
+	if gotDrv, err := pgStore.GetDerived(readerCtx, readerScope, drvKey); err != nil || gotDrv != resDrv {
+		t.Fatalf("reader GetDerived: %+v %v", gotDrv, err)
+	}
+
+	preflight.mu.Lock()
+	transferred := preflight.transferred
+	preflight.mu.Unlock()
+	if transferred != 2 {
+		t.Fatalf("expected 2 retention transfers (Publish + PutDerived), got %d", transferred)
+	}
 }
 
 type unhashableFakeTx struct {

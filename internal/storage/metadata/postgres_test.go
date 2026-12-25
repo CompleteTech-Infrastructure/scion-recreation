@@ -386,6 +386,7 @@ func TestPostgresOperationalSchemaDriftReal(t *testing.T) {
 type pgIntentTrust struct {
 	mu                 sync.Mutex
 	allowOps           map[string]bool
+	denyKinds          map[IntentKind]bool
 	denyAuthz          bool
 	denyRecheck        bool
 	denyFinalize       bool
@@ -430,7 +431,7 @@ func (a *pgIntentTrust) AuthorizeIntent(ctx context.Context, s Scope, i Operatio
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.denyAuthz {
+	if a.denyAuthz || a.denyKinds[i.Kind()] {
 		return ErrPermissionDenied
 	}
 	a.lastOp = "authorize"
@@ -443,7 +444,7 @@ func (a *pgIntentTrust) RecheckIntent(ctx context.Context, tx pgx.Tx, s Scope, i
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.denyRecheck {
+	if a.denyRecheck || a.denyKinds[i.Kind()] {
 		return ErrPermissionDenied
 	}
 	a.lastOp = "recheck"
@@ -466,7 +467,7 @@ func (a *pgIntentTrust) FinalizeIntent(ctx context.Context, tx pgx.Tx, s Scope, 
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if deny {
+	if deny || a.denyKinds[i.Kind()] {
 		return ErrPermissionDenied
 	}
 	a.lastOp = "finalize"
@@ -1054,7 +1055,6 @@ func attachCommitBlackhole(p *Postgres) *atomic.Bool {
 
 func TestPostgresRefsAndOutboxReal(t *testing.T) {
 	p, c, trust := postgresPublishFixture(t)
-	trust.allowOps = map[string]bool{"cas-ref": true, "metadata-read": true, "ack-outbox": true}
 	ctx := context.Background()
 	s := Scope{Repository: [16]byte{0x11}, Principal: "principal-ref", Session: "sess-ref"}
 	otherRepo := Scope{Repository: [16]byte{0x22}, Principal: "principal-ref", Session: "sess-ref"}
@@ -1239,11 +1239,14 @@ func TestPostgresRefsAndOutboxReal(t *testing.T) {
 		t.Fatalf("denied ListOutbox: %v", err)
 	}
 	trust.denyAuthz = false
-	delete(trust.allowOps, "cas-ref")
+	trust.denyKinds = map[IntentKind]bool{IntentRefCAS: true}
 	if _, err := p.CASRef(ctx, s, RefCAS{Name: "refs/deny", Expected: AbsentRef(), Target: req1.ID, Mutation: Mutation{Key: "k-deny"}}); !errors.Is(err, ErrPermissionDenied) {
-		t.Fatalf("metadata-read-only trust allowed CASRef: %v", err)
+		t.Fatalf("read-only intent trust allowed CASRef: %v", err)
 	}
-	trust.allowOps["cas-ref"] = true
+	if got, err := p.GetRef(ctx, s, binName); err != nil || got != v3 {
+		t.Fatalf("GetRef while IntentRefCAS denied: got %+v err=%v", got, err)
+	}
+	trust.denyKinds = nil
 
 	// Uniform boundary, nil/canceled context, and empty-principal checks across CASRef/GetRef/ListOutbox/AckOutbox.
 	canceledCtx, cancelNow := context.WithCancel(ctx)
@@ -1307,7 +1310,6 @@ func TestPostgresRefsAndOutboxReal(t *testing.T) {
 
 func TestPostgresRefsAndOutboxConcurrencyRollbackAndUnknownCommitReal(t *testing.T) {
 	p, _, trust := postgresPublishFixture(t)
-	trust.allowOps = map[string]bool{"cas-ref": true, "metadata-read": true, "ack-outbox": true}
 	ctx := context.Background()
 	if err := p.InitializeRefSupportSchema(ctx); err != nil {
 		t.Fatal(err)
@@ -1476,7 +1478,6 @@ func mustDerivedVal(t *testing.T, hexStr string) DerivedValueID {
 
 func TestPostgresDerivedMappingsAndQuarantineReal(t *testing.T) {
 	p, c, trust := postgresPublishFixture(t)
-	trust.allowOps = map[string]bool{"put-derived": true, "metadata-read": true}
 	ctx := context.Background()
 	s := Scope{Repository: [16]byte{0x41}, Principal: "principal-drv", Session: "sess-drv"}
 	otherRepo := Scope{Repository: [16]byte{0x42}, Principal: "principal-drv", Session: "sess-drv"}
@@ -1687,7 +1688,6 @@ func TestPostgresDerivedMappingsAndQuarantineReal(t *testing.T) {
 
 func TestPostgresDerivedConcurrencyRollbackAndUnknownCommitReal(t *testing.T) {
 	p, c, trust := postgresPublishFixture(t)
-	trust.allowOps = map[string]bool{"put-derived": true, "metadata-read": true}
 	ctx := context.Background()
 	if err := p.InitializeDerivedSupportSchema(ctx); err != nil {
 		t.Fatal(err)
@@ -1797,4 +1797,189 @@ func mustMarshalID(t *testing.T, id model.ChangesetID) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func TestIntentConstructorsAndRequiresWrite(t *testing.T) {
+	for _, tc := range []struct {
+		kind IntentKind
+		want bool
+	}{
+		{0, false},
+		{IntentPublication, true},
+		{IntentPublicationLookup, false},
+		{IntentPublicationStatus, false},
+		{IntentRefCAS, true},
+		{IntentRefLookup, false},
+		{IntentOutboxList, false},
+		{IntentOutboxAck, true},
+		{IntentDerivedWrite, true},
+		{IntentDerivedRead, false},
+	} {
+		if got := tc.kind.RequiresWrite(); got != tc.want {
+			t.Fatalf("IntentKind(%d).RequiresWrite() = %t, want %t", tc.kind, got, tc.want)
+		}
+	}
+
+	ctx := context.Background()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	s := Scope{Repository: [16]byte{0x51}, Principal: "p", Session: "s"}
+	otherScope := Scope{Repository: [16]byte{0x52}, Principal: "p", Session: "s"}
+	cs, err := model.NewChangeset(model.ChangesetInput{RepoID: s.Repository, Message: []byte("intent-cs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	csID, err := model.HashChangeset(ctx, cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valA := mustDerivedVal(t, "43545000000101aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	valB := mustDerivedVal(t, "43545000000101bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+	casA := RefCAS{Name: "refs/heads/main", Expected: AbsentRef(), Target: csID, Mutation: Mutation{Key: "k-ref-a"}}
+	casB := RefCAS{Name: "refs/heads/other", Expected: AbsentRef(), Target: csID, Mutation: Mutation{Key: "k-ref-a"}}
+	iCAS, err := NewRefCASIntent(ctx, s, casA)
+	if err != nil || iCAS.Kind() != IntentRefCAS || iCAS.Validate() != nil || iCAS == (OperationIntent{}) {
+		t.Fatalf("NewRefCASIntent: %+v %v", iCAS, err)
+	}
+	iCAS2, err := NewRefCASIntent(ctx, s, casB)
+	if err != nil || iCAS.Digest() == iCAS2.Digest() || iCAS == iCAS2 {
+		t.Fatalf("distinct RefCAS intents collided: %v", err)
+	}
+	iRefGet, err := NewRefLookupIntent(ctx, s, "refs/heads/main")
+	if err != nil || iRefGet.Kind() != IntentRefLookup || iRefGet.Validate() != nil {
+		t.Fatalf("NewRefLookupIntent: %+v %v", iRefGet, err)
+	}
+	iList, err := NewOutboxListIntent(ctx, s, OutboxQuery{Limit: 10})
+	if err != nil || iList.Kind() != IntentOutboxList || iList.Validate() != nil {
+		t.Fatalf("NewOutboxListIntent: %+v %v", iList, err)
+	}
+	iAck, err := NewOutboxAckIntent(ctx, s, "evt-1")
+	if err != nil || iAck.Kind() != IntentOutboxAck || iAck.Validate() != nil {
+		t.Fatalf("NewOutboxAckIntent: %+v %v", iAck, err)
+	}
+	drvKey := DerivedIdentity{Repository: s.Repository, Changeset: csID, Kind: "tree-index", Version: 1}
+	drvParent := DerivedResult{Identity: DerivedIdentity{Repository: s.Repository, Changeset: csID, Kind: "parent-kind", Version: 1}, Value: valB}
+	iDrvW1, err := NewDerivedWriteIntent(ctx, s, DerivedWrite{Result: DerivedResult{Identity: drvKey, Value: valA}})
+	if err != nil || iDrvW1.Kind() != IntentDerivedWrite || iDrvW1.Validate() != nil {
+		t.Fatalf("NewDerivedWriteIntent: %+v %v", iDrvW1, err)
+	}
+	iDrvW2, err := NewDerivedWriteIntent(ctx, s, DerivedWrite{Result: DerivedResult{Identity: drvKey, Value: valA}, Parents: []DerivedResult{drvParent}})
+	if err != nil || iDrvW1.Digest() == iDrvW2.Digest() {
+		t.Fatalf("parent difference did not alter DerivedWriteIntent digest: %v", err)
+	}
+	iDrvR, err := NewDerivedReadIntent(ctx, s, drvKey)
+	if err != nil || iDrvR.Kind() != IntentDerivedRead || iDrvR.Validate() != nil {
+		t.Fatalf("NewDerivedReadIntent: %+v %v", iDrvR, err)
+	}
+
+	if _, err := NewRefCASIntent(canceledCtx, s, casA); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled NewRefCASIntent: %v", err)
+	}
+	if _, err := NewRefLookupIntent(canceledCtx, s, "refs/heads/main"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled NewRefLookupIntent: %v", err)
+	}
+	if _, err := NewOutboxListIntent(canceledCtx, s, OutboxQuery{Limit: 1}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled NewOutboxListIntent: %v", err)
+	}
+	if _, err := NewOutboxAckIntent(canceledCtx, s, "evt-1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled NewOutboxAckIntent: %v", err)
+	}
+	if _, err := NewDerivedWriteIntent(canceledCtx, s, DerivedWrite{Result: DerivedResult{Identity: drvKey, Value: valA}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled NewDerivedWriteIntent: %v", err)
+	}
+	if _, err := NewDerivedWriteIntent(ctx, otherScope, DerivedWrite{Result: DerivedResult{Identity: drvKey, Value: valA}}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("cross-repo NewDerivedWriteIntent: %v", err)
+	}
+	if _, err := NewDerivedReadIntent(ctx, otherScope, drvKey); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("cross-repo NewDerivedReadIntent: %v", err)
+	}
+}
+
+func TestPostgresOpsIntentWiringAndFinalizeGuardsReal(t *testing.T) {
+	p, _, trust := postgresPublishFixture(t)
+	ctx := context.Background()
+	if err := p.InitializeRefSupportSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.InitializeDerivedSupportSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s := Scope{Repository: [16]byte{0x61}, Principal: "principal-wire", Session: "sess-wire"}
+	pubReq := buildPublishReq(t, s, "w-pub-1", "w-evt-1", []byte("wire-pub"))
+	if _, err := p.Publish(ctx, s, pubReq); err != nil {
+		t.Fatal(err)
+	}
+	valA := mustDerivedVal(t, "43545000000101aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	drvKey := DerivedIdentity{Repository: s.Repository, Changeset: pubReq.ID, Kind: "wire-kind", Version: 1}
+	drvWrite := DerivedWrite{Result: DerivedResult{Identity: drvKey, Value: valA}}
+	casReq := RefCAS{Name: "refs/heads/wire", Expected: AbsentRef(), Target: pubReq.ID, Mutation: Mutation{Key: "w-cas-1"}}
+
+	// Legacy PostgresAuthorization-only provider MUST fail closed on all 6 operations,
+	// releasing PutDerived preflight retention instead of leaking.
+	legacyP := &Postgres{config: p.config.Copy(), auth: &pgTrust{}, preflight: trust, slots: make(chan struct{}, 4)}
+	if _, err := legacyP.CASRef(ctx, s, casReq); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("legacy auth allowed CASRef: %v", err)
+	}
+	if _, err := legacyP.GetRef(ctx, s, "refs/heads/wire"); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("legacy auth allowed GetRef: %v", err)
+	}
+	if _, err := legacyP.ListOutbox(ctx, s, OutboxQuery{Limit: 1}); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("legacy auth allowed ListOutbox: %v", err)
+	}
+	if err := legacyP.AckOutbox(ctx, s, "w-evt-1"); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("legacy auth allowed AckOutbox: %v", err)
+	}
+	preBefore := trust.preflights
+	relBefore := trust.released
+	if _, err := legacyP.PutDerived(ctx, s, drvWrite); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("legacy auth allowed PutDerived: %v", err)
+	}
+	if trust.preflights != preBefore || trust.released != relBefore {
+		t.Fatalf("legacy auth PutDerived acquired/leaked retention: pre=%d->%d rel=%d->%d", preBefore, trust.preflights, relBefore, trust.released)
+	}
+	if _, err := legacyP.GetDerived(ctx, s, drvKey); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("legacy auth allowed GetDerived: %v", err)
+	}
+
+	// FinalizeIntent denial hides existence on reads and rolls back writes cleanly.
+	trust.denyFinalize = true
+	if _, err := p.CASRef(ctx, s, casReq); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("CASRef denyFinalize: %v", err)
+	}
+	if _, err := p.GetRef(ctx, s, "refs/heads/missing"); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("GetRef missing denyFinalize leaked existence: %v", err)
+	}
+	if _, err := p.ListOutbox(ctx, s, OutboxQuery{Limit: 1}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("ListOutbox denyFinalize: %v", err)
+	}
+	if err := p.AckOutbox(ctx, s, "w-evt-1"); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("AckOutbox existing denyFinalize: %v", err)
+	}
+	if err := p.AckOutbox(ctx, s, "w-evt-missing"); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("AckOutbox missing denyFinalize leaked existence: %v", err)
+	}
+	relCallsBefore := trust.releaseCalls
+	relIntentBefore := trust.releaseIntentCalls
+	if _, err := p.PutDerived(ctx, s, drvWrite); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("PutDerived denyFinalize: %v", err)
+	}
+	if trust.releaseCalls != relCallsBefore+1 || trust.releaseIntentCalls != relIntentBefore+1 {
+		t.Fatalf("PutDerived denyFinalize retention/intent release mismatch: relCalls=%d->%d relIntent=%d->%d", relCallsBefore, trust.releaseCalls, relIntentBefore, trust.releaseIntentCalls)
+	}
+	if _, err := p.GetDerived(ctx, s, drvKey); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("GetDerived missing denyFinalize leaked existence: %v", err)
+	}
+	trust.denyFinalize = false
+
+	// Nothing leaked during denied FinalizeIntent; normal flow still works.
+	if _, err := p.GetRef(ctx, s, "refs/heads/wire"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("CASRef denyFinalize persisted ref: %v", err)
+	}
+	if _, err := p.GetDerived(ctx, s, drvKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("PutDerived denyFinalize persisted derived row: %v", err)
+	}
+	if page, err := p.ListOutbox(ctx, s, OutboxQuery{Limit: 10}); err != nil || len(page.Items) != 1 || page.Items[0].ID != "w-evt-1" {
+		t.Fatalf("AckOutbox denyFinalize mutated outbox: %+v %v", page, err)
+	}
 }

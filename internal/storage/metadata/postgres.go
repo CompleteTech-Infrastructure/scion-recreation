@@ -798,31 +798,6 @@ func (p *Postgres) GetPublicationStatus(ctx context.Context, s Scope, key string
 	return out, nil
 }
 
-func casRefIntentDigest(s Scope, r RefCAS) ([32]byte, error) {
-	rawTarget, err := r.Target.TypedID().MarshalBinary()
-	if err != nil {
-		return [32]byte{}, ErrInvalidArgument
-	}
-	b := []byte("CANOPY\x00POSTGRES-CAS-REF\x00V1\x00")
-	b = append(b, s.Repository[:]...)
-	b = append(b, r.Mutation.RequestDigest[:]...)
-	b = binary.BigEndian.AppendUint32(b, uint32(len(r.Name)))
-	b = append(b, r.Name...)
-	if r.Expected.exists {
-		rawExp, e := r.Expected.value.Target.TypedID().MarshalBinary()
-		if e != nil {
-			return [32]byte{}, ErrInvalidArgument
-		}
-		b = append(b, 1, 1)
-		b = append(b, rawExp...)
-		b = binary.BigEndian.AppendUint64(b, r.Expected.value.Generation)
-	} else {
-		b = append(b, 1, 0)
-	}
-	b = append(b, rawTarget...)
-	return sha256.Sum256(b), nil
-}
-
 func encodeRefResult(v RefValue) ([]byte, error) {
 	rawTarget, err := v.Target.TypedID().MarshalBinary()
 	if err != nil || len(rawTarget) != 35 {
@@ -909,25 +884,6 @@ func scanRefValue(ctx context.Context, tx pgx.Tx, repo [16]byte, name string, fo
 	return &RefValue{Target: target, Generation: binary.BigEndian.Uint64(genRaw)}, nil
 }
 
-func (p *Postgres) withCheckedTx(ctx context.Context, s Scope, op string, checkRefs, checkSupport bool, fn func(pgx.Tx) error) error {
-	return p.withAuthorizedTx(ctx, s, op, func(tx pgx.Tx) error {
-		if _, err := VerifyPostgresDatabase(ctx, tx); err != nil {
-			return err
-		}
-		if checkRefs {
-			if err := verifyRefSupportSchema(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if checkSupport {
-			if err := verifySupportSchema(ctx, tx); err != nil {
-				return err
-			}
-		}
-		return fn(tx)
-	})
-}
-
 // CASRef atomically checks the scoped mutation replay, verifies that Target is
 // durably published in s.Repository, compares (repository,name,target,generation),
 // advances generation via NextRef, and persists the updated ref + mutation result.
@@ -938,16 +894,20 @@ func (p *Postgres) CASRef(ctx context.Context, s Scope, r RefCAS) (RefValue, err
 	if err := r.Validate(); err != nil || len(r.Name) > SpannerMaxRefBytes || len(r.Mutation.Key) > MaxMutationKeyBytes {
 		return RefValue{}, ErrInvalidArgument
 	}
-	digest, err := casRefIntentDigest(s, r)
+	intent, err := NewRefCASIntent(ctx, s, r)
 	if err != nil {
 		return RefValue{}, err
 	}
+	digest := intent.Digest()
 	rawTarget, err := r.Target.TypedID().MarshalBinary()
 	if err != nil {
 		return RefValue{}, ErrInvalidArgument
 	}
 	var out RefValue
-	err = p.withCheckedTx(ctx, s, "cas-ref", true, false, func(tx pgx.Tx) error {
+	err = p.withAuthorizedIntentTx(ctx, s, intent, false, nil, func(tx pgx.Tx) error {
+		if e := verifyRefSupportSchema(ctx, tx); e != nil {
+			return e
+		}
 		if existing, found, e := lookupMutationRef(ctx, tx, s, r.Mutation.Key, digest); e != nil {
 			return e
 		} else if found {
@@ -1019,9 +979,16 @@ func (p *Postgres) GetRef(ctx context.Context, s Scope, name string) (RefValue, 
 	if len(name) == 0 || len(name) > SpannerMaxRefBytes {
 		return RefValue{}, ErrInvalidArgument
 	}
+	intent, err := NewRefLookupIntent(ctx, s, name)
+	if err != nil {
+		return RefValue{}, err
+	}
 	var out RefValue
 	var notFound bool
-	err := p.withCheckedTx(ctx, s, "metadata-read", true, false, func(tx pgx.Tx) error {
+	err = p.withAuthorizedIntentTx(ctx, s, intent, false, nil, func(tx pgx.Tx) error {
+		if e := verifyRefSupportSchema(ctx, tx); e != nil {
+			return e
+		}
 		val, e := scanRefValue(ctx, tx, s.Repository, name, false)
 		if e != nil {
 			return e
@@ -1077,8 +1044,12 @@ func (p *Postgres) ListOutbox(ctx context.Context, s Scope, q OutboxQuery) (Outb
 	if err != nil {
 		return OutboxPage{}, err
 	}
+	intent, err := NewOutboxListIntent(ctx, s, q)
+	if err != nil {
+		return OutboxPage{}, err
+	}
 	var page OutboxPage
-	err = p.withCheckedTx(ctx, s, "metadata-read", false, true, func(tx pgx.Tx) error {
+	err = p.withAuthorizedIntentTx(ctx, s, intent, true, nil, func(tx pgx.Tx) error {
 		limit := int(q.Limit) + 1
 		var rows pgx.Rows
 		var e error
@@ -1133,8 +1104,12 @@ func (p *Postgres) AckOutbox(ctx context.Context, s Scope, id EventID) error {
 	if len(id) == 0 || len(id) > MaxPublicationEventBytes {
 		return ErrInvalidArgument
 	}
+	intent, err := NewOutboxAckIntent(ctx, s, id)
+	if err != nil {
+		return err
+	}
 	var notFound bool
-	err := p.withCheckedTx(ctx, s, "ack-outbox", false, true, func(tx pgx.Tx) error {
+	err = p.withAuthorizedIntentTx(ctx, s, intent, true, nil, func(tx pgx.Tx) error {
 		var acked bool
 		e := tx.QueryRow(ctx, `SELECT acked FROM scion_metadata_support.outbox WHERE repository=$1 AND event=$2 FOR UPDATE`, s.Repository[:], []byte(id)).Scan(&acked)
 		if errors.Is(e, pgx.ErrNoRows) {
@@ -1249,7 +1224,7 @@ func quarantineDerivedMapping(ctx context.Context, tx pgx.Tx, s Scope, rawCS []b
 	if err != nil {
 		return postgresSchemaError(ctx, err)
 	}
-	if tag.RowsAffected() > 1 {
+	if tag.RowsAffected() != 1 {
 		return ErrFailedPrecondition
 	}
 	h := sha256.New()
@@ -1271,7 +1246,7 @@ func verifyDerivedParents(ctx context.Context, tx pgx.Tx, repo [16]byte, parents
 		}
 		var valRaw []byte
 		var quarantined bool
-		err = tx.QueryRow(ctx, `SELECT value, quarantined FROM scion_metadata_derived.derived_mappings WHERE repository=$1 AND changeset=$2 AND kind=$3 AND version=$4`, repo[:], pRawCS, []byte(parent.Identity.Kind), int64(parent.Identity.Version)).Scan(&valRaw, &quarantined)
+		err = tx.QueryRow(ctx, `SELECT value, quarantined FROM scion_metadata_derived.derived_mappings WHERE repository=$1 AND changeset=$2 AND kind=$3 AND version=$4 FOR SHARE`, repo[:], pRawCS, []byte(parent.Identity.Kind), int64(parent.Identity.Version)).Scan(&valRaw, &quarantined)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrFailedPrecondition
 		}
@@ -1310,6 +1285,10 @@ func (p *Postgres) PutDerived(ctx context.Context, s Scope, w DerivedWrite) (Der
 	if err != nil {
 		return DerivedResult{}, err
 	}
+	intent, err := NewDerivedWriteIntent(ctx, s, w)
+	if err != nil {
+		return DerivedResult{}, err
+	}
 	incomingVal := w.Result.Value.Bytes()
 
 	var ret PostgresRetention
@@ -1323,10 +1302,7 @@ func (p *Postgres) PutDerived(ctx context.Context, s Scope, w DerivedWrite) (Der
 		}
 	}()
 	var out DerivedResult
-	err = p.runPostgresTx(ctx, func() error {
-		if e := p.auth.Authorize(ctx, s, "put-derived"); e != nil {
-			return e
-		}
+	err = p.withAuthorizedIntentTx(ctx, s, intent, false, func() error {
 		var e error
 		ret, e = p.preflight.Derived(ctx, s, w)
 		if e != nil {
@@ -1337,12 +1313,6 @@ func (p *Postgres) PutDerived(ctx context.Context, s Scope, w DerivedWrite) (Der
 		}
 		return nil
 	}, func(tx pgx.Tx) error {
-		if e := p.auth.Recheck(ctx, tx, s, "put-derived"); e != nil {
-			return e
-		}
-		if _, e := VerifyPostgresDatabase(ctx, tx); e != nil {
-			return e
-		}
 		if e := verifyDerivedSupportSchema(ctx, tx); e != nil {
 			return e
 		}
@@ -1447,12 +1417,13 @@ func (p *Postgres) GetDerived(ctx context.Context, s Scope, k DerivedIdentity) (
 	if err != nil {
 		return DerivedResult{}, err
 	}
+	intent, err := NewDerivedReadIntent(ctx, s, k)
+	if err != nil {
+		return DerivedResult{}, err
+	}
 	var out DerivedResult
 	var notFound bool
-	err = p.withAuthorizedTx(ctx, s, "metadata-read", func(tx pgx.Tx) error {
-		if _, e := VerifyPostgresDatabase(ctx, tx); e != nil {
-			return e
-		}
+	err = p.withAuthorizedIntentTx(ctx, s, intent, false, nil, func(tx pgx.Tx) error {
 		if e := verifyDerivedSupportSchema(ctx, tx); e != nil {
 			return e
 		}
