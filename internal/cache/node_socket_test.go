@@ -314,7 +314,7 @@ func shortNodeDirs(t *testing.T) (cacheDir string, sockDir string) {
 	if err := os.Mkdir(cacheDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(sockDir, 0700); err != nil {
+	if err := os.Mkdir(sockDir, 0710); err != nil {
 		t.Fatal(err)
 	}
 	return cacheDir, sockDir
@@ -404,13 +404,18 @@ func buildNodeFixture(t *testing.T, quota SessionQuota, mutateCfg func(*NodeSock
 	}
 	_ = rPriv
 
+	jobUID := uint32(os.Geteuid()) + 1001
+	jobUID2 := uint32(os.Geteuid()) + 1002
 	cfg := NodeSocketConfig{
-		SocketDir:  sockDir,
-		SocketName: "node.sock",
-		Quota:      quota,
-		Clock:      func() (time.Time, error) { return time.Unix(clock.Load(), 0).UTC(), nil },
-		Store:      store,
-		Upstream:   upstream,
+		SocketDir:       sockDir,
+		SocketName:      "node.sock",
+		SocketDirMode:   0710,
+		SocketMode:      0660,
+		AllowedPeerUIDs: []uint32{jobUID, jobUID2},
+		Quota:           quota,
+		Clock:           func() (time.Time, error) { return time.Unix(clock.Load(), 0).UTC(), nil },
+		Store:           store,
+		Upstream:        upstream,
 		ObjectConfig: objectrpc.Config{
 			Tier:             objectrpc.TierNode,
 			ServingAudience:  []byte("node-a"),
@@ -423,6 +428,9 @@ func buildNodeFixture(t *testing.T, quota SessionQuota, mutateCfg func(*NodeSock
 		Ranges:    ranges,
 		Gate:      gate,
 		Verifier:  verifier,
+		peerCredReader: func(net.Conn) (PeerCredentials, error) {
+			return PeerCredentials{UID: jobUID, GID: jobUID, PID: int32(os.Getpid()), HasPID: true}, nil
+		},
 	}
 	if mutateCfg != nil {
 		mutateCfg(&cfg)
@@ -470,12 +478,71 @@ func makeNodeGrant(repo [16]byte, sess [32]byte, policyVer uint64, expMS int64, 
 }
 
 func TestNodeSocketObjectProtocolEndToEndAndCacheIsolation(t *testing.T) {
+	// First verify REAL kernel SO_PEERCRED / LOCAL_PEERCRED returns this process's
+	// daemon UID + PID, AND a real socket configured with non-daemon AllowedPeerUIDs
+	// (peerCredReader == nil) rejects the cache-owner UID at handshake!
+	_, kernelSockDir := shortNodeDirs(t)
+	kernelSockPath := filepath.Join(kernelSockDir, "kern.sock")
+	rawLis, err := net.Listen("unix", kernelSockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawLis.Close()
+	peerCh := make(chan PeerCredentials, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		conn, aerr := rawLis.Accept()
+		if aerr != nil {
+			errCh <- aerr
+			return
+		}
+		defer conn.Close()
+		creds, cerr := readUnixPeerCredentials(conn)
+		errCh <- cerr
+		peerCh <- creds
+	}()
+	cDial, err := net.Dial("unix", kernelSockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cDial.Close()
+	if cerr := <-errCh; cerr != nil {
+		t.Fatalf("readUnixPeerCredentials failed: %v", cerr)
+	}
+	kernCreds := <-peerCh
+	if kernCreds.UID != uint32(os.Geteuid()) || !kernCreds.HasPID || kernCreds.PID != int32(os.Getpid()) {
+		t.Fatalf("unexpected real kernel peer creds: %+v (want uid=%d pid=%d)", kernCreds, os.Geteuid(), os.Getpid())
+	}
+
+	// Real handshake without peerCredReader override rejects same-UID (cache-owner) dialer!
+	kernSrv, _, _, _, nsKern, _, clockKern, repoKern := buildNodeFixture(t, DefaultSessionQuota(), func(cfg *NodeSocketConfig) {
+		cfg.peerCredReader = nil
+	})
+	ccOwner, err := DialNodeSocket(kernSrv.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ccOwner.Close()
+	credKern, proofKern := nsKern.makeSession(t, "daemon-self", repoKern, [32]byte{0x99, 1}, clockKern.Load()-10, clockKern.Load()+60)
+	ctxKern, _ := transport.AppendSessionMetadata(context.Background(), credKern, proofKern)
+	apiVerKern := objectrpc.APIVersion
+	if _, err := objectsv1.NewObjectServiceClient(ccOwner).Capabilities(ctxKern, &objectsv1.CapabilitiesRequest{
+		Context:   &commonv1.DiscoveryContext{ApiVersion: &apiVerKern, RepositoryId: repoKern[:], RequestId: []byte("0123456789abcdef")},
+		Transport: &objectsv1.RequestContext{ApiVersion: objectrpc.APIVersion, RequestId: []byte("0123456789abcdef")},
+	}); err == nil {
+		t.Fatal("expected real kernel SO_PEERCRED handshake to reject cache-owner UID")
+	}
+	if kernSrv.Stats().RejectedConnections == 0 {
+		t.Fatal("expected RejectedConnections > 0 when cache-owner UID connected")
+	}
+
+	jobUID := uint32(os.Geteuid()) + 1001
 	var seenRealPeer atomic.Bool
 	srv, store, auth, upstream, ns, _, clock, repo := buildNodeFixture(t, DefaultSessionQuota(), func(cfg *NodeSocketConfig) {
 		cfg.PeerAuthorizer = func(ctx context.Context, p PeerCredentials, _ authz.VerifiedSession) error {
 			gotP, ok := PeerCredentialsFromContext(ctx)
-			if !ok || gotP != p || p.UID != uint32(os.Geteuid()) || !p.HasPID || p.PID != int32(os.Getpid()) {
-				return errors.New("unexpected kernel peer credentials")
+			if !ok || gotP != p || p.UID != jobUID || !p.HasPID || p.PID != int32(os.Getpid()) {
+				return errors.New("unexpected peer credentials")
 			}
 			seenRealPeer.Store(true)
 			return nil
@@ -683,22 +750,122 @@ func TestNodeSocketPerSessionQuotasAndConcurrency(t *testing.T) {
 	if err := <-doneFirst; err != nil {
 		t.Fatalf("first concurrent call failed: %v", err)
 	}
+
+	// Verify GetObjectRange charges LogicalBytes ONCE (not 2x) and releases quota on invalid proof failure.
+	_, rPrivRange, err := ed25519.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{0x33}, 64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeStore := &nodeTestRangeStore{
+		plans:  make(map[model.BlobID]*objectsv1.BlobRangePlan),
+		chunks: make(map[model.BlobID][]*objectsv1.VerifiedBlobChunk),
+	}
+	rangeQuota := SessionQuota{MaxRequests: 10, MaxConcurrent: 2, MaxLogicalBytes: 40}
+	srvRange, _, authRange, _, nsRange, verifierRange, clockRange, repoRange := buildNodeFixture(t, rangeQuota, func(cfg *NodeSocketConfig) {
+		cfg.Ranges = rangeStore
+	})
+	authRange.mu.Lock()
+	authRange.allowIDs[bid1.TypedID()] = uint64(len(p1))
+	authRange.mu.Unlock()
+	rawTID1, _ := bid1.TypedID().MarshalBinary()
+	leafRoot, chunkProofs, err := objectrpc.ComputeBlobMerkleRoot(p1, uint32(len(p1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pvRange := uint64(7)
+	planRange := &objectsv1.BlobRangePlan{
+		PlanVersion:       objectrpc.RangePlanVersion,
+		BlobTid:           &objectsv1.TypedObjectId{CanonicalTid: rawTID1},
+		RawPayloadBytes:   uint64(len(p1)),
+		ChunkBytes:        uint32(len(p1)),
+		LeafCount:         uint64(len(chunkProofs)),
+		MerkleRoot:        leafRoot[:],
+		IssuedUnixMillis:  uint64(clockRange.Load() * 1000),
+		ExpiresUnixMillis: uint64(clockRange.Load()*1000 + 25000),
+		RepositoryId:      &objectsv1.RepositoryId{Value: append([]byte(nil), repoRange[:]...)},
+		PolicyVersion:     &pvRange,
+		EffectiveViewId:   bytes.Repeat([]byte{0x53}, 32),
+		Audience:          []byte("node-a"),
+		AuthorityKeyId:    []byte("rk1"),
+	}
+	trRange, err := objectrpc.RangePlanTranscript(planRange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planRange.Ed25519Signature = ed25519.Sign(rPrivRange, trRange)
+	rangeStore.plans[bid1] = planRange
+	// Inject corrupt payload first to prove failed GetObjectRange burns 0 logical bytes.
+	rangeStore.chunks[bid1] = []*objectsv1.VerifiedBlobChunk{{
+		ChunkIndex:      0,
+		RawPayloadChunk: bytes.Repeat([]byte("X"), len(p1)),
+		Proof:           chunkProofs[0],
+	}}
+	sessR := [32]byte{0x23, 1}
+	credR, proofR := nsRange.makeSession(t, "job-range", repoRange, sessR, clockRange.Load()-10, clockRange.Load()+60)
+	vsR, err := verifierRange.VerifySession(context.Background(), credR, proofR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxR, _ := transport.AppendSessionMetadata(context.Background(), credR, proofR)
+	ccR, err := DialNodeSocket(srvRange.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ccR.Close()
+	cR := objectsv1.NewObjectServiceClient(ccR)
+	rcR := makeNodeReadContext(repoRange, sessR, 7)
+	gR := makeNodeGrant(repoRange, sessR, 7, clockRange.Load()*1000+60000, "tok-range")
+	off0, len25 := uint64(0), uint64(len(p1))
+	rangeReq := &objectsv1.GetObjectRangeRequest{
+		Context:           rcR,
+		BlobTid:           &objectsv1.TypedObjectId{CanonicalTid: rawTID1},
+		Plan:              planRange,
+		ExactObjectGrant:  gR,
+		FirstChunkIndex:   0,
+		ChunkCount:        1,
+		RequestedInterval: &commonv1.PayloadInterval{Offset: &off0, Length: &len25},
+		Transport:         &objectsv1.RequestContext{ApiVersion: objectrpc.APIVersion, RequestId: []byte("0123456789abcdef")},
+	}
+	if badResp, err := cR.GetObjectRange(ctxR, rangeReq); err != nil || badResp.GetError().GetCode() != objectsv1.ErrorCode_CORRUPT_DATA {
+		t.Fatalf("expected CORRUPT_DATA on corrupt chunk proof, got resp=%+v err=%v", badResp, err)
+	}
+	if stR, ok := srvRange.SessionStats(vsR.ProofHash()); !ok || stR.LogicalBytesUsed != 0 || stR.LogicalBytesPinned != 0 {
+		t.Fatalf("failed GetObjectRange leaked quota: ok=%v stats=%+v", ok, stR)
+	}
+	// Valid chunk: charges 25 once (succeeds under MaxLogicalBytes=40), 2nd 25-byte call exceeds 40.
+	rangeStore.chunks[bid1] = []*objectsv1.VerifiedBlobChunk{{
+		ChunkIndex:      0,
+		RawPayloadChunk: append([]byte(nil), p1...),
+		Proof:           chunkProofs[0],
+	}}
+	if respR, err := cR.GetObjectRange(ctxR, rangeReq); err != nil || len(respR.GetValue().GetChunks()) != 1 {
+		t.Fatalf("valid GetObjectRange failed under MaxLogicalBytes=40: resp=%+v err=%v", respR, err)
+	}
+	if stR, ok := srvRange.SessionStats(vsR.ProofHash()); !ok || stR.LogicalBytesUsed != len25 {
+		t.Fatalf("expected LogicalBytesUsed == %d (1x charge), got %+v", len25, stR)
+	}
+	if overResp, err := cR.GetObjectRange(ctxR, rangeReq); err != nil || overResp.GetError().GetCode() != objectsv1.ErrorCode_RESOURCE_EXHAUSTED {
+		t.Fatalf("expected RESOURCE_EXHAUSTED on 2nd GetObjectRange (>40), got resp=%+v err=%v", overResp, err)
+	}
 }
 
 func TestNodeSocketCrossUserDirectCacheAndSameUIDJobIsolation(t *testing.T) {
-	// 1. Cross-user OS peer UID rejected at Socket Handshake.
-	foreignUID := uint32(os.Geteuid() + 1)
+	// 1. Both unlisted foreign UID and cache-owner UID are rejected at Socket Handshake;
+	// only explicitly allowed distinct job UID (e.g. euid+1001) may connect.
+	daemonUID := uint32(os.Geteuid())
+	jobUID := daemonUID + 1001
+	foreignUID := daemonUID + 9999
 	var peerOverride atomic.Uint32
-	peerOverride.Store(uint32(os.Geteuid()))
+	peerOverride.Store(jobUID)
 	var seenCred atomic.Bool
 
 	srv, store, auth, _, ns, verifier, clock, repo := buildNodeFixture(t, DefaultSessionQuota(), func(cfg *NodeSocketConfig) {
 		cfg.RequireSessionHandle = true
 		cfg.peerCredReader = func(c net.Conn) (PeerCredentials, error) {
-			return PeerCredentials{UID: peerOverride.Load(), GID: 1000, PID: 4242, HasPID: true}, nil
+			return PeerCredentials{UID: peerOverride.Load(), GID: jobUID, PID: 4242, HasPID: true}, nil
 		}
 		cfg.PeerAuthorizer = func(ctx context.Context, p PeerCredentials, _ authz.VerifiedSession) error {
-			if p.UID == uint32(os.Geteuid()) && p.HasPID && p.PID == 4242 {
+			if p.UID == jobUID && p.HasPID && p.PID == 4242 {
 				seenCred.Store(true)
 			}
 			return nil
@@ -714,7 +881,8 @@ func TestNodeSocketCrossUserDirectCacheAndSameUIDJobIsolation(t *testing.T) {
 	auth.allowIDs[bidA.TypedID()] = uint64(len(payloadA))
 	auth.mu.Unlock()
 
-	// Verify disk cache directory and files are strictly 0700 / 0400 owned by euid.
+	// Verify disk cache directory and files are strictly 0700 / 0400 owned by daemonUID (!= jobUID),
+	// so jobUID has zero POSIX permission bits on the cache dir or object files.
 	stDir, err := os.Stat(store.diskPath)
 	if err != nil || stDir.Mode().Perm() != 0700 {
 		t.Fatalf("cache disk dir mode not private 0700: %v err=%v", stDir, err)
@@ -733,23 +901,17 @@ func TestNodeSocketCrossUserDirectCacheAndSameUIDJobIsolation(t *testing.T) {
 		}
 	}
 
-	// Foreign OS UID cannot complete socket handshake -> RPC never enters handler.
-	peerOverride.Store(foreignUID)
+	// Foreign OS UID AND daemon/cache-owner UID cannot complete socket handshake -> RPC never enters handler.
 	sessA := [32]byte{0x31, 1}
 	credA, proofA := ns.makeSession(t, "job-a", repo, sessA, clock.Load()-10, clock.Load()+60)
 	vsA, err := verifier.VerifySession(context.Background(), credA, proofA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	handleA, err := srv.RegisterSessionHandle(context.Background(), PeerCredentials{UID: uint32(os.Geteuid()), PID: 4242, HasPID: true}, vsA)
+	handleA, err := srv.RegisterSessionHandle(context.Background(), PeerCredentials{UID: jobUID, PID: 4242, HasPID: true}, vsA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ccForeign, err := DialNodeSocket(srv.SocketPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ccForeign.Close()
 	ctxA, _ := transport.AppendSessionMetadata(context.Background(), credA, proofA)
 	ctxAWithHandle := AppendHandleMetadata(ctxA, handleA)
 	apiVer := objectrpc.APIVersion
@@ -757,15 +919,24 @@ func TestNodeSocketCrossUserDirectCacheAndSameUIDJobIsolation(t *testing.T) {
 		Context:   &commonv1.DiscoveryContext{ApiVersion: &apiVer, RepositoryId: repo[:], RequestId: []byte("0123456789abcdef")},
 		Transport: &objectsv1.RequestContext{ApiVersion: objectrpc.APIVersion, RequestId: []byte("0123456789abcdef")},
 	}
-	if _, err := objectsv1.NewObjectServiceClient(ccForeign).Capabilities(ctxAWithHandle, capReq); err == nil {
-		t.Fatal("expected foreign UID socket connection to be rejected")
+	for _, badUID := range []uint32{foreignUID, daemonUID} {
+		peerOverride.Store(badUID)
+		ccBad, derr := DialNodeSocket(srv.SocketPath())
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		if _, err := objectsv1.NewObjectServiceClient(ccBad).Capabilities(ctxAWithHandle, capReq); err == nil {
+			_ = ccBad.Close()
+			t.Fatalf("expected peer UID %d socket connection to be rejected", badUID)
+		}
+		_ = ccBad.Close()
 	}
-	if srv.Stats().RejectedConnections == 0 {
-		t.Fatal("expected RejectedConnections > 0 for foreign peer UID")
+	if srv.Stats().RejectedConnections < 2 {
+		t.Fatalf("expected RejectedConnections >= 2 for foreign and daemon UIDs, got %d", srv.Stats().RejectedConnections)
 	}
 
-	// Switch back to authorized OS UID: Job A binds handleA on ccA and succeeds.
-	peerOverride.Store(uint32(os.Geteuid()))
+	// Switch back to authorized jobUID: Job A binds handleA on ccA and succeeds.
+	peerOverride.Store(jobUID)
 	ccA, err := DialNodeSocket(srv.SocketPath())
 	if err != nil {
 		t.Fatal(err)
@@ -776,7 +947,7 @@ func TestNodeSocketCrossUserDirectCacheAndSameUIDJobIsolation(t *testing.T) {
 		t.Fatalf("Job A authorized call failed: err=%v seenCred=%v", err, seenCred.Load())
 	}
 
-	// Same-UID Job B copies handleA + (credA, proofA) onto ccB -> REJECTED!
+	// Same jobUID Job B copies handleA + (credA, proofA) onto ccB -> REJECTED!
 	ccB, err := DialNodeSocket(srv.SocketPath())
 	if err != nil {
 		t.Fatal(err)
@@ -787,7 +958,7 @@ func TestNodeSocketCrossUserDirectCacheAndSameUIDJobIsolation(t *testing.T) {
 		t.Fatalf("expected PermissionDenied for copied handle/session on another socket conn, got %v", err)
 	}
 
-	// Same-UID Job B without handle token -> REJECTED.
+	// Same jobUID Job B without handle token -> REJECTED.
 	sessB := [32]byte{0x32, 1}
 	credB, proofB := ns.makeSession(t, "job-b", repo, sessB, clock.Load()-10, clock.Load()+60)
 	ctxB, _ := transport.AppendSessionMetadata(context.Background(), credB, proofB)
@@ -795,13 +966,13 @@ func TestNodeSocketCrossUserDirectCacheAndSameUIDJobIsolation(t *testing.T) {
 		t.Fatalf("expected Unauthenticated when RequireSessionHandle=true and handle missing, got %v", err)
 	}
 
-	// Same-UID Job B with its OWN valid handle cannot read Job A's object (secret grant mismatch -> NOT_FOUND),
+	// Same jobUID Job B with its OWN valid handle cannot read Job A's object (secret grant mismatch -> NOT_FOUND),
 	// nor can Job A switch principals on the same pinned connection ccA!
 	vsB, err := verifier.VerifySession(context.Background(), credB, proofB)
 	if err != nil {
 		t.Fatal(err)
 	}
-	handleB, err := srv.RegisterSessionHandle(context.Background(), PeerCredentials{UID: uint32(os.Geteuid()), PID: 4242, HasPID: true}, vsB)
+	handleB, err := srv.RegisterSessionHandle(context.Background(), PeerCredentials{UID: jobUID, PID: 4242, HasPID: true}, vsB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -981,6 +1152,67 @@ func TestNodeSocketDisconnectRevocationAndExpiryInvalidation(t *testing.T) {
 	if gotMidCode != objectsv1.ErrorCode_FAILED_PRECONDITION || midChunks != 1 {
 		t.Fatalf("expected FAILED_PRECONDITION after 1 chunk on mid-stream RevokeSession, got %v (chunks=%d)", gotMidCode, midChunks)
 	}
+
+	// Full session table MUST NOT evict unexpired disconnected sessions or reset quotas.
+	tightQuota := SessionQuota{MaxRequests: 1, MaxTrackedSessions: 1}
+	srvCap, _, _, _, nsCap, _, clockCap, repoCap := buildNodeFixture(t, tightQuota, nil)
+	capReqCap := &objectsv1.CapabilitiesRequest{
+		Context:   &commonv1.DiscoveryContext{ApiVersion: &apiVer, RepositoryId: repoCap[:], RequestId: []byte("0123456789abcdef")},
+		Transport: &objectsv1.RequestContext{ApiVersion: objectrpc.APIVersion, RequestId: []byte("0123456789abcdef")},
+	}
+	sessS := [32]byte{0x45, 1}
+	credS, proofS := nsCap.makeSession(t, "sess-s", repoCap, sessS, clockCap.Load()-10, clockCap.Load()+30)
+	ctxS, _ := transport.AppendSessionMetadata(context.Background(), credS, proofS)
+	ccS, err := DialNodeSocket(srvCap.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := objectsv1.NewObjectServiceClient(ccS).Capabilities(ctxS, capReqCap); err != nil {
+		_ = ccS.Close()
+		t.Fatal(err)
+	}
+	_ = ccS.Close()
+	deadlineCap := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadlineCap) && srvCap.Stats().ActiveConnections != 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Another session O cannot evict unexpired disconnected S; S remains rejected too!
+	sessO := [32]byte{0x46, 1}
+	credO, proofO := nsCap.makeSession(t, "sess-o", repoCap, sessO, clockCap.Load()-10, clockCap.Load()+120)
+	ctxO, _ := transport.AppendSessionMetadata(context.Background(), credO, proofO)
+	ccO, err := DialNodeSocket(srvCap.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ccO.Close()
+	if _, err := objectsv1.NewObjectServiceClient(ccO).Capabilities(ctxO, capReqCap); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted rather than evicting unexpired disconnected session, got %v", err)
+	}
+	ccS2, err := DialNodeSocket(srvCap.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ccS2.Close()
+	if _, err := objectsv1.NewObjectServiceClient(ccS2).Capabilities(ctxS, capReqCap); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("expected disconnected session S to remain rejected, got %v", err)
+	}
+
+	// Only once S expires (now >= S.ExpiresAtUnix) may table pressure reclaim S for O.
+	clockCap.Store(proofS.Claims.ExpiresAtUnix)
+	if _, err := objectsv1.NewObjectServiceClient(ccO).Capabilities(ctxO, capReqCap); err != nil {
+		t.Fatalf("expected session O to succeed after S expired: %v", err)
+	}
+	if _, err := objectsv1.NewObjectServiceClient(ccS2).Capabilities(ctxS, capReqCap); err == nil {
+		t.Fatal("expected expired session S to stay rejected")
+	}
+
+	// RevokeSession saturating MaxTrackedSessions=1 fails closed without unbounded map growth.
+	srvCap.RevokeSession([32]byte{0xaa, 1})
+	srvCap.RevokeSession([32]byte{0xab, 2})
+	if _, err := objectsv1.NewObjectServiceClient(ccO).Capabilities(ctxO, capReqCap); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected PermissionDenied on saturated revocation fail-closed guard, got %v", err)
+	}
 }
 
 func TestNodeSocketConfigIsolationAndValidation(t *testing.T) {
@@ -1011,12 +1243,15 @@ func TestNodeSocketConfigIsolationAndValidation(t *testing.T) {
 	auth := &nodeTestAuthPort{}
 
 	baseCfg := NodeSocketConfig{
-		SocketDir:  sockDir,
-		SocketName: "node.sock",
-		Store:      store,
-		Authority:  auth,
-		Gate:       gate,
-		Verifier:   verifier,
+		SocketDir:       sockDir,
+		SocketName:      "node.sock",
+		SocketDirMode:   0710,
+		SocketMode:      0660,
+		AllowedPeerUIDs: []uint32{uint32(os.Geteuid()) + 1001},
+		Store:           store,
+		Authority:       auth,
+		Gate:            gate,
+		Verifier:        verifier,
 		ObjectConfig: objectrpc.Config{
 			Tier:            objectrpc.TierNode,
 			ServingAudience: []byte("node-a"),
@@ -1025,7 +1260,24 @@ func TestNodeSocketConfigIsolationAndValidation(t *testing.T) {
 		},
 	}
 
-	// Reject world/group readable 0755 socket dir by default (0700 required).
+	// Reject empty AllowedPeerUIDs, UID 0 (root), and cache-owner/daemon UID.
+	emptyUIDCfg := baseCfg
+	emptyUIDCfg.AllowedPeerUIDs = nil
+	if _, err := OpenNodeSocketServer(emptyUIDCfg); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for empty AllowedPeerUIDs, got %v", err)
+	}
+	rootUIDCfg := baseCfg
+	rootUIDCfg.AllowedPeerUIDs = []uint32{0}
+	if _, err := OpenNodeSocketServer(rootUIDCfg); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for UID 0, got %v", err)
+	}
+	selfUIDCfg := baseCfg
+	selfUIDCfg.AllowedPeerUIDs = []uint32{uint32(os.Geteuid())}
+	if _, err := OpenNodeSocketServer(selfUIDCfg); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for daemon/cache-owner UID, got %v", err)
+	}
+
+	// Reject world/group readable 0755 socket dir.
 	if _, err := OpenNodeSocketServer(baseCfg); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("expected ErrUnavailable for 0755 socket dir, got %v", err)
 	}
@@ -1033,6 +1285,7 @@ func TestNodeSocketConfigIsolationAndValidation(t *testing.T) {
 	// Reject co-locating socket inside private cache dir or nested subdir.
 	sameDirCfg := baseCfg
 	sameDirCfg.SocketDir = cacheDir
+	sameDirCfg.SocketDirMode = 0700
 	if _, err := OpenNodeSocketServer(sameDirCfg); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("expected ErrInvalidArgument for socketDir == cacheDir, got %v", err)
 	}
@@ -1040,12 +1293,13 @@ func TestNodeSocketConfigIsolationAndValidation(t *testing.T) {
 	_ = os.Mkdir(nestedCache, 0700)
 	nestedCfg := baseCfg
 	nestedCfg.SocketDir = nestedCache
+	nestedCfg.SocketDirMode = 0700
 	if _, err := OpenNodeSocketServer(nestedCfg); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("expected ErrInvalidArgument for socketDir inside cacheDir, got %v", err)
 	}
 
 	// Reject non-TierNode and insecure SocketDirMode/SocketMode/symlink dir.
-	_ = os.Chmod(sockDir, 0700)
+	_ = os.Chmod(sockDir, 0710)
 	wrongTier := baseCfg
 	wrongTier.ObjectConfig.Tier = objectrpc.TierRegional
 	if _, err := OpenNodeSocketServer(wrongTier); !errors.Is(err, ErrInvalidArgument) {

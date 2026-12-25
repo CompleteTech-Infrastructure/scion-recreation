@@ -278,15 +278,16 @@ type NodeSocketServer struct {
 	objHandler *objectrpc.ObjectServiceHandler
 	objStore   *CachedObjectStore
 
-	mu                sync.Mutex
-	nextConnID        uint64
-	conns             map[uint64]*nodeConnState
-	sessions          map[[32]byte]*nodeSessionState
-	handles           map[string]*nodeHandleEntry
-	revokedProofs     map[[32]byte]int64
-	revokedPrincipals map[authz.PrincipalID]struct{}
-	closed            bool
-	serveDone         chan struct{}
+	mu                   sync.Mutex
+	nextConnID           uint64
+	conns                map[uint64]*nodeConnState
+	sessions             map[[32]byte]*nodeSessionState
+	handles              map[string]*nodeHandleEntry
+	revokedProofs        map[[32]byte]int64
+	revokedPrincipals    map[authz.PrincipalID]struct{}
+	revokedAllFailClosed bool
+	closed               bool
+	serveDone            chan struct{}
 
 	rejectedConns atomic.Uint64
 	rejectedRPCs  atomic.Uint64
@@ -407,7 +408,7 @@ func OpenNodeSocketServer(cfg NodeSocketConfig) (_ *NodeSocketServer, err error)
 	default:
 		return nil, ErrInvalidArgument
 	}
-	if len(cfg.AllowedPeerUIDs) == 0 && (dirMode != DefaultSocketDirMode || sockMode != DefaultSocketMode) {
+	if len(cfg.AllowedPeerUIDs) == 0 {
 		return nil, ErrInvalidArgument
 	}
 
@@ -424,15 +425,6 @@ func OpenNodeSocketServer(cfg NodeSocketConfig) (_ *NodeSocketServer, err error)
 		}
 	}
 
-	allowedUIDs := make(map[uint32]struct{})
-	if len(cfg.AllowedPeerUIDs) == 0 {
-		allowedUIDs[uint32(os.Geteuid())] = struct{}{}
-	} else {
-		for _, uid := range cfg.AllowedPeerUIDs {
-			allowedUIDs[uid] = struct{}{}
-		}
-	}
-
 	cleanDir := filepath.Clean(cfg.SocketDir)
 	absDir, err := filepath.Abs(cleanDir)
 	if err != nil {
@@ -443,8 +435,20 @@ func OpenNodeSocketServer(cfg NodeSocketConfig) (_ *NodeSocketServer, err error)
 		return nil, ErrInvalidArgument
 	}
 
-	if err := verifyIsolatedCacheAndSocketDirs(absDir, cfg.Store); err != nil {
+	cacheOwnerUID, hasCacheDisk, err := verifyIsolatedCacheAndSocketDirs(absDir, cfg.Store)
+	if err != nil {
 		return nil, err
+	}
+
+	daemonUID := uint32(os.Geteuid())
+	allowedUIDs := make(map[uint32]struct{}, len(cfg.AllowedPeerUIDs))
+	for _, uid := range cfg.AllowedPeerUIDs {
+		// Peer jobs must never run as root (0), the daemon UID, or the cache owner UID;
+		// otherwise a job could bypass the socket and read 0700/0400 cache files directly.
+		if uid == 0 || uid == daemonUID || (hasCacheDisk && uid == cacheOwnerUID) {
+			return nil, ErrInvalidArgument
+		}
+		allowedUIDs[uid] = struct{}{}
 	}
 
 	dirFile, err := os.OpenFile(absDir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
@@ -610,23 +614,23 @@ func normalizeNodeQuota(in SessionQuota) (SessionQuota, bool) {
 	return in, true
 }
 
-func verifyIsolatedCacheAndSocketDirs(socketDir string, store *Store) error {
+func verifyIsolatedCacheAndSocketDirs(socketDir string, store *Store) (uint32, bool, error) {
 	if store == nil {
-		return ErrInvalidArgument
+		return 0, false, ErrInvalidArgument
 	}
 	store.diskMu.Lock()
 	diskPath := store.diskPath
 	storeClosed := store.diskMap == nil && store.opts.MaxDiskBytes > 0
 	store.diskMu.Unlock()
 	if storeClosed {
-		return ErrClosed
+		return 0, false, ErrClosed
 	}
 	if diskPath == "" {
-		return nil
+		return 0, false, nil
 	}
 	absDisk, err := filepath.Abs(filepath.Clean(diskPath))
 	if err != nil {
-		return ErrInvalidArgument
+		return 0, false, ErrInvalidArgument
 	}
 	realSock := socketDir
 	if r, rerr := filepath.EvalSymlinks(socketDir); rerr == nil {
@@ -640,17 +644,21 @@ func verifyIsolatedCacheAndSocketDirs(socketDir string, store *Store) error {
 	if realSock == realDisk ||
 		strings.HasPrefix(realSock+sep, realDisk+sep) ||
 		strings.HasPrefix(realDisk+sep, realSock+sep) {
-		return ErrInvalidArgument
+		return 0, false, ErrInvalidArgument
 	}
 	sockStat, e1 := os.Lstat(socketDir)
 	diskStat, e2 := os.Lstat(absDisk)
 	if e1 != nil || e2 != nil {
-		return ErrUnavailable
+		return 0, false, ErrUnavailable
 	}
 	if os.SameFile(sockStat, diskStat) || !cacheSecureMode(diskStat, os.ModeDir|0700, true) {
-		return ErrUnavailable
+		return 0, false, ErrUnavailable
 	}
-	return nil
+	st, ok := diskStat.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false, ErrUnavailable
+	}
+	return st.Uid, true, nil
 }
 
 func ownedByEUID(info os.FileInfo) bool {
@@ -757,6 +765,9 @@ func (s *NodeSocketServer) RegisterSessionHandle(ctx context.Context, peer PeerC
 	if _, ok := s.allowedUIDs[peer.UID]; !ok {
 		return "", ErrNodeSocketAuth
 	}
+	if s.revokedAllFailClosed {
+		return "", ErrNodeSocketAuth
+	}
 	proofHash := vs.ProofHash()
 	if _, rev := s.revokedProofs[proofHash]; rev {
 		return "", ErrNodeSocketAuth
@@ -830,7 +841,12 @@ func (s *NodeSocketServer) RevokeSession(proofHash [32]byte) {
 			}
 		}
 	}
-	s.revokedProofs[proofHash] = exp
+	if _, exists := s.revokedProofs[proofHash]; exists || len(s.revokedProofs) < s.quota.MaxTrackedSessions {
+		s.revokedProofs[proofHash] = exp
+	} else {
+		// Fail closed without growing revocation state past MaxTrackedSessions.
+		s.revokedAllFailClosed = true
+	}
 	for _, h := range s.handles {
 		if h.proofHash == proofHash {
 			h.revoked = true
@@ -845,7 +861,11 @@ func (s *NodeSocketServer) RevokePrincipal(principal authz.PrincipalID) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.revokedPrincipals[principal] = struct{}{}
+	if _, exists := s.revokedPrincipals[principal]; exists || len(s.revokedPrincipals) < s.quota.MaxTrackedSessions {
+		s.revokedPrincipals[principal] = struct{}{}
+	} else {
+		s.revokedAllFailClosed = true
+	}
 	for proofHash, sess := range s.sessions {
 		if sess.claims.Principal == principal {
 			sess.revoked = true
@@ -1068,6 +1088,10 @@ func (s *NodeSocketServer) enterRPC(ctx context.Context) (*nodeSessionState, err
 		s.mu.Unlock()
 		return nil, status.Error(codes.PermissionDenied, "peer uid denied")
 	}
+	if s.revokedAllFailClosed {
+		s.mu.Unlock()
+		return nil, status.Error(codes.PermissionDenied, "revocation table saturated")
+	}
 	if _, rev := s.revokedPrincipals[claims.Principal]; rev {
 		s.mu.Unlock()
 		return nil, status.Error(codes.PermissionDenied, "principal revoked")
@@ -1077,6 +1101,9 @@ func (s *NodeSocketServer) enterRPC(ctx context.Context) (*nodeSessionState, err
 		return nil, status.Error(codes.PermissionDenied, "session revoked")
 	}
 
+	// Pin connection to one logical (Principal, Session) identity while allowing
+	// same-session proof renewals over the pinned connection; cross-connection
+	// replay and disconnected proofs are separately rejected via sess state below.
 	if s.pinConnToSession && info.conn.hasPinned {
 		if info.conn.pinnedPrincipal != claims.Principal || info.conn.pinnedSession != claims.Session {
 			s.mu.Unlock()
@@ -1103,9 +1130,10 @@ func (s *NodeSocketServer) enterRPC(ctx context.Context) (*nodeSessionState, err
 	sess, exists := s.sessions[proofHash]
 	if !exists {
 		if len(s.sessions) >= s.quota.MaxTrackedSessions {
-			nowUnix := now.Unix()
 			for k, existing := range s.sessions {
-				if existing.activeRPCs == 0 && (existing.disconnected || nowUnix >= existing.claims.ExpiresAtUnix) {
+				// Evict ONLY genuinely expired sessions so unexpired disconnected
+				// tombstones and quota accounting cannot be erased by table pressure.
+				if existing.activeRPCs == 0 && !s.sessionTimeValid(now, existing.claims) {
 					delete(s.sessions, k)
 				}
 				if len(s.sessions) < s.quota.MaxTrackedSessions {
@@ -1208,7 +1236,7 @@ func (s *NodeSocketServer) checkSessionLive(ctx context.Context, sess *nodeSessi
 		return objectrpc.AuthorityError{Code: objectrpc.AuthorityUnavailable}
 	}
 	s.mu.Lock()
-	closed := s.closed
+	closed := s.closed || s.revokedAllFailClosed
 	revoked := sess.revoked || sess.disconnected
 	claims := sess.claims
 	if _, r := s.revokedPrincipals[claims.Principal]; r {
@@ -1379,18 +1407,6 @@ func (a *nodeQuotaAuthority) AuthorizeRange(ctx context.Context, req objectrpc.R
 	}
 	if err := a.server.checkSessionLive(ctx, sess); err != nil {
 		return objectrpc.AuthorizedRange{}, err
-	}
-	if req.Plan != nil {
-		if err := a.server.reserveSessionLogicalBytes(ctx, sess, req.Interval.Length); err != nil {
-			return objectrpc.AuthorizedRange{}, err
-		}
-		res, err := a.inner.AuthorizeRange(ctx, req)
-		if err != nil {
-			a.server.releaseSessionLogicalBytes(sess, req.Interval.Length, 0)
-			return objectrpc.AuthorizedRange{}, err
-		}
-		a.server.releaseSessionLogicalBytes(sess, req.Interval.Length, req.Interval.Length)
-		return res, nil
 	}
 	return a.inner.AuthorizeRange(ctx, req)
 }
