@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5"
@@ -389,6 +390,8 @@ type pgIntentTrust struct {
 	denyRecheck        bool
 	denyFinalize       bool
 	failTransfer       bool
+	failDerived        error
+	nilDerivedRet      bool
 	onFinalize         func()
 	lastOp             string
 	lastIntent         OperationIntent
@@ -477,7 +480,19 @@ func (a *pgIntentTrust) Publication(ctx context.Context, s Scope, r PublishReque
 	return &pgTestRetention{owner: a}, nil
 }
 func (a *pgIntentTrust) Derived(context.Context, Scope, DerivedWrite) (PostgresRetention, error) {
-	return nil, ErrFailedPrecondition
+	a.mu.Lock()
+	err := a.failDerived
+	nilRet := a.nilDerivedRet
+	a.preflights++
+	a.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if nilRet {
+		var typedNil *pgTestRetention
+		return typedNil, nil
+	}
+	return &pgTestRetention{owner: a}, nil
 }
 
 type pgTestRetention struct {
@@ -1443,6 +1458,335 @@ func TestPostgresRefsAndOutboxConcurrencyRollbackAndUnknownCommitReal(t *testing
 	defer c2()
 	if err := pBlackhole2.AckOutbox(ambigCtx2, s, "c-evt-2"); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("expected ErrOutcomeUnknown on AckOutbox dropped commit, got %v", err)
+	}
+}
+
+func mustDerivedVal(t *testing.T, hexStr string) DerivedValueID {
+	t.Helper()
+	b, err := hex.DecodeString(hexStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := NewDerivedValueID(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestPostgresDerivedMappingsAndQuarantineReal(t *testing.T) {
+	p, c, trust := postgresPublishFixture(t)
+	trust.allowOps = map[string]bool{"put-derived": true, "metadata-read": true}
+	ctx := context.Background()
+	s := Scope{Repository: [16]byte{0x41}, Principal: "principal-drv", Session: "sess-drv"}
+	otherRepo := Scope{Repository: [16]byte{0x42}, Principal: "principal-drv", Session: "sess-drv"}
+
+	emptyRoot := mustDerivedVal(t, "43545000000101120fd69aec6d6bc30c93019e2849ab05d1245e26985f70fc07ee6daa41ae4028")
+	valA := mustDerivedVal(t, "43545000000101aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	valB := mustDerivedVal(t, "43545000000101bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+	r1 := buildPublishReq(t, s, "d-pub-1", "d-evt-1", []byte("derived-src-1"))
+	if _, err := p.Publish(ctx, s, r1); err != nil {
+		t.Fatal(err)
+	}
+	r2 := buildPublishReq(t, s, "d-pub-2", "d-evt-2", []byte("derived-src-2"), r1.ID)
+	if _, err := p.Publish(ctx, s, r2); err != nil {
+		t.Fatal(err)
+	}
+	rUnpublished := buildPublishReq(t, s, "d-unpub", "d-evt-unpub", []byte("unpublished"))
+	rOtherRepo := buildPublishReq(t, otherRepo, "d-other", "d-evt-other", []byte("other-repo"))
+	if _, err := p.Publish(ctx, otherRepo, rOtherRepo); err != nil {
+		t.Fatal(err)
+	}
+
+	kRoot := DerivedIdentity{Repository: s.Repository, Changeset: r1.ID, Kind: "tree-index", Version: 1}
+	wRoot := DerivedWrite{Result: DerivedResult{Identity: kRoot, Value: emptyRoot}}
+
+	// Fail closed before InitializeDerivedSupportSchema and release preflight retention.
+	relBefore := trust.released
+	if _, err := p.PutDerived(ctx, s, wRoot); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("PutDerived before schema init: got %v, want ErrFailedPrecondition", err)
+	}
+	if trust.released != relBefore+1 {
+		t.Fatalf("PutDerived before schema init leaked retention: %d -> %d", relBefore, trust.released)
+	}
+	if _, err := p.GetDerived(ctx, s, kRoot); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("GetDerived before schema init: got %v, want ErrFailedPrecondition", err)
+	}
+
+	if err := p.InitializeDerivedSupportSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.InitializeDerivedSupportSchema(ctx); err != nil {
+		t.Fatalf("idempotent InitializeDerivedSupportSchema: %v", err)
+	}
+	// Verify scion_metadata v1 catalog fingerprint remains unchanged.
+	txMeta, err := c.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyPostgresDatabase(ctx, txMeta); err != nil {
+		_ = txMeta.Rollback(ctx)
+		t.Fatalf("VerifyPostgresDatabase failed: %v", err)
+	}
+	_ = txMeta.Rollback(ctx)
+
+	// Missing key returns ErrNotFound; unpublished/cross-repo source fails ErrFailedPrecondition with retention released.
+	if _, err := p.GetDerived(ctx, s, kRoot); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing GetDerived: got %v, want ErrNotFound", err)
+	}
+	relBefore = trust.released
+	if _, err := p.PutDerived(ctx, s, DerivedWrite{Result: DerivedResult{Identity: DerivedIdentity{Repository: s.Repository, Changeset: rUnpublished.ID, Kind: "tree-index", Version: 1}, Value: emptyRoot}}); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("unpublished source PutDerived: got %v, want ErrFailedPrecondition", err)
+	}
+	if trust.released != relBefore+1 {
+		t.Fatalf("unpublished source leaked retention: %d -> %d", relBefore, trust.released)
+	}
+
+	// Preflight failure / typed-nil retention fail closed.
+	trust.failDerived = ErrUnavailable
+	if _, err := p.PutDerived(ctx, s, wRoot); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("preflight failure: got %v, want ErrUnavailable", err)
+	}
+	trust.failDerived = nil
+	trust.nilDerivedRet = true
+	if _, err := p.PutDerived(ctx, s, wRoot); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("typed-nil retention allowed PutDerived: %v", err)
+	}
+	trust.nilDerivedRet = false
+
+	// Persist typed empty-root mapping cleanly and verify GetDerived + idempotent replay (releases extra preflight retention).
+	xferBefore := trust.transferred
+	resRoot, err := p.PutDerived(ctx, s, wRoot)
+	if err != nil || resRoot != wRoot.Result {
+		t.Fatalf("PutDerived empty root: got %+v err=%v", resRoot, err)
+	}
+	if trust.transferred != xferBefore+1 {
+		t.Fatalf("PutDerived did not transfer retention: %d -> %d", xferBefore, trust.transferred)
+	}
+	gotRoot, err := p.GetDerived(ctx, s, kRoot)
+	if err != nil || gotRoot != resRoot {
+		t.Fatalf("GetDerived mismatch: got %+v err=%v", gotRoot, err)
+	}
+	relBefore = trust.released
+	xferBefore = trust.transferred
+	replayRoot, err := p.PutDerived(ctx, s, wRoot)
+	if err != nil || replayRoot != resRoot || trust.transferred != xferBefore || trust.released != relBefore+1 {
+		t.Fatalf("idempotent PutDerived replay: res=%+v err=%v xfer=%d->%d rel=%d->%d", replayRoot, err, xferBefore, trust.transferred, relBefore, trust.released)
+	}
+
+	// Missing parent / parent value mismatch fails ErrFailedPrecondition; valid child with parent succeeds.
+	kChild := DerivedIdentity{Repository: s.Repository, Changeset: r2.ID, Kind: "tree-index", Version: 2}
+	missingParent := DerivedResult{Identity: DerivedIdentity{Repository: s.Repository, Changeset: r1.ID, Kind: "other-kind", Version: 1}, Value: valA}
+	if _, err := p.PutDerived(ctx, s, DerivedWrite{Result: DerivedResult{Identity: kChild, Value: valB}, Parents: []DerivedResult{missingParent}}); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("missing parent PutDerived: got %v, want ErrFailedPrecondition", err)
+	}
+	mismatchParent := resRoot
+	mismatchParent.Value = valA
+	if _, err := p.PutDerived(ctx, s, DerivedWrite{Result: DerivedResult{Identity: kChild, Value: valB}, Parents: []DerivedResult{mismatchParent}}); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("parent value mismatch PutDerived: got %v, want ErrFailedPrecondition", err)
+	}
+	wChild := DerivedWrite{Result: DerivedResult{Identity: kChild, Value: valB}, Parents: []DerivedResult{resRoot}}
+	resChild, err := p.PutDerived(ctx, s, wChild)
+	if err != nil || resChild != wChild.Result {
+		t.Fatalf("child PutDerived failed: %+v %v", resChild, err)
+	}
+
+	// Existing-key output disagreement returns ErrCorruptData, quarantines mapping with protected evidence,
+	// releases retention, and blocks all future reads and retries (including original value).
+	relBefore = trust.released
+	wConflict := DerivedWrite{Result: DerivedResult{Identity: kRoot, Value: valA}}
+	if _, err := p.PutDerived(ctx, s, wConflict); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("conflicting output PutDerived: got %v, want ErrCorruptData", err)
+	}
+	if trust.released != relBefore+1 {
+		t.Fatalf("quarantined PutDerived did not release retention: %d -> %d", relBefore, trust.released)
+	}
+	var quarantined bool
+	if err := c.QueryRow(ctx, `SELECT quarantined FROM scion_metadata_derived.derived_mappings WHERE repository=$1 AND kind=$2 AND version=1`, s.Repository[:], []byte("tree-index")).Scan(&quarantined); err != nil || !quarantined {
+		t.Fatalf("mapping not quarantined in DB: %t %v", quarantined, err)
+	}
+	var evCount int
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM scion_metadata_derived.quarantine_evidence WHERE repository=$1 AND kind=$2 AND version=1`, s.Repository[:], []byte("tree-index")).Scan(&evCount); err != nil || evCount != 1 {
+		t.Fatalf("quarantine evidence missing: %d %v", evCount, err)
+	}
+	if _, err := p.GetDerived(ctx, s, kRoot); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("GetDerived on quarantined key succeeded: %v", err)
+	}
+	if _, err := p.PutDerived(ctx, s, wRoot); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("PutDerived original retry on quarantined key succeeded: %v", err)
+	}
+	// Quarantined parent blocks downstream child writes with ErrCorruptData.
+	kGrandchild := DerivedIdentity{Repository: s.Repository, Changeset: r2.ID, Kind: "tree-index-v3", Version: 3}
+	if _, err := p.PutDerived(ctx, s, DerivedWrite{Result: DerivedResult{Identity: kGrandchild, Value: valB}, Parents: []DerivedResult{resRoot}}); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("child depending on quarantined parent: got %v, want ErrCorruptData", err)
+	}
+
+	// Immutable triggers protect quarantine_evidence and prevent overwriting/unquarantining derived_mappings.
+	for _, sql := range []string{
+		`DELETE FROM scion_metadata_derived.quarantine_evidence`,
+		`UPDATE scion_metadata_derived.derived_mappings SET quarantined=false`,
+		`DELETE FROM scion_metadata_derived.derived_mappings`,
+	} {
+		if _, err := c.Exec(ctx, sql); err == nil {
+			t.Fatalf("trigger failed to block mutation: %s", sql)
+		}
+	}
+
+	// Parent ordering disagreement also triggers quarantine on child key.
+	p1Key := DerivedIdentity{Repository: s.Repository, Changeset: r1.ID, Kind: "ord-p1", Version: 1}
+	p2Key := DerivedIdentity{Repository: s.Repository, Changeset: r1.ID, Kind: "ord-p2", Version: 1}
+	pr1, err := p.PutDerived(ctx, s, DerivedWrite{Result: DerivedResult{Identity: p1Key, Value: emptyRoot}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr2, err := p.PutDerived(ctx, s, DerivedWrite{Result: DerivedResult{Identity: p2Key, Value: valA}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordKey := DerivedIdentity{Repository: s.Repository, Changeset: r2.ID, Kind: "ord-child", Version: 1}
+	if _, err := p.PutDerived(ctx, s, DerivedWrite{Result: DerivedResult{Identity: ordKey, Value: valB}, Parents: []DerivedResult{pr1, pr2}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.PutDerived(ctx, s, DerivedWrite{Result: DerivedResult{Identity: ordKey, Value: valB}, Parents: []DerivedResult{pr2, pr1}}); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("reordered parents did not quarantine: got %v, want ErrCorruptData", err)
+	}
+
+	// Auth denial, cancellation, and boundary rejection checks BEFORE lookup.
+	trust.denyAuthz = true
+	if _, err := p.GetDerived(ctx, s, kChild); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("denied GetDerived existing: %v", err)
+	}
+	if _, err := p.GetDerived(ctx, s, DerivedIdentity{Repository: s.Repository, Changeset: rUnpublished.ID, Kind: "missing", Version: 1}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("denied GetDerived missing leaked existence: %v", err)
+	}
+	if _, err := p.PutDerived(ctx, s, wChild); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("denied PutDerived: %v", err)
+	}
+	trust.denyAuthz = false
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if _, err := p.PutDerived(canceledCtx, s, wChild); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled PutDerived: %v", err)
+	}
+	if _, err := p.GetDerived(ctx, s, DerivedIdentity{Repository: otherRepo.Repository, Changeset: r1.ID, Kind: "k", Version: 1}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("cross-repo DerivedIdentity GetDerived: %v", err)
+	}
+
+	// Support schema drift fails closed.
+	if _, err := c.Exec(ctx, `UPDATE scion_metadata_derived.schema_version SET version=2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.InitializeDerivedSupportSchema(ctx); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("drifted derived schema accepted: %v", err)
+	}
+	if _, err := p.GetDerived(ctx, s, kChild); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("GetDerived on drifted derived schema: %v", err)
+	}
+}
+
+func TestPostgresDerivedConcurrencyRollbackAndUnknownCommitReal(t *testing.T) {
+	p, c, trust := postgresPublishFixture(t)
+	trust.allowOps = map[string]bool{"put-derived": true, "metadata-read": true}
+	ctx := context.Background()
+	if err := p.InitializeDerivedSupportSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s := Scope{Repository: [16]byte{0x45}, Principal: "principal-dconc", Session: "sess-dconc"}
+	r1 := buildPublishReq(t, s, "dc-pub-1", "dc-evt-1", []byte("dc-1"))
+	if _, err := p.Publish(ctx, s, r1); err != nil {
+		t.Fatal(err)
+	}
+	valA := mustDerivedVal(t, "43545000000101aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	valB := mustDerivedVal(t, "43545000000101bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+	// 1) Concurrent identical PutDerived writes (N=4): all succeed identically, 1 transfer, N-1 releases.
+	const n = 4
+	kIdent := DerivedIdentity{Repository: s.Repository, Changeset: r1.ID, Kind: "conc-ident", Version: 1}
+	wIdent := DerivedWrite{Result: DerivedResult{Identity: kIdent, Value: valA}}
+	xferBefore := trust.transferred
+	relBefore := trust.released
+	var wg sync.WaitGroup
+	wg.Add(n)
+	res := make([]DerivedResult, n)
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		i := i
+		go func() { defer wg.Done(); res[i], errs[i] = p.PutDerived(ctx, s, wIdent) }()
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if errs[i] != nil || res[i] != wIdent.Result {
+			t.Fatalf("concurrent identical PutDerived[%d]: got %+v err=%v", i, res[i], errs[i])
+		}
+	}
+	if trust.transferred != xferBefore+1 || trust.released != relBefore+(n-1) {
+		t.Fatalf("concurrent PutDerived retention accounting: xfer=%d->%d rel=%d->%d", xferBefore, trust.transferred, relBefore, trust.released)
+	}
+
+	// 2) Concurrent conflicting PutDerived race: 1 wins, 1 returns ErrCorruptData and quarantines mapping.
+	kRace := DerivedIdentity{Repository: s.Repository, Changeset: r1.ID, Kind: "conc-conflict", Version: 1}
+	wg.Add(2)
+	rErrs := make([]error, 2)
+	go func() {
+		defer wg.Done()
+		_, rErrs[0] = p.PutDerived(ctx, s, DerivedWrite{Result: DerivedResult{Identity: kRace, Value: valA}})
+	}()
+	go func() {
+		defer wg.Done()
+		_, rErrs[1] = p.PutDerived(ctx, s, DerivedWrite{Result: DerivedResult{Identity: kRace, Value: valB}})
+	}()
+	wg.Wait()
+	if !((rErrs[0] == nil && errors.Is(rErrs[1], ErrCorruptData)) || (rErrs[1] == nil && errors.Is(rErrs[0], ErrCorruptData))) {
+		t.Fatalf("concurrent conflicting PutDerived expected 1 win + 1 ErrCorruptData, got %v", rErrs)
+	}
+	var quarantined bool
+	if err := c.QueryRow(ctx, `SELECT quarantined FROM scion_metadata_derived.derived_mappings WHERE repository=$1 AND kind=$2 AND version=1`, s.Repository[:], []byte("conc-conflict")).Scan(&quarantined); err != nil || !quarantined {
+		t.Fatalf("concurrent conflict did not quarantine: %t %v", quarantined, err)
+	}
+
+	// 3) Transfer failure and Recheck failure roll back cleanly and release retention.
+	kRoll := DerivedIdentity{Repository: s.Repository, Changeset: r1.ID, Kind: "rollback-key", Version: 1}
+	wRoll := DerivedWrite{Result: DerivedResult{Identity: kRoll, Value: valA}}
+	trust.failTransfer = true
+	relBefore = trust.released
+	if _, err := p.PutDerived(ctx, s, wRoll); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("PutDerived transfer failure: got %v, want ErrUnavailable", err)
+	}
+	trust.failTransfer = false
+	if trust.released != relBefore+1 {
+		t.Fatalf("PutDerived transfer failure leaked retention: %d -> %d", relBefore, trust.released)
+	}
+	trust.denyRecheck = true
+	relBefore = trust.released
+	if _, err := p.PutDerived(ctx, s, wRoll); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("PutDerived Recheck denial: %v", err)
+	}
+	trust.denyRecheck = false
+	if trust.released != relBefore+1 {
+		t.Fatalf("PutDerived Recheck denial leaked retention: %d -> %d", relBefore, trust.released)
+	}
+	if _, err := p.GetDerived(ctx, s, kRoll); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("rolled-back PutDerived leaked row: %v", err)
+	}
+
+	// 4) Ambiguous commit on PutDerived returns ErrOutcomeUnknown and does NOT blindly release transferred retention.
+	pBlackhole, err := OpenPostgres(ctx, os.Getenv("SCION_POSTGRES_TEST_DSN"), trust, trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pBlackhole.config.Database = p.config.Database
+	defer pBlackhole.Close()
+	_ = attachCommitBlackhole(pBlackhole)
+	relBefore = trust.released
+	relCallsBefore := trust.releaseCalls
+	ambigCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := pBlackhole.PutDerived(ambigCtx, s, DerivedWrite{Result: DerivedResult{Identity: DerivedIdentity{Repository: s.Repository, Changeset: r1.ID, Kind: "ambig-drv", Version: 1}, Value: valA}}); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("expected ErrOutcomeUnknown on PutDerived dropped commit, got %v", err)
+	}
+	if trust.released != relBefore || trust.releaseCalls != relCallsBefore {
+		t.Fatalf("ambiguous PutDerived released retention: released=%d->%d calls=%d->%d", relBefore, trust.released, relCallsBefore, trust.releaseCalls)
 	}
 }
 

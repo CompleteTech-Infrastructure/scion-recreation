@@ -320,6 +320,13 @@ func (p *Postgres) InitializeRefSupportSchema(ctx context.Context) error {
 	return p.ensureSupportSchema(ctx, "scion_metadata_refs", refsDDL, refsCatalogV1)
 }
 
+// InitializeDerivedSupportSchema installs the additive v1 support schema
+// (scion_metadata_derived) holding immutable derived mappings and protected
+// quarantine evidence without altering scion_metadata v1.
+func (p *Postgres) InitializeDerivedSupportSchema(ctx context.Context) error {
+	return p.ensureSupportSchema(ctx, "scion_metadata_derived", derivedDDL, derivedCatalogV1)
+}
+
 func (p *Postgres) ensureSupportSchema(ctx context.Context, schema, ddl, catalogHash string) error {
 	if err := checkPostgresContext(ctx, p); err != nil {
 		return err
@@ -344,6 +351,7 @@ func (p *Postgres) ensureSupportSchema(ctx context.Context, schema, ddl, catalog
 const (
 	supportCatalogV1 = "460844e49dd0a253715ae629cb7a7dd336423a4f7c4e5603e2efb2223d748d2e"
 	refsCatalogV1    = "1ed1e42bbc81cf8daad04d5e3045df4a396e490e19e43ccb3ca497b0399ce268"
+	derivedCatalogV1 = "3f7f99a243edb7b7ed9aa9c3c390467dd6b3c5103fcdbc71b6388eae6f5f745f"
 )
 
 const supportCatalogQuery = `SELECT coalesce(pg_catalog.jsonb_agg(v ORDER BY v::pg_catalog.text)::pg_catalog.text,'[]') FROM (
@@ -373,6 +381,10 @@ func verifySupportSchema(ctx context.Context, tx pgx.Tx) error {
 
 func verifyRefSupportSchema(ctx context.Context, tx pgx.Tx) error {
 	return verifyNamedSupportSchema(ctx, tx, "scion_metadata_refs", refsDDL, refsCatalogV1)
+}
+
+func verifyDerivedSupportSchema(ctx context.Context, tx pgx.Tx) error {
+	return verifyNamedSupportSchema(ctx, tx, "scion_metadata_derived", derivedDDL, derivedCatalogV1)
 }
 
 func verifyNamedSupportSchema(ctx context.Context, tx pgx.Tx, schema, ddl, catalogHash string) error {
@@ -1152,6 +1164,368 @@ func (p *Postgres) AckOutbox(ctx context.Context, s Scope, id EventID) error {
 	}
 	return nil
 }
+
+func validateDerivedIdentity(s Scope, k DerivedIdentity) ([]byte, error) {
+	if err := k.Validate(); err != nil || k.Repository != s.Repository || len(k.Kind) > SpannerMaxOpaqueBytes {
+		return nil, ErrInvalidArgument
+	}
+	rawCS, err := k.Changeset.TypedID().MarshalBinary()
+	if err != nil {
+		return nil, ErrInvalidArgument
+	}
+	return rawCS, nil
+}
+
+func encodeDerivedParents(parents []DerivedResult) ([]byte, error) {
+	b := binary.BigEndian.AppendUint32(nil, uint32(len(parents)))
+	for _, parent := range parents {
+		if err := parent.Identity.Validate(); err != nil || len(parent.Identity.Kind) > SpannerMaxOpaqueBytes || parent.Value.Validate() != nil {
+			return nil, ErrInvalidArgument
+		}
+		rawCS, err := parent.Identity.Changeset.TypedID().MarshalBinary()
+		if err != nil {
+			return nil, ErrInvalidArgument
+		}
+		b = append(b, parent.Identity.Repository[:]...)
+		b = append(b, rawCS...)
+		b = binary.BigEndian.AppendUint32(b, uint32(len(parent.Identity.Kind)))
+		b = append(b, parent.Identity.Kind...)
+		b = binary.BigEndian.AppendUint32(b, parent.Identity.Version)
+		b = append(b, parent.Value.Bytes()...)
+	}
+	return b, nil
+}
+
+func decodeDerivedParents(repo [16]byte, raw []byte) ([]DerivedResult, error) {
+	if len(raw) < 4 {
+		return nil, ErrCorruptData
+	}
+	count := binary.BigEndian.Uint32(raw[:4])
+	if uint64(count) > model.MaxParents {
+		return nil, ErrCorruptData
+	}
+	off := 4
+	out := make([]DerivedResult, 0, count)
+	for i := uint32(0); i < count; i++ {
+		if len(raw)-off < 16+35+4 {
+			return nil, ErrCorruptData
+		}
+		var pRepo [16]byte
+		copy(pRepo[:], raw[off:off+16])
+		off += 16
+		csID, err := model.ParseChangesetID(raw[off : off+35])
+		if err != nil {
+			return nil, ErrCorruptData
+		}
+		off += 35
+		kLen := int(binary.BigEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if kLen < 1 || kLen > SpannerMaxOpaqueBytes || len(raw)-off < kLen+4+39 {
+			return nil, ErrCorruptData
+		}
+		kind := string(raw[off : off+kLen])
+		off += kLen
+		ver := binary.BigEndian.Uint32(raw[off : off+4])
+		off += 4
+		val, err := NewDerivedValueID(raw[off : off+39])
+		if err != nil {
+			return nil, ErrCorruptData
+		}
+		off += 39
+		id := DerivedIdentity{Repository: pRepo, Changeset: csID, Kind: kind, Version: ver}
+		if id.Validate() != nil || pRepo != repo {
+			return nil, ErrCorruptData
+		}
+		out = append(out, DerivedResult{Identity: id, Value: val})
+	}
+	if off != len(raw) {
+		return nil, ErrCorruptData
+	}
+	return out, nil
+}
+
+func quarantineDerivedMapping(ctx context.Context, tx pgx.Tx, s Scope, rawCS []byte, k DerivedIdentity, storedVal, storedParents, incomingVal, incomingParents []byte) error {
+	tag, err := tx.Exec(ctx, `UPDATE scion_metadata_derived.derived_mappings SET quarantined=true WHERE repository=$1 AND changeset=$2 AND kind=$3 AND version=$4 AND NOT quarantined`, s.Repository[:], rawCS, []byte(k.Kind), int64(k.Version))
+	if err != nil {
+		return postgresSchemaError(ctx, err)
+	}
+	if tag.RowsAffected() > 1 {
+		return ErrFailedPrecondition
+	}
+	h := sha256.New()
+	_, _ = h.Write(storedVal)
+	_, _ = h.Write(storedParents)
+	_, _ = h.Write(incomingVal)
+	_, _ = h.Write(incomingParents)
+	if _, err = tx.Exec(ctx, `INSERT INTO scion_metadata_derived.quarantine_evidence(repository, changeset, kind, version, evidence_hash, stored_value, stored_parents, incoming_value, incoming_parents) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`, s.Repository[:], rawCS, []byte(k.Kind), int64(k.Version), h.Sum(nil), storedVal, storedParents, incomingVal, incomingParents); err != nil {
+		return postgresSchemaError(ctx, err)
+	}
+	return nil
+}
+
+func verifyDerivedParents(ctx context.Context, tx pgx.Tx, repo [16]byte, parents []DerivedResult) error {
+	for _, parent := range parents {
+		pRawCS, err := parent.Identity.Changeset.TypedID().MarshalBinary()
+		if err != nil {
+			return ErrInvalidArgument
+		}
+		var valRaw []byte
+		var quarantined bool
+		err = tx.QueryRow(ctx, `SELECT value, quarantined FROM scion_metadata_derived.derived_mappings WHERE repository=$1 AND changeset=$2 AND kind=$3 AND version=$4`, repo[:], pRawCS, []byte(parent.Identity.Kind), int64(parent.Identity.Version)).Scan(&valRaw, &quarantined)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrFailedPrecondition
+		}
+		if err != nil {
+			return postgresSchemaError(ctx, err)
+		}
+		if quarantined {
+			return ErrCorruptData
+		}
+		if _, err := NewDerivedValueID(valRaw); err != nil {
+			return ErrCorruptData
+		}
+		if !bytes.Equal(valRaw, parent.Value.Bytes()) {
+			return ErrFailedPrecondition
+		}
+	}
+	return nil
+}
+
+// PutDerived verifies authorization, durable preflight retention, published source
+// changeset, and durable causal parents, persisting complete outputs or
+// quarantining conflicting disagreements with protected evidence.
+func (p *Postgres) PutDerived(ctx context.Context, s Scope, w DerivedWrite) (DerivedResult, error) {
+	if err := validatePrincipalScope(ctx, p, s); err != nil {
+		return DerivedResult{}, err
+	}
+	if err := w.Validate(); err != nil {
+		return DerivedResult{}, err
+	}
+	k := w.Result.Identity
+	rawCS, err := validateDerivedIdentity(s, k)
+	if err != nil {
+		return DerivedResult{}, err
+	}
+	encodedParents, err := encodeDerivedParents(w.Parents)
+	if err != nil {
+		return DerivedResult{}, err
+	}
+	incomingVal := w.Result.Value.Bytes()
+
+	var ret PostgresRetention
+	var committed, transferred, ambiguous bool
+	var quarantineErr error
+	defer func() {
+		if !nilDependency(ret) && !(committed && transferred) && !ambiguous {
+			relCtx, stop := context.WithTimeout(context.Background(), time.Second)
+			defer stop()
+			_ = ret.Release(relCtx)
+		}
+	}()
+	var out DerivedResult
+	err = p.runPostgresTx(ctx, func() error {
+		if e := p.auth.Authorize(ctx, s, "put-derived"); e != nil {
+			return e
+		}
+		var e error
+		ret, e = p.preflight.Derived(ctx, s, w)
+		if e != nil {
+			return e
+		}
+		if nilDependency(ret) {
+			return ErrFailedPrecondition
+		}
+		return nil
+	}, func(tx pgx.Tx) error {
+		if e := p.auth.Recheck(ctx, tx, s, "put-derived"); e != nil {
+			return e
+		}
+		if _, e := VerifyPostgresDatabase(ctx, tx); e != nil {
+			return e
+		}
+		if e := verifyDerivedSupportSchema(ctx, tx); e != nil {
+			return e
+		}
+		var published bool
+		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM scion_metadata.publications WHERE repository=$1 AND changeset=$2)`, s.Repository[:], rawCS).Scan(&published); e != nil {
+			return postgresSchemaError(ctx, e)
+		}
+		if !published {
+			return ErrFailedPrecondition
+		}
+		if e := verifyDerivedParents(ctx, tx, s.Repository, w.Parents); e != nil {
+			return e
+		}
+		selectExisting := func() ([]byte, []byte, bool, bool, error) {
+			var sv, sp []byte
+			var q bool
+			se := tx.QueryRow(ctx, `SELECT value, parents, quarantined FROM scion_metadata_derived.derived_mappings WHERE repository=$1 AND changeset=$2 AND kind=$3 AND version=$4 FOR UPDATE`, s.Repository[:], rawCS, []byte(k.Kind), int64(k.Version)).Scan(&sv, &sp, &q)
+			if errors.Is(se, pgx.ErrNoRows) {
+				return nil, nil, false, false, nil
+			}
+			if se != nil {
+				return nil, nil, false, false, postgresSchemaError(ctx, se)
+			}
+			return sv, sp, q, true, nil
+		}
+		sv, sp, quarantined, found, e := selectExisting()
+		if e != nil {
+			return e
+		}
+		if !found {
+			tag, ie := tx.Exec(ctx, `INSERT INTO scion_metadata_derived.derived_mappings(repository, changeset, kind, version, value, parents, quarantined) VALUES($1,$2,$3,$4,$5,$6,false) ON CONFLICT DO NOTHING`, s.Repository[:], rawCS, []byte(k.Kind), int64(k.Version), incomingVal, encodedParents)
+			if ie != nil {
+				return postgresSchemaError(ctx, ie)
+			}
+			if tag.RowsAffected() == 1 {
+				if e = ret.Transfer(ctx, tx); e != nil {
+					return e
+				}
+				transferred = true
+				valCopy, _ := NewDerivedValueID(incomingVal)
+				out = DerivedResult{Identity: k, Value: valCopy}
+				return nil
+			}
+			sv, sp, quarantined, found, e = selectExisting()
+			if e != nil {
+				return e
+			}
+			if !found {
+				return ErrFailedPrecondition
+			}
+		}
+		if quarantined {
+			quarantineErr = ErrCorruptData
+			return nil
+		}
+		storedVal, ve := NewDerivedValueID(sv)
+		storedParents, pe := decodeDerivedParents(s.Repository, sp)
+		if ve != nil || pe != nil {
+			if qe := quarantineDerivedMapping(ctx, tx, s, rawCS, k, sv, sp, incomingVal, encodedParents); qe != nil {
+				return qe
+			}
+			quarantineErr = ErrCorruptData
+			return nil
+		}
+		storedWrite := DerivedWrite{Result: DerivedResult{Identity: k, Value: storedVal}, Parents: storedParents}
+		if ce := CompareDerivedWrite(storedWrite, w); ce != nil {
+			if errors.Is(ce, ErrCorruptData) {
+				if qe := quarantineDerivedMapping(ctx, tx, s, rawCS, k, sv, sp, incomingVal, encodedParents); qe != nil {
+					return qe
+				}
+				quarantineErr = ErrCorruptData
+				return nil
+			}
+			return ce
+		}
+		out = storedWrite.Result
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrOutcomeUnknown) {
+			ambiguous = true
+		}
+		if quarantineErr != nil {
+			return DerivedResult{}, errors.Join(quarantineErr, err)
+		}
+		return DerivedResult{}, err
+	}
+	committed = true
+	if quarantineErr != nil {
+		return DerivedResult{}, quarantineErr
+	}
+	return out, nil
+}
+
+// GetDerived returns the persisted DerivedResult for k in s.Repository after
+// authorization and schema checks, failing closed on missing or quarantined state.
+func (p *Postgres) GetDerived(ctx context.Context, s Scope, k DerivedIdentity) (DerivedResult, error) {
+	if err := validatePrincipalScope(ctx, p, s); err != nil {
+		return DerivedResult{}, err
+	}
+	rawCS, err := validateDerivedIdentity(s, k)
+	if err != nil {
+		return DerivedResult{}, err
+	}
+	var out DerivedResult
+	var notFound bool
+	err = p.withAuthorizedTx(ctx, s, "metadata-read", func(tx pgx.Tx) error {
+		if _, e := VerifyPostgresDatabase(ctx, tx); e != nil {
+			return e
+		}
+		if e := verifyDerivedSupportSchema(ctx, tx); e != nil {
+			return e
+		}
+		var sv, sp []byte
+		var quarantined bool
+		e := tx.QueryRow(ctx, `SELECT value, parents, quarantined FROM scion_metadata_derived.derived_mappings WHERE repository=$1 AND changeset=$2 AND kind=$3 AND version=$4`, s.Repository[:], rawCS, []byte(k.Kind), int64(k.Version)).Scan(&sv, &sp, &quarantined)
+		if errors.Is(e, pgx.ErrNoRows) {
+			notFound = true
+			return nil
+		}
+		if e != nil {
+			return postgresSchemaError(ctx, e)
+		}
+		if quarantined {
+			return ErrCorruptData
+		}
+		val, ve := NewDerivedValueID(sv)
+		if _, pe := decodeDerivedParents(s.Repository, sp); ve != nil || pe != nil {
+			return ErrCorruptData
+		}
+		out = DerivedResult{Identity: k, Value: val}
+		return nil
+	})
+	if err != nil {
+		return DerivedResult{}, err
+	}
+	if notFound {
+		return DerivedResult{}, ErrNotFound
+	}
+	return out, nil
+}
+
+const derivedDDL = `CREATE SCHEMA scion_metadata_derived;
+CREATE TABLE scion_metadata_derived.schema_version (
+ singleton boolean PRIMARY KEY CHECK(singleton), version integer NOT NULL, definition text NOT NULL);
+CREATE FUNCTION scion_metadata_derived.guard_mapping() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP = 'UPDATE' AND OLD.quarantined = false AND NEW.quarantined = true
+    AND OLD.repository = NEW.repository AND OLD.changeset = NEW.changeset
+    AND OLD.kind = NEW.kind AND OLD.version = NEW.version
+    AND OLD.value = NEW.value AND OLD.parents = NEW.parents THEN
+  RETURN NEW;
+ END IF;
+ RAISE EXCEPTION 'immutable derived mapping' USING ERRCODE='23514';
+END $$;
+CREATE FUNCTION scion_metadata_derived.immutable() RETURNS trigger LANGUAGE plpgsql AS
+$$ BEGIN RAISE EXCEPTION 'immutable quarantine evidence' USING ERRCODE='23514'; END $$;
+CREATE TABLE scion_metadata_derived.derived_mappings (
+ repository bytea NOT NULL CHECK(octet_length(repository)=16),
+ changeset bytea NOT NULL CHECK(octet_length(changeset)=35 AND substring(changeset from 1 for 3)=decode('000102','hex')),
+ kind bytea NOT NULL CHECK(octet_length(kind) BETWEEN 1 AND 128),
+ version bigint NOT NULL CHECK(version BETWEEN 1 AND 4294967295),
+ value bytea NOT NULL CHECK(octet_length(value)=39 AND substring(value from 1 for 7)=decode('43545000000101','hex')),
+ parents bytea NOT NULL CHECK(octet_length(parents)>=4),
+ quarantined boolean NOT NULL DEFAULT false,
+ PRIMARY KEY(repository, changeset, kind, version));
+CREATE TRIGGER derived_mapping_guard BEFORE UPDATE OR DELETE ON scion_metadata_derived.derived_mappings
+ FOR EACH ROW EXECUTE FUNCTION scion_metadata_derived.guard_mapping();
+CREATE TRIGGER derived_mapping_stmt BEFORE TRUNCATE ON scion_metadata_derived.derived_mappings
+ FOR EACH STATEMENT EXECUTE FUNCTION scion_metadata_derived.immutable();
+CREATE TABLE scion_metadata_derived.quarantine_evidence (
+ repository bytea NOT NULL CHECK(octet_length(repository)=16),
+ changeset bytea NOT NULL CHECK(octet_length(changeset)=35 AND substring(changeset from 1 for 3)=decode('000102','hex')),
+ kind bytea NOT NULL CHECK(octet_length(kind) BETWEEN 1 AND 128),
+ version bigint NOT NULL CHECK(version BETWEEN 1 AND 4294967295),
+ evidence_hash bytea NOT NULL CHECK(octet_length(evidence_hash)=32),
+ stored_value bytea NOT NULL,
+ stored_parents bytea NOT NULL,
+ incoming_value bytea NOT NULL,
+ incoming_parents bytea NOT NULL,
+ PRIMARY KEY(repository, changeset, kind, version, evidence_hash));
+CREATE TRIGGER quarantine_evidence_immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON scion_metadata_derived.quarantine_evidence
+ FOR EACH STATEMENT EXECUTE FUNCTION scion_metadata_derived.immutable();`
 
 const refsDDL = `CREATE SCHEMA scion_metadata_refs;
 CREATE TABLE scion_metadata_refs.schema_version (
