@@ -12,6 +12,9 @@ import (
 	"math"
 	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1981,5 +1984,348 @@ func TestPostgresOpsIntentWiringAndFinalizeGuardsReal(t *testing.T) {
 	}
 	if page, err := p.ListOutbox(ctx, s, OutboxQuery{Limit: 10}); err != nil || len(page.Items) != 1 || page.Items[0].ID != "w-evt-1" {
 		t.Fatalf("AckOutbox denyFinalize mutated outbox: %+v %v", page, err)
+	}
+}
+
+func findPostgresBinDir() string {
+	for _, env := range []string{"SCION_METADATA_RESTART_PG_BIN", "PG_BIN"} {
+		if dir := os.Getenv(env); dir != "" {
+			if _, err := os.Stat(filepath.Join(dir, "pg_ctl")); err == nil {
+				if _, err := os.Stat(filepath.Join(dir, "initdb")); err == nil {
+					return dir
+				}
+			}
+		}
+	}
+	if p, err := exec.LookPath("pg_ctl"); err == nil {
+		dir := filepath.Dir(p)
+		if _, err := os.Stat(filepath.Join(dir, "initdb")); err == nil {
+			return dir
+		}
+	}
+	return ""
+}
+
+// TestPostgresAdapterRestartAndRollbackDurabilityReal proves WAL crash-recovery
+// and clean-restart durability across an owned disposable PostgreSQL cluster
+// with fsync=on, synchronous_commit=on, and full_page_writes=on.
+func TestPostgresAdapterRestartAndRollbackDurabilityReal(t *testing.T) {
+	if os.Getenv("SCION_POSTGRES_TEST_DSN") == "" {
+		t.Skip("requires isolated real PostgreSQL DSN; skip is not restart durability evidence")
+	}
+	bin := findPostgresBinDir()
+	if bin == "" {
+		t.Skip("requires local PostgreSQL server binaries (`SCION_METADATA_RESTART_PG_BIN` / `PG_BIN`); skip is not restart durability evidence")
+	}
+	if os.Geteuid() == 0 {
+		t.Fatal("disposable PostgreSQL must run as an unprivileged user")
+	}
+
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := probeLn.Addr().(*net.TCPAddr).Port
+	_ = probeLn.Close()
+
+	data, err := os.MkdirTemp("", "scion-meta-restart-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := os.MkdirTemp("/tmp", "smr-")
+	if err != nil {
+		_ = os.RemoveAll(data)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		out, e := exec.CommandContext(ctx, filepath.Join(bin, "pg_ctl"), "-D", data, "-m", "immediate", "-w", "-t", "15", "stop").CombinedOutput()
+		t.Logf("owned cluster cleanup exit=%v output=%s", e, out)
+		if t.Failed() {
+			t.Log("preserved failed cluster evidence", data, socket)
+			return
+		}
+		if e = os.RemoveAll(data); e != nil {
+			t.Error(e)
+		}
+		if e = os.RemoveAll(socket); e != nil {
+			t.Error(e)
+		}
+	})
+
+	run := func(name string, args ...string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		out, e := exec.CommandContext(ctx, filepath.Join(bin, name), args...).CombinedOutput()
+		t.Logf("UTC=%s owned command=%s args=%q exit=%v output=%s", time.Now().UTC().Format(time.RFC3339Nano), name, args, e, out)
+		if e != nil {
+			t.Fatalf("owned %s failed: %v", name, e)
+		}
+		return string(out)
+	}
+
+	run("initdb", "-D", data, "-L", filepath.Join(filepath.Dir(bin), "share", "postgresql"), "-A", "trust", "--no-locale", "--encoding=UTF8")
+	conf := fmt.Sprintf("\nlisten_addresses=''\nunix_socket_directories='%s'\nunix_socket_permissions=0700\nport=%d\nfsync=on\nsynchronous_commit=on\nfull_page_writes=on\n", socket, port)
+	file, err := os.OpenFile(filepath.Join(data, "postgresql.conf"), os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteString(conf)
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		t.Fatal(err, closeErr)
+	}
+
+	startServer := func() {
+		run("pg_ctl", "-D", data, "-l", filepath.Join(data, "server.log"), "-w", "-t", "20", "start")
+	}
+	stopServer := func(mode string) {
+		run("pg_ctl", "-D", data, "-m", mode, "-w", "-t", "20", "stop")
+	}
+
+	startServer()
+	ownedDSN := fmt.Sprintf("host=%s port=%d dbname=postgres sslmode=disable", socket, port)
+	ctx := context.Background()
+
+	probeConn, err := pgx.Connect(ctx, ownedDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version, actualData, fsync, syncCommit, fullPage, listen, socketMode string
+	var beforeStart time.Time
+	if err := probeConn.QueryRow(ctx, "SELECT current_setting('server_version'),current_setting('data_directory'),current_setting('fsync'),current_setting('synchronous_commit'),current_setting('full_page_writes'),current_setting('listen_addresses'),current_setting('unix_socket_permissions'),pg_postmaster_start_time()").Scan(&version, &actualData, &fsync, &syncCommit, &fullPage, &listen, &socketMode, &beforeStart); err != nil {
+		_ = probeConn.Close(ctx)
+		t.Fatal(err)
+	}
+	_ = probeConn.Close(ctx)
+	if !strings.HasPrefix(version, "18.") || actualData != data || fsync != "on" || syncCommit != "on" || fullPage != "on" || listen != "" || socketMode != "0700" {
+		t.Fatalf("unexpected durability/server settings: version=%q data=%q fsync=%q sync=%q fpw=%q listen=%q mode=%q", version, actualData, fsync, syncCommit, fullPage, listen, socketMode)
+	}
+	t.Logf("backend PostgreSQL %s data=%s fsync=%s synchronous_commit=%s full_page_writes=%s start=%s", version, actualData, fsync, syncCommit, fullPage, beforeStart.UTC().Format(time.RFC3339Nano))
+
+	trust1 := &pgIntentTrust{}
+	p1, err := OpenPostgres(ctx, ownedDSN, trust1, trust1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, initFn := range []func(context.Context) error{
+		p1.InitializeSchema,
+		p1.InitializePublicationSupportSchema,
+		p1.InitializeRefSupportSchema,
+		p1.InitializeDerivedSupportSchema,
+	} {
+		if err := initFn(ctx); err != nil {
+			_ = p1.Close()
+			t.Fatal(err)
+		}
+	}
+
+	s := Scope{Repository: [16]byte{0x71}, Principal: "principal-restart", Session: "sess-restart"}
+	pub1Req := buildPublishReq(t, s, "r-pub-1", "r-evt-1", []byte("restart-pub-1"))
+	pub1, err := p1.Publish(ctx, s, pub1Req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub2Req := buildPublishReq(t, s, "r-pub-2", "r-evt-2", []byte("restart-pub-2"), pub1Req.ID)
+	pub2, err := p1.Publish(ctx, s, pub2Req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p1.CASRef(ctx, s, RefCAS{Name: "refs/heads/main", Expected: AbsentRef(), Target: pub1Req.ID, Mutation: Mutation{Key: "r-cas-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	cas2Req := RefCAS{Name: "refs/heads/main", Expected: ExistingRef(RefValue{Target: pub1Req.ID, Generation: 0}), Target: pub2Req.ID, Mutation: Mutation{Key: "r-cas-2"}}
+	ref2, err := p1.CASRef(ctx, s, cas2Req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p1.AckOutbox(ctx, s, "r-evt-1"); err != nil {
+		t.Fatal(err)
+	}
+	valA := mustDerivedVal(t, "43545000000101aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	valB := mustDerivedVal(t, "43545000000101bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	drvRoot := DerivedWrite{Result: DerivedResult{Identity: DerivedIdentity{Repository: s.Repository, Changeset: pub1Req.ID, Kind: "restart-drv", Version: 1}, Value: valA}}
+	if _, err := p1.PutDerived(ctx, s, drvRoot); err != nil {
+		t.Fatal(err)
+	}
+	drvChild := DerivedWrite{
+		Result:  DerivedResult{Identity: DerivedIdentity{Repository: s.Repository, Changeset: pub2Req.ID, Kind: "restart-drv", Version: 2}, Value: valB},
+		Parents: []DerivedResult{drvRoot.Result},
+	}
+	if _, err := p1.PutDerived(ctx, s, drvChild); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open an explicit uncommitted transaction holding partial writes across all
+	// schemas AND block an in-flight Publish right before commit, then crash with
+	// `pg_ctl stop -m immediate`.
+	uncommittedConn, err := pgx.Connect(ctx, ownedDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncommittedTx, err := uncommittedConn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncommittedReq := buildPublishReq(t, s, "r-pub-uncommitted", "r-evt-uncommitted", []byte("uncommitted-pub"))
+	if _, err := uncommittedTx.Exec(ctx, `INSERT INTO scion_metadata.publications(repository, changeset, publication, event) VALUES($1,$2,$3,$4)`, s.Repository[:], mustMarshalID(t, uncommittedReq.ID), []byte("uncommitted-pub-id"), []byte(uncommittedReq.Event)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := uncommittedTx.Exec(ctx, `INSERT INTO scion_metadata_refs.refs(repository, name, target, generation) VALUES($1,$2,$3,$4)`, s.Repository[:], []byte("refs/uncommitted"), mustMarshalID(t, pub1Req.ID), make([]byte, 8)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := uncommittedTx.Exec(ctx, `INSERT INTO scion_metadata_derived.derived_mappings(repository, changeset, kind, version, value, parents, quarantined) VALUES($1,$2,$3,$4,$5,$6,false)`, s.Repository[:], mustMarshalID(t, pub1Req.ID), []byte("uncommitted-drv"), int64(1), valA.Bytes(), []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+
+	inflightEntered := make(chan struct{})
+	releaseCrash := make(chan struct{})
+	var enteredOnce sync.Once
+	trust1.mu.Lock()
+	trust1.onFinalize = func() {
+		enteredOnce.Do(func() { close(inflightEntered) })
+		<-releaseCrash
+	}
+	trust1.mu.Unlock()
+	inflightReq := buildPublishReq(t, s, "r-pub-inflight", "r-evt-inflight", []byte("inflight-pub"))
+	inflightDone := make(chan error, 1)
+	go func() {
+		_, e := p1.Publish(ctx, s, inflightReq)
+		inflightDone <- e
+	}()
+	<-inflightEntered
+
+	// Crash PostgreSQL immediately and restart cleanly to force WAL recovery.
+	stopServer("immediate")
+	close(releaseCrash)
+	if inflightErr := <-inflightDone; inflightErr == nil {
+		t.Fatal("in-flight Publish succeeded across immediate server shutdown")
+	}
+	_ = uncommittedConn.Close(context.Background())
+	_ = p1.Close()
+
+	startServer()
+
+	p2, err := OpenPostgres(ctx, ownedDSN, trust1, trust1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Close()
+	trust1.mu.Lock()
+	trust1.onFinalize = nil
+	trust1.mu.Unlock()
+
+	verifyConn, err := pgx.Connect(ctx, ownedDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var afterStart time.Time
+	if err := verifyConn.QueryRow(ctx, "SELECT pg_postmaster_start_time()").Scan(&afterStart); err != nil {
+		_ = verifyConn.Close(ctx)
+		t.Fatal(err)
+	}
+	_ = verifyConn.Close(ctx)
+	if !afterStart.After(beforeStart) {
+		t.Fatalf("postmaster did not restart cleanly: before=%s after=%s", beforeStart, afterStart)
+	}
+
+	// Verify uncommitted & crashed state left zero partial rows.
+	if _, err := p2.GetPublication(ctx, s, uncommittedReq.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("uncommitted publication survived crash: %v", err)
+	}
+	if _, err := p2.GetPublication(ctx, s, inflightReq.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("crashed in-flight publication survived crash: %v", err)
+	}
+	if _, err := p2.GetPublicationStatus(ctx, s, inflightReq.Mutation.Key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("crashed in-flight mutation status survived: %v", err)
+	}
+	if _, err := p2.GetRef(ctx, s, "refs/uncommitted"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("uncommitted ref survived crash: %v", err)
+	}
+	if _, err := p2.GetDerived(ctx, s, DerivedIdentity{Repository: s.Repository, Changeset: pub1Req.ID, Kind: "uncommitted-drv", Version: 1}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("uncommitted derived mapping survived crash: %v", err)
+	}
+
+	// Verify all acknowledged state, mutation replay, permanent event bindings,
+	// ref generations (including ABA protection), outbox ack, and derived parents
+	// survived WAL crash recovery.
+	if got, err := p2.GetPublication(ctx, s, pub1Req.ID); err != nil || got != pub1 {
+		t.Fatalf("pub1 lost across crash restart: got %+v err=%v", got, err)
+	}
+	if got, err := p2.GetPublication(ctx, s, pub2Req.ID); err != nil || got != pub2 {
+		t.Fatalf("pub2 lost across crash restart: got %+v err=%v", got, err)
+	}
+	if st, err := p2.GetPublicationStatus(ctx, s, "r-pub-1"); err != nil || st.State != WriteCommitted || st.Result != pub1 {
+		t.Fatalf("pub1 mutation status lost across crash restart: got %+v err=%v", st, err)
+	}
+	if replayed, err := p2.Publish(ctx, s, pub1Req); err != nil || replayed != pub1 {
+		t.Fatalf("pub1 replay after crash restart failed: got %+v err=%v", replayed, err)
+	}
+	if _, err := p2.Publish(ctx, s, buildPublishReq(t, s, "r-reuse-evt", "r-evt-1", []byte("conflict-evt"))); !errors.Is(err, ErrConflict) {
+		t.Fatalf("permanent event binding lost after crash restart: %v", err)
+	}
+	if gotRef, err := p2.GetRef(ctx, s, "refs/heads/main"); err != nil || gotRef != ref2 {
+		t.Fatalf("ref lost across crash restart: got %+v err=%v", gotRef, err)
+	}
+	if replayedRef, err := p2.CASRef(ctx, s, cas2Req); err != nil || replayedRef != ref2 {
+		t.Fatalf("CASRef replay after crash restart failed: got %+v err=%v", replayedRef, err)
+	}
+	if _, err := p2.CASRef(ctx, s, RefCAS{Name: "refs/heads/main", Expected: ExistingRef(RefValue{Target: pub1Req.ID, Generation: 0}), Target: pub2Req.ID, Mutation: Mutation{Key: "r-aba"}}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("ABA ref CAS accepted stale generation after restart: %v", err)
+	}
+	if page, err := p2.ListOutbox(ctx, s, OutboxQuery{Limit: 10}); err != nil || len(page.Items) != 1 || page.Items[0].ID != "r-evt-2" {
+		t.Fatalf("outbox state wrong after crash restart: %+v %v", page, err)
+	}
+	if gotDrv, err := p2.GetDerived(ctx, s, drvRoot.Result.Identity); err != nil || gotDrv != drvRoot.Result {
+		t.Fatalf("drvRoot lost after crash restart: got %+v err=%v", gotDrv, err)
+	}
+	if gotChild, err := p2.GetDerived(ctx, s, drvChild.Result.Identity); err != nil || gotChild != drvChild.Result {
+		t.Fatalf("drvChild lost after crash restart: got %+v err=%v", gotChild, err)
+	}
+
+	// Trigger derived quarantine, then survive a clean fast restart (`pg_ctl stop -m fast`).
+	conflictDrv := DerivedWrite{Result: DerivedResult{Identity: drvChild.Result.Identity, Value: valA}, Parents: []DerivedResult{drvRoot.Result}}
+	if _, err := p2.PutDerived(ctx, s, conflictDrv); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("expected quarantine ErrCorruptData, got %v", err)
+	}
+	_ = p2.Close()
+
+	stopServer("fast")
+	startServer()
+
+	p3, err := OpenPostgres(ctx, ownedDSN, trust1, trust1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p3.Close()
+	if _, err := p3.GetDerived(ctx, s, drvChild.Result.Identity); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("quarantined derived mapping unquarantined across fast restart: %v", err)
+	}
+
+	// Commit-boundary connection loss fails conservatively with ErrOutcomeUnknown,
+	// and same-mutation retry/status recovers safely on the restarted server.
+	pBlackhole, err := OpenPostgres(ctx, ownedDSN, trust1, trust1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pBlackhole.Close()
+	_ = attachCommitBlackhole(pBlackhole)
+	bhReq := buildPublishReq(t, s, "r-bh-pub", "r-bh-evt", []byte("blackhole-commit-check"))
+	bhCtx, bhCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer bhCancel()
+	if _, err := pBlackhole.Publish(bhCtx, s, bhReq); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("commit-boundary connection loss returned %v, want ErrOutcomeUnknown", err)
+	}
+	// Retry on healthy p3 converges deterministically to the committed result
+	// without duplication.
+	committedBH, err := p3.Publish(ctx, s, bhReq)
+	if err != nil || committedBH.Changeset != bhReq.ID {
+		t.Fatalf("safe retry after ErrOutcomeUnknown failed: %+v %v", committedBH, err)
+	}
+	stBH, err := p3.GetPublicationStatus(ctx, s, "r-bh-pub")
+	if err != nil || stBH.State != WriteCommitted || stBH.Result != committedBH {
+		t.Fatalf("status after ErrOutcomeUnknown retry mismatch: %+v %v", stBH, err)
 	}
 }
