@@ -143,10 +143,24 @@ type GrantRecord struct {
 }
 
 func (g GrantRecord) validate(repo [16]byte) error {
-	if g.GrantID == "" || g.Repository != repo || g.ExpiresAtUnix < g.NotBeforeUnix {
+	if g.GrantID == "" || len(g.GrantID) > 256 || g.Repository != repo || g.ExpiresAtUnix <= g.NotBeforeUnix {
+		return ErrCorruptData
+	}
+	if g.Principal.Issuer == "" || len(g.Principal.Issuer) > 512 ||
+		g.Principal.Subject == "" || len(g.Principal.Subject) > 512 ||
+		!validPrincipalClass(g.Principal.Class) {
 		return ErrCorruptData
 	}
 	return nil
+}
+
+func validPrincipalClass(c authz.PrincipalClass) bool {
+	switch c {
+	case authz.Human, authz.BuildJob, authz.ModelWorker, authz.ServiceAccount:
+		return true
+	default:
+		return false
+	}
 }
 
 // MetadataSnapshot holds a repository-scoped point-in-time consistent metadata view.
@@ -204,7 +218,6 @@ type PolicyFloor struct {
 	RevokedGrantIDs         map[string]struct{}
 	RevokedSessions         map[[32]byte]struct{}
 	RevokedCredentialHashes map[[32]byte]struct{}
-	RequireFreshGrants      bool
 }
 
 // PolicyFloorProvider resolves the live authoritative security floor and optionally
@@ -265,6 +278,7 @@ type RestoreDrillReceipt struct {
 	ManifestDigest     [32]byte
 	EnvironmentName    string
 	WorkspaceDir       string
+	ObjectWorkspaceDir string
 	VerifiedAtUnix     int64
 	PolicyVersion      uint64
 	PolicyDigest       [32]byte
@@ -394,7 +408,7 @@ func (c *Coordinator) RestoreIntoIsolated(
 		return nil, errors.Join(ErrPromotionBlocked, err)
 	}
 
-	env, err := validateIsolatedEnvironment(metaTarget.Environment(), objTarget.Environment(), isolation)
+	env, objRoot, err := validateIsolatedEnvironment(metaTarget.Environment(), objTarget.Environment(), isolation)
 	if err != nil {
 		return nil, errors.Join(ErrPromotionBlocked, err)
 	}
@@ -417,6 +431,7 @@ func (c *Coordinator) RestoreIntoIsolated(
 		ManifestDigest:     point.ManifestDigest,
 		EnvironmentName:    env.Name,
 		WorkspaceDir:       env.WorkspaceDir,
+		ObjectWorkspaceDir: objRoot,
 		VerifiedAtUnix:     c.clock.NowUnix(),
 		PolicyVersion:      verified.policyVersion,
 		PolicyDigest:       verified.policyDigest,
@@ -462,7 +477,7 @@ func (c *Coordinator) Promote(
 		return PromotionResult{}, errors.Join(ErrPromotionBlocked, ErrCorruptData)
 	}
 
-	env, err := validateEnvironmentBinding(metaTarget.Environment(), objTarget.Environment(), receipt.WorkspaceDir, isolation)
+	env, err := validateEnvironmentBinding(metaTarget.Environment(), objTarget.Environment(), receipt.WorkspaceDir, receipt.ObjectWorkspaceDir, isolation)
 	if err != nil {
 		return PromotionResult{}, errors.Join(ErrPromotionBlocked, err)
 	}
@@ -545,7 +560,14 @@ func (c *Coordinator) verifyRestoredState(
 	if err := verifyInventoryMatch(point.RetainedChangesets, graph.changesets, point.RetainedBlobs, graph.blobs); err != nil {
 		return verifiedSummary{}, err
 	}
+	verifiedBlobs := make(map[model.BlobID]struct{}, len(graph.blobs))
+	for _, bid := range graph.blobs {
+		verifiedBlobs[bid] = struct{}{}
+	}
 	for _, bid := range point.RetainedBlobs {
+		if _, done := verifiedBlobs[bid]; done {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return verifiedSummary{}, err
 		}
@@ -799,7 +821,7 @@ func (p *ConsistencyPoint) computeDigest() [32]byte {
 
 // Verify ensures a RestoreDrillReceipt has not been tampered with or zero-constructed.
 func (r *RestoreDrillReceipt) Verify() error {
-	if r == nil || !validCheckpointID(r.CheckpointID) || r.EnvironmentName == "" || r.WorkspaceDir == "" {
+	if r == nil || !validCheckpointID(r.CheckpointID) || r.EnvironmentName == "" || r.WorkspaceDir == "" || r.ObjectWorkspaceDir == "" {
 		return ErrInvalidArgument
 	}
 	if r.ManifestDigest == ([32]byte{}) || r.ReceiptDigest == ([32]byte{}) ||
@@ -831,6 +853,7 @@ func (r *RestoreDrillReceipt) computeDigest() [32]byte {
 	h.Write(r.ManifestDigest[:])
 	writeStr(r.EnvironmentName)
 	writeStr(r.WorkspaceDir)
+	writeStr(r.ObjectWorkspaceDir)
 	writeU64(uint64(r.VerifiedAtUnix))
 	writeU64(r.PolicyVersion)
 	h.Write(r.PolicyDigest[:])
@@ -1116,6 +1139,9 @@ func verifySingleGrant(
 	if err := grant.validate(snap.Repository); err != nil {
 		return err
 	}
+	if snap.PolicyVersion == 0 || snap.PolicyDigest == ([32]byte{}) {
+		return ErrObsoleteGrant
+	}
 	if grant.Revoked {
 		return ErrObsoleteGrant
 	}
@@ -1128,10 +1154,10 @@ func verifySingleGrant(
 	if _, revoked := floor.RevokedCredentialHashes[grant.CredentialHash]; revoked {
 		return ErrObsoleteGrant
 	}
-	if grant.PolicyVersion < floor.MinPolicyVersion || grant.PolicyVersion < snap.PolicyVersion {
+	if grant.PolicyVersion < floor.MinPolicyVersion || grant.PolicyVersion != snap.PolicyVersion {
 		return ErrObsoleteGrant
 	}
-	if snap.PolicyDigest != ([32]byte{}) && grant.PolicyDigest != snap.PolicyDigest {
+	if grant.PolicyDigest != snap.PolicyDigest {
 		return ErrObsoleteGrant
 	}
 	if floor.HasPolicyDigest && grant.PolicyDigest != floor.PolicyDigest {
@@ -1140,16 +1166,14 @@ func verifySingleGrant(
 	if floor.HasEffectiveViewDigest && grant.EffectiveViewDigest != floor.EffectiveViewDigest {
 		return ErrObsoleteGrant
 	}
-	if floor.RequireFreshGrants {
-		if nowUnix > math.MaxInt64-maxClockError || nowUnix < math.MinInt64+maxClockError {
-			return ErrObsoleteGrant
-		}
-		if nowUnix+maxClockError >= grant.ExpiresAtUnix {
-			return ErrObsoleteGrant
-		}
-		if nowUnix-maxClockError < grant.NotBeforeUnix {
-			return ErrObsoleteGrant
-		}
+	if nowUnix > math.MaxInt64-maxClockError || nowUnix < math.MinInt64+maxClockError {
+		return ErrObsoleteGrant
+	}
+	if nowUnix+maxClockError >= grant.ExpiresAtUnix {
+		return ErrObsoleteGrant
+	}
+	if nowUnix-maxClockError < grant.NotBeforeUnix {
+		return ErrObsoleteGrant
 	}
 	if !nilDependency(extra) {
 		if err := extra.ValidateGrant(ctx, snap.Repository, grant, nowUnix, maxClockError); err != nil {
@@ -1162,35 +1186,35 @@ func verifySingleGrant(
 	return nil
 }
 
-func validateIsolatedEnvironment(metaEnv, objEnv EnvironmentInfo, isolation IsolationPolicy) (EnvironmentInfo, error) {
+func validateIsolatedEnvironment(metaEnv, objEnv EnvironmentInfo, isolation IsolationPolicy) (EnvironmentInfo, string, error) {
 	if metaEnv.IsLive || objEnv.IsLive {
-		return EnvironmentInfo{}, ErrNotIsolated
+		return EnvironmentInfo{}, "", ErrNotIsolated
 	}
 	if metaEnv.Name == "" || objEnv.Name == "" || metaEnv.Name != objEnv.Name {
-		return EnvironmentInfo{}, ErrNotIsolated
+		return EnvironmentInfo{}, "", ErrNotIsolated
 	}
 	metaRoot, err := validatePrivateEmptyDir(metaEnv.WorkspaceDir, true)
 	if err != nil {
-		return EnvironmentInfo{}, err
+		return EnvironmentInfo{}, "", err
 	}
 	objRoot, err := validatePrivateEmptyDir(objEnv.WorkspaceDir, false)
 	if err != nil {
-		return EnvironmentInfo{}, err
+		return EnvironmentInfo{}, "", err
 	}
 	if err := checkNoLiveOverlap(metaRoot, isolation.ForbiddenLivePaths); err != nil {
-		return EnvironmentInfo{}, err
+		return EnvironmentInfo{}, "", err
 	}
 	if err := checkNoLiveOverlap(objRoot, isolation.ForbiddenLivePaths); err != nil {
-		return EnvironmentInfo{}, err
+		return EnvironmentInfo{}, "", err
 	}
 	return EnvironmentInfo{
 		Name:         metaEnv.Name,
 		WorkspaceDir: metaRoot,
 		IsLive:       false,
-	}, nil
+	}, objRoot, nil
 }
 
-func validateEnvironmentBinding(metaEnv, objEnv EnvironmentInfo, expectedWorkspace string, isolation IsolationPolicy) (EnvironmentInfo, error) {
+func validateEnvironmentBinding(metaEnv, objEnv EnvironmentInfo, expectedMetaWorkspace, expectedObjWorkspace string, isolation IsolationPolicy) (EnvironmentInfo, error) {
 	if metaEnv.IsLive || objEnv.IsLive {
 		return EnvironmentInfo{}, ErrNotIsolated
 	}
@@ -1205,7 +1229,7 @@ func validateEnvironmentBinding(metaEnv, objEnv EnvironmentInfo, expectedWorkspa
 	if err != nil {
 		return EnvironmentInfo{}, err
 	}
-	if metaRoot != expectedWorkspace {
+	if metaRoot != expectedMetaWorkspace || objRoot != expectedObjWorkspace {
 		return EnvironmentInfo{}, ErrNotIsolated
 	}
 	if err := checkNoLiveOverlap(metaRoot, isolation.ForbiddenLivePaths); err != nil {
@@ -1227,6 +1251,10 @@ func validatePrivateEmptyDir(path string, requireEmpty bool) (string, error) {
 	}
 	abs, err := filepath.Abs(filepath.Clean(path))
 	if err != nil || abs == "/" {
+		return "", ErrNotIsolated
+	}
+	eval, err := filepath.EvalSymlinks(abs)
+	if err != nil || hasSymlinkAncestor(abs, eval) {
 		return "", ErrNotIsolated
 	}
 	linfo, err := os.Lstat(abs)
@@ -1253,6 +1281,20 @@ func validatePrivateEmptyDir(path string, requireEmpty bool) (string, error) {
 		}
 	}
 	return abs, nil
+}
+
+func hasSymlinkAncestor(absPath, evalPath string) bool {
+	if absPath == evalPath {
+		return false
+	}
+	// Allow Darwin /var -> /private/var and /tmp -> /private/tmp firmlinks only when
+	// the system temp root itself resolves with the /private prefix.
+	if tmpEval, err := filepath.EvalSymlinks("/tmp"); err == nil && tmpEval == "/private/tmp" {
+		if strings.TrimPrefix(evalPath, "/private") == absPath {
+			return false
+		}
+	}
+	return true
 }
 
 func checkNoLiveOverlap(candidateAbs string, forbidden []string) error {
@@ -1362,35 +1404,58 @@ func cloneAndValidateSnapshot(in MetadataSnapshot, repo [16]byte, limits Limits)
 
 	out := cloneSnapshot(in)
 	for name, ref := range out.Refs {
-		if name == "" || ref.Target.Validate() != nil {
+		if name == "" || len(name) > 4096 || ref.Target.Validate() != nil {
 			return MetadataSnapshot{}, ErrCorruptData
 		}
 	}
-	seenPub := make(map[metadata.EventID]model.ChangesetID, len(out.Publications))
+	seenPub := make(map[metadata.EventID]metadata.Publication, len(out.Publications))
 	for _, pub := range out.Publications {
-		if pub.Repository != repo || pub.Changeset.Validate() != nil || pub.ID == "" || pub.Event == "" {
+		if pub.Repository != repo || pub.Changeset.Validate() != nil ||
+			pub.ID == "" || len(pub.ID) > 4096 ||
+			pub.Event == "" || len(pub.Event) > 4096 {
 			return MetadataSnapshot{}, ErrCorruptData
 		}
-		if prev, exists := seenPub[pub.Event]; exists && prev != pub.Changeset {
+		if prev, exists := seenPub[pub.Event]; exists && prev != pub {
 			return MetadataSnapshot{}, ErrCorruptData
 		}
-		seenPub[pub.Event] = pub.Changeset
+		seenPub[pub.Event] = pub
 	}
+	seenDerived := make(map[metadata.DerivedIdentity]struct{}, len(out.Derived))
 	for _, d := range out.Derived {
-		if d.Identity.Validate() != nil || d.Value.Validate() != nil || d.Identity.Repository != repo {
+		if d.Identity.Validate() != nil || len(d.Identity.Kind) > 256 ||
+			d.Value.Validate() != nil || d.Identity.Repository != repo {
 			return MetadataSnapshot{}, ErrCorruptData
 		}
+		if _, dup := seenDerived[d.Identity]; dup {
+			return MetadataSnapshot{}, ErrCorruptData
+		}
+		seenDerived[d.Identity] = struct{}{}
 	}
+	seenOutbox := make(map[metadata.EventID]struct{}, len(out.Outbox))
 	for _, o := range out.Outbox {
-		if o.ID == "" || o.ID != o.Publication.Event || o.Publication.Repository != repo ||
-			o.Publication.Changeset.Validate() != nil || o.Publication.ID == "" {
+		if o.ID == "" || len(o.ID) > 4096 || o.ID != o.Publication.Event ||
+			o.Publication.Repository != repo || o.Publication.Changeset.Validate() != nil ||
+			o.Publication.ID == "" || len(o.Publication.ID) > 4096 {
+			return MetadataSnapshot{}, ErrCorruptData
+		}
+		if _, dup := seenOutbox[o.ID]; dup {
+			return MetadataSnapshot{}, ErrCorruptData
+		}
+		seenOutbox[o.ID] = struct{}{}
+		pub, ok := seenPub[o.ID]
+		if !ok || pub != o.Publication {
 			return MetadataSnapshot{}, ErrCorruptData
 		}
 	}
+	seenGrant := make(map[string]struct{}, len(out.ActiveGrants))
 	for _, g := range out.ActiveGrants {
 		if err := g.validate(repo); err != nil {
 			return MetadataSnapshot{}, err
 		}
+		if _, dup := seenGrant[g.GrantID]; dup {
+			return MetadataSnapshot{}, ErrCorruptData
+		}
+		seenGrant[g.GrantID] = struct{}{}
 	}
 	for _, bid := range out.ExplicitExtraBlobs {
 		if bid.Validate() != nil {
@@ -1613,12 +1678,19 @@ func LoadConsistencyPoint(ctx context.Context, archiveDir string, checkpointID s
 	if err != nil || !secureStat(info, 0400, false) || !os.SameFile(before, info) {
 		return nil, ErrCorruptData
 	}
-	if info.Size() > int64(limits.MaxEncodedPolicyBytes+4<<20) {
+	maxBytes, err := maxArchiveSize(limits)
+	if err != nil {
+		return nil, ErrInvalidArgument
+	}
+	if info.Size() > maxBytes {
 		return nil, ErrResourceExhausted
 	}
-	raw, err := io.ReadAll(f)
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, ErrUnavailable
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, ErrResourceExhausted
 	}
 	pt, err := decodeConsistencyPoint(raw, limits)
 	if err != nil {
@@ -1628,6 +1700,44 @@ func LoadConsistencyPoint(ctx context.Context, archiveDir string, checkpointID s
 		return nil, ErrCorruptData
 	}
 	return pt, nil
+}
+
+func maxArchiveSize(limits Limits) (int64, error) {
+	// Per-entry upper bound on canonical checkpoint frame bytes.
+	total := uint64(len(consistencyMagic) + 256 + 16 + 8 + 8 + 32 + 4 + limits.MaxEncodedPolicyBytes + 32)
+	addBound := func(count int, perEntry uint64) error {
+		if count < 0 {
+			return ErrInvalidArgument
+		}
+		c := uint64(count)
+		if c > 0 && perEntry > (math.MaxInt64-total)/c {
+			return ErrResourceExhausted
+		}
+		total += c * perEntry
+		return nil
+	}
+	if err := addBound(limits.MaxRefs, 4+4096+model.TypedIDSize+8); err != nil {
+		return 0, err
+	}
+	if err := addBound(limits.MaxPublications, 16+model.TypedIDSize+4+4096+4+4096); err != nil {
+		return 0, err
+	}
+	if err := addBound(limits.MaxDerived, 16+model.TypedIDSize+4+256+4+39); err != nil {
+		return 0, err
+	}
+	if err := addBound(limits.MaxOutbox, 4+4096+16+model.TypedIDSize+4+4096+4+4096); err != nil {
+		return 0, err
+	}
+	if err := addBound(limits.MaxGrants, 4+256+16+4+512+4+512+4+64+32+32+8+32+32+8+8+1); err != nil {
+		return 0, err
+	}
+	if err := addBound(limits.MaxReachableObjects, 2*model.TypedIDSize); err != nil {
+		return 0, err
+	}
+	if total > math.MaxInt64-1 {
+		return 0, ErrInvalidArgument
+	}
+	return int64(total), nil
 }
 
 // ChangesetStoreAdapter adapts *objects.Changesets to ObjectTarget/ObjectSource.
@@ -1647,8 +1757,15 @@ func NewLocalObjectAdapter(env EnvironmentInfo, cs *objects.Changesets, bs *blob
 
 func (a *ChangesetStoreAdapter) Environment() EnvironmentInfo { return a.env }
 
-func (a *ChangesetStoreAdapter) GetChangeset(ctx context.Context, id model.ChangesetID, _ uint64) (model.Changeset, error) {
-	return a.store.Get(ctx, id)
+func (a *ChangesetStoreAdapter) GetChangeset(ctx context.Context, id model.ChangesetID, maxPayload uint64) (model.Changeset, error) {
+	cs, err := a.store.Get(ctx, id)
+	if err != nil {
+		return model.Changeset{}, err
+	}
+	if maxPayload > 0 && cs.PayloadSize() > maxPayload {
+		return model.Changeset{}, ErrResourceExhausted
+	}
+	return cs, nil
 }
 
 func (a *ChangesetStoreAdapter) OpenCanonicalBlob(ctx context.Context, id model.BlobID) (io.ReadCloser, error) {
@@ -1812,7 +1929,7 @@ func decodeConsistencyPoint(raw []byte, limits Limits) (*ConsistencyPoint, error
 	}
 	readStr := func(max int) (string, error) {
 		n, err := readU32()
-		if err != nil || int(n) > max {
+		if err != nil || max < 0 || uint64(n) > uint64(max) {
 			return "", ErrCorruptData
 		}
 		b, err := readBytes(int(n))
@@ -1896,6 +2013,9 @@ func decodeConsistencyPoint(raw []byte, limits Limits) (*ConsistencyPoint, error
 		name, err := readStr(4096)
 		if err != nil {
 			return nil, err
+		}
+		if _, dup := pt.Refs[name]; dup {
+			return nil, ErrCorruptData
 		}
 		csID, err := readCS()
 		if err != nil {

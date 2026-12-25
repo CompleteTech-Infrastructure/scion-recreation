@@ -438,7 +438,6 @@ func newTestFixture(t *testing.T, extra operations.GrantValidator) *testFixture 
 				RevokedGrantIDs:         map[string]struct{}{},
 				RevokedSessions:         map[[32]byte]struct{}{},
 				RevokedCredentialHashes: map[[32]byte]struct{}{},
-				RequireFreshGrants:      true,
 			},
 		},
 		rootCSID:   rootCSID,
@@ -673,6 +672,12 @@ func TestObsoleteGrantsBlockRestoreAndPromotion(t *testing.T) {
 			},
 		},
 		{
+			name: "grant policy version future vs snapshot",
+			setup: func(f *testFixture) {
+				f.metaSrc.snap.ActiveGrants[0].PolicyVersion = 6
+			},
+		},
+		{
 			name: "grant policy digest mismatch",
 			setup: func(f *testFixture) {
 				f.metaSrc.snap.ActiveGrants[0].PolicyDigest[0] ^= 0xff
@@ -745,7 +750,7 @@ func TestObsoleteGrantsBlockRestoreAndPromotion(t *testing.T) {
 				t.Fatalf("RestoreIntoIsolated: %v", err)
 			}
 			// Now simulate time passing / revocation landing / policy floor bumping before Promote.
-			if tc.name == "grant policy version stale vs floor" || tc.name == "grant policy digest mismatch" || tc.name == "grant marked revoked" {
+			if tc.name == "grant policy version stale vs floor" || tc.name == "grant policy version future vs snapshot" || tc.name == "grant policy digest mismatch" || tc.name == "grant marked revoked" {
 				// Mutate live floor / restored snapshot only if applicable; mutate floor for floor-driven cases,
 				// and verify external validator / clock / revocation gates catch post-drill staleness.
 				f.floor.floor.RevokedGrantIDs[f.grantID] = struct{}{}
@@ -836,7 +841,7 @@ func TestIsolationAndTamperProtections(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects tampered manifest and tampered receipt", func(t *testing.T) {
+	t.Run("rejects tampered manifest, tampered receipt, and unbound object workspace", func(t *testing.T) {
 		metaTarget, objTarget, _, _, _, _, isolation := newIsolatedTarget(t, f)
 		tampered := *point
 		tampered.PolicyVersion = 999
@@ -853,6 +858,26 @@ func TestIsolationAndTamperProtections(t *testing.T) {
 		promoter := &recordPromoter{}
 		if _, err := f.coord.Promote(f.ctx, &badReceipt, point, metaTarget, objTarget, f.floor, isolation, promoter); !errors.Is(err, operations.ErrCorruptData) {
 			t.Fatalf("expected ErrCorruptData on tampered receipt, got %v", err)
+		}
+
+		// Swapping ObjectTarget to a different workspace must fail environment binding.
+		_, altObjTarget, _, _, _, _, _ := newIsolatedTarget(t, f)
+		if _, err := f.coord.Promote(f.ctx, receipt, point, metaTarget, altObjTarget, f.floor, isolation, promoter); !errors.Is(err, operations.ErrNotIsolated) {
+			t.Fatalf("expected ErrNotIsolated for swapped objTarget workspace, got %v", err)
+		}
+	})
+
+	t.Run("rejects duplicate grant IDs and mismatched outbox publication at capture", func(t *testing.T) {
+		fDup := newTestFixture(t, nil)
+		fDup.metaSrc.snap.ActiveGrants = append(fDup.metaSrc.snap.ActiveGrants, fDup.metaSrc.snap.ActiveGrants[0])
+		if _, err := fDup.coord.CaptureConsistencyPoint(fDup.ctx, "ckpt-dup-grant", fDup.repo, fDup.metaSrc, fDup.liveSrc); !errors.Is(err, operations.ErrCorruptData) {
+			t.Fatalf("expected ErrCorruptData on duplicate GrantID, got %v", err)
+		}
+
+		fOut := newTestFixture(t, nil)
+		fOut.metaSrc.snap.Outbox[0].Publication.ID = "wrong-pub-id"
+		if _, err := fOut.coord.CaptureConsistencyPoint(fOut.ctx, "ckpt-bad-outbox", fOut.repo, fOut.metaSrc, fOut.liveSrc); !errors.Is(err, operations.ErrCorruptData) {
+			t.Fatalf("expected ErrCorruptData on mismatched outbox publication, got %v", err)
 		}
 	})
 }
