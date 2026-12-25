@@ -696,3 +696,64 @@ func TestValidateAdmitsCountsBeforeCanonicalWalk(t *testing.T) {
 		})
 	}
 }
+
+// A normal detached merge retains the caller's ordered parents and edits as
+// well as the metadata that is passed to the final-tree validator.
+func TestValidateDetachedMergePayload(t *testing.T) {
+	s, in, budget := fixture()
+	wantParents := []model.ChangesetID{parentID(2), parentID(1)}
+	in.Parents = append([]model.ChangesetID(nil), wantParents...)
+	author, err := model.NewMetadata([]byte("Alex"), 1234, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Author = author
+	committer, err := model.NewMetadata([]byte("Sam"), 1235, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committerIn := committer
+	in.Committer = &committerIn
+	wantMessage := []byte("Update the guide")
+	wantEncoding := []byte("UTF-8")
+	in.Message = append([]byte(nil), wantMessage...)
+	in.Encoding = append([]byte(nil), wantEncoding...)
+	wantOps := []model.Operation{edit(t, "docs/guide.txt", model.SetRegular), edit(t, "old.txt", model.Delete)}
+	in.Operations = append([]model.Operation(nil), wantOps...)
+	want, err := model.NewChangeset(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parents []model.ChangesetID
+	treeCalls := 0
+	ports := Ports{
+		Parents: parentFake(func(_ context.Context, got metadata.Scope, id model.ChangesetID) (metadata.Publication, error) {
+			if got != s {
+				t.Fatal("parent scope changed")
+			}
+			parents = append(parents, id)
+			return publication(s, id), nil
+		}),
+		Trees: treeFake(func(_ context.Context, got metadata.Scope, tree TreeInput, b TreeBudget) error {
+			treeCalls++
+			if got != s || tree.Root || tree.FirstParent != wantParents[0] || b != budget.Tree ||
+				!reflect.DeepEqual(tree.Changeset.Snapshot(), want.Snapshot()) {
+				t.Fatal("detached merge tree input changed")
+			}
+			return nil
+		}),
+	}
+	got, err := Validate(context.Background(), s, in, BaseExpectation{Mode: BaseDetached}, budget, ports)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := got.Snapshot()
+	if !reflect.DeepEqual(parents, wantParents) || treeCalls != 1 ||
+		!reflect.DeepEqual(snap.Parents, wantParents) ||
+		snap.Author != author || snap.Committer == nil || *snap.Committer != committer ||
+		!bytes.Equal(snap.Message, wantMessage) || !bytes.Equal(snap.Encoding, wantEncoding) ||
+		!reflect.DeepEqual(snap.Operations, wantOps) ||
+		!reflect.DeepEqual(snap, want.Snapshot()) {
+		t.Fatal("detached merge payload changed")
+	}
+}
