@@ -653,6 +653,101 @@ func TestIncrementalPathIndexOutOfOrderAndReplaySafety(t *testing.T) {
 	if err != nil || wmStaleHead.Fresh || wmStaleHead.KnownHeadRevision != 7 || wmStaleHead.LagRevisions != 4 {
 		t.Fatalf("stale head gossip regressed freshness: %+v err=%v", wmStaleHead, err)
 	}
+
+	// Finding 1 regression: duplicate EventID across buffered pendingByRev MUST fail ErrConflict.
+	tightLimits := DefaultPathIndexLimits()
+	tightLimits.MaxPendingEvents = 1
+	idxProbe, err := NewIncrementalPathIndex(PathIndexConfig{
+		Repository: repo,
+		Auth:       auth,
+		PathAuth:   auth,
+		Limits:     tightLimits,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bufDup := makeSearchTestEvent(repo, 2, cs2, id2, "pub-dup-2", "evt-dup", 20)
+	if res, err := idxProbe.ConsumeEvent(ctx, scope, bufDup); err != nil || res.Outcome != OutcomeBufferedOutOfOrder {
+		t.Fatalf("buffer rev=2 failed: res=%+v err=%v", res, err)
+	}
+	conflictDup1 := makeSearchTestEvent(repo, 1, cs1, id1, "pub-dup-1", "evt-dup", 10)
+	if _, err := idxProbe.ConsumeEvent(ctx, scope, conflictDup1); !errors.Is(err, metadata.ErrConflict) {
+		t.Fatalf("conflicting EventID across pendingByRev accepted: %v", err)
+	}
+	// Exact replay of buffered evt-dup succeeds idempotently without duplicating.
+	if res, err := idxProbe.ConsumeEvent(ctx, scope, bufDup); err != nil || res.Outcome != OutcomeDeduplicated {
+		t.Fatalf("exact buffered EventID replay failed: res=%+v err=%v", res, err)
+	}
+
+	// Finding 2 regression: rejected MaxPendingEvents overflow MUST NOT poison HighestObservedRevision.
+	overflowEvt := makeSearchTestEvent(repo, 9999, cs3, id3, "pub-9999", "evt-9999", 99)
+	if _, err := idxProbe.ConsumeEvent(ctx, scope, overflowEvt); !errors.Is(err, metadata.ErrResourceExhausted) {
+		t.Fatalf("expected ErrResourceExhausted on overflow pending event, got %v", err)
+	}
+	if wmProbe, err := idxProbe.Watermark(ctx, scope); err != nil || wmProbe.HighestObservedRevision != 2 {
+		t.Fatalf("rejected overflow poisoned HighestObservedRevision: %+v err=%v", wmProbe, err)
+	}
+
+	// Finding 3 regression: invalid or mismatched ExpectedPrevChangeset at appliedRevision == 0 fails closed
+	// and never poisons HighestObservedRevision.
+	idxEmpty, err := NewIncrementalPathIndex(PathIndexConfig{
+		Repository: repo,
+		Auth:       auth,
+		PathAuth:   auth,
+		Limits:     DefaultPathIndexLimits(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var zeroCS model.ChangesetID
+	evZeroPrev := ev1
+	evZeroPrev.ExpectedPrevChangeset = &zeroCS
+	if _, err := idxEmpty.ConsumeEvent(ctx, scope, evZeroPrev); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatalf("invalid zero ExpectedPrevChangeset accepted: %v", err)
+	}
+	evMissingPrev := ev1
+	evMissingPrev.ExpectedPrevChangeset = &id3
+	if _, err := idxEmpty.ConsumeEvent(ctx, scope, evMissingPrev); !errors.Is(err, metadata.ErrConflict) {
+		t.Fatalf("ExpectedPrevChangeset ignored at appliedRevision==0: %v", err)
+	}
+	if wmEmpty, err := idxEmpty.Watermark(ctx, scope); err != nil || wmEmpty.HighestObservedRevision != 0 || wmEmpty.AppliedRevision != 0 {
+		t.Fatalf("rejected event poisoned empty index watermark: %+v err=%v", wmEmpty, err)
+	}
+
+	// Rejected conflict after rev=1 MUST NOT poison HighestObservedRevision or Fresh.
+	if _, err := idxEmpty.ConsumeEvent(ctx, scope, ev1); err != nil {
+		t.Fatal(err)
+	}
+	evBadChain := ev2
+	evBadChain.ExpectedPrevChangeset = &id3
+	if _, err := idxEmpty.ConsumeEvent(ctx, scope, evBadChain); !errors.Is(err, metadata.ErrConflict) {
+		t.Fatalf("bad ExpectedPrevChangeset after rev=1 accepted: %v", err)
+	}
+	if wmClean, err := idxEmpty.Watermark(ctx, scope); err != nil || !wmClean.Fresh || wmClean.HighestObservedRevision != 1 || wmClean.LagRevisions != 0 {
+		t.Fatalf("rejected conflict poisoned Fresh/HighestObserved: %+v err=%v", wmClean, err)
+	}
+
+	// Buffered conflicting event purged during drain MUST recompute HighestObservedRevision cleanly.
+	idxPurge, err := NewIncrementalPathIndex(PathIndexConfig{
+		Repository: repo,
+		Auth:       auth,
+		PathAuth:   auth,
+		Limits:     DefaultPathIndexLimits(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev2BadChain := ev2
+	ev2BadChain.ExpectedPrevChangeset = &id3
+	if _, err := idxPurge.ConsumeEvent(ctx, scope, ev2BadChain); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idxPurge.ConsumeEvent(ctx, scope, ev1); !errors.Is(err, metadata.ErrConflict) {
+		t.Fatalf("expected drain conflict on buffered rev=2, got %v", err)
+	}
+	if wmPurged, err := idxPurge.Watermark(ctx, scope); err != nil || !wmPurged.Fresh || wmPurged.AppliedRevision != 1 || wmPurged.HighestObservedRevision != 1 || wmPurged.PendingOutOfOrder != 0 {
+		t.Fatalf("purged drain left poisoned watermark: %+v err=%v", wmPurged, err)
+	}
 }
 
 func TestIncrementalPathIndexOutboxAndStoredTreeIntegration(t *testing.T) {
@@ -714,6 +809,17 @@ func TestIncrementalPathIndexOutboxAndStoredTreeIntegration(t *testing.T) {
 		Entries:   4096,
 		PathBytes: 1 << 20,
 	}
+	pubInvalid := metadata.Publication{Repository: repo, Changeset: id2, ID: "pub-2", Event: ""}
+	if _, err := idx.SeedFromStoredTree(ctx, scope, SeedTreeRequest{
+		Revision:    2,
+		Publication: pubInvalid,
+		Root:        root2,
+		Reader:      treeStore,
+		Budget:      entryBudget,
+	}); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatalf("SeedFromStoredTree accepted invalid publication event: %v", err)
+	}
+
 	pub2 := metadata.Publication{Repository: repo, Changeset: id2, ID: "pub-2", Event: "evt-2"}
 	wmSeed, err := idx.SeedFromStoredTree(ctx, scope, SeedTreeRequest{
 		Revision:        2,
@@ -737,7 +843,8 @@ func TestIncrementalPathIndexOutboxAndStoredTreeIntegration(t *testing.T) {
 		t.Fatalf("stale event resurrected deleted path after seed: ok=%t err=%v", ok, err)
 	}
 
-	// Part 2: Consume revisions 3 & 4 out-of-order through real #39 DurableOutbox + OutboxConsumer.
+	// Part 2: Cross-page & crash recovery with real #39 DurableOutbox:
+	// Out-of-order ev4 in page 1 MUST NOT be acked or checkpointed before ev3 arrives.
 	outboxDir := filepath.Join(t.TempDir(), "outbox")
 	if err := os.MkdirAll(outboxDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -745,44 +852,87 @@ func TestIncrementalPathIndexOutboxAndStoredTreeIntegration(t *testing.T) {
 	if err := os.Chmod(outboxDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	outboxStore, err := metadata.OpenDurableOutbox(outboxDir, metadata.OutboxOptions{
+	outboxOpts := metadata.OutboxOptions{
 		MaxEventsPerPartition:    128,
 		MaxConsumersPerPartition: 16,
 		MaxMetadataBytes:         1024,
 		MaxPartitionBytes:        1 << 20,
 		MaxConcurrentOps:         32,
 		RecoveryBatch:            32,
-	}, testSearchOutboxAuth{})
+	}
+	outboxStore, err := metadata.OpenDurableOutbox(outboxDir, outboxOpts, testSearchOutboxAuth{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = outboxStore.Close() })
 	if _, err := outboxStore.RecoverTemps(ctx); err != nil {
 		t.Fatal(err)
 	}
 	port := newTestSearchOutboxPort()
-	consumer, err := metadata.NewOutboxConsumer(port, outboxStore, "srch-01-consumer")
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	cs3, id3 := makeSearchTestChangeset(t, ctx, repo, []model.ChangesetID{id2}, "rev-3", makeSearchTestOp(t, "live/a.txt", model.SetRegular, &bKeep))
 	cs4, id4 := makeSearchTestChangeset(t, ctx, repo, []model.ChangesetID{id3}, "rev-4", makeSearchTestOp(t, "live/keep.txt", model.Delete, nil))
 	ev3 := makeSearchTestEvent(repo, 3, cs3, id3, "pub-3", "evt-3", 300)
 	ev4 := makeSearchTestEvent(repo, 4, cs4, id4, "pub-4", "evt-4", 400)
 
-	// Intentionally enqueue rev=4 BEFORE rev=3 so DurableOutbox delivers out-of-order first!
+	// Intentionally enqueue rev=4 BEFORE rev=3; page 1 (Limit: 1) delivers ONLY rev=4.
 	port.enqueue(ev4.Publication)
 	port.enqueue(ev3.Publication)
 	resolver := mapOutboxEventResolver{
 		ev3.ID: ev3,
 		ev4.ID: ev4,
 	}
-	summary, err := idx.ConsumeOutboxPage(ctx, scope, consumer, metadata.OutboxQuery{Limit: 10}, resolver)
+	const consumerID = "srch-01-consumer"
+	p1, err := idx.ConsumeOutboxPage(ctx, scope, port, outboxStore, consumerID, metadata.OutboxQuery{Limit: 1}, resolver)
+	if err != nil || p1.BufferedOutOfOrder != 1 || p1.AppliedNow != 0 || p1.Outbox.Processed != 0 || p1.Outbox.Acked != 0 || p1.Watermark.AppliedRevision != 2 || p1.Watermark.Fresh {
+		t.Fatalf("out-of-order page 1 prematurely acked or applied buffered event: %+v err=%v", p1, err)
+	}
+	// Redelivery of buffered ev4 MUST also refuse to ack while AppliedRevision < 4.
+	p1Redeliver, err := idx.ConsumeOutboxPage(ctx, scope, port, outboxStore, consumerID, metadata.OutboxQuery{Limit: 1}, resolver)
+	if err != nil || p1Redeliver.Outbox.Acked != 0 || p1Redeliver.Outbox.Processed != 0 || p1Redeliver.Watermark.AppliedRevision != 2 {
+		t.Fatalf("redelivery of buffered event prematurely acked: %+v err=%v", p1Redeliver, err)
+	}
+	shard4, _ := metadata.OutboxPartition(repo, ev4.ID)
+	if _, cpErr := outboxStore.GetCheckpoint(ctx, scope, consumerID, shard4); !errors.Is(cpErr, metadata.ErrNotFound) {
+		t.Fatalf("buffered ev4 was durably checkpointed prematurely: err=%v", cpErr)
+	}
+	_ = outboxStore.Close()
+
+	// Simulate crash + restart: reopen DurableOutbox & create fresh re-seeded index; ev4 is STILL unacked on port!
+	outboxRecovered, err := metadata.OpenDurableOutbox(outboxDir, outboxOpts, testSearchOutboxAuth{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = outboxRecovered.Close() })
+	if _, err := outboxRecovered.RecoverTemps(ctx); err != nil {
+		t.Fatal(err)
+	}
+	idxRecovered, err := NewIncrementalPathIndex(PathIndexConfig{
+		Repository: repo,
+		Auth:       auth,
+		PathAuth:   auth,
+		Recorder:   rec,
+		Limits:     DefaultPathIndexLimits(),
+		Clock:      func() int64 { return 6000 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idxRecovered.SeedFromStoredTree(ctx, scope, SeedTreeRequest{
+		Revision:        2,
+		Publication:     pub2,
+		Root:            root2,
+		Reader:          treeStore,
+		Budget:          entryBudget,
+		SourceUnixNanos: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := idxRecovered.ConsumeOutboxPage(ctx, scope, port, outboxRecovered, consumerID, metadata.OutboxQuery{Limit: 10}, resolver)
 	if err != nil || summary.Outbox.Processed != 2 || summary.Outbox.Acked != 2 ||
-		summary.BufferedOutOfOrder != 1 || summary.AppliedNow != 1 ||
+		summary.BufferedOutOfOrder != 1 || summary.AppliedNow != 2 || summary.DrainedBuffered != 1 ||
 		summary.Watermark.AppliedRevision != 4 || !summary.Watermark.Fresh {
-		t.Fatalf("OutboxConsumer integration mismatch: %+v err=%v", summary, err)
+		t.Fatalf("recovered OutboxConsumer integration mismatch: %+v err=%v", summary, err)
 	}
 
 	root3, _, err := derived.ApplyStoredTreeChangeset(ctx, scope, root2, treeStore, nil, cs3.Snapshot(), budget)
@@ -793,8 +943,8 @@ func TestIncrementalPathIndexOutboxAndStoredTreeIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := idx.VerifyAgainstStoredTree(ctx, scope, root4, treeStore, entryBudget); err != nil {
-		t.Fatalf("outbox-fed index diverged from #69 tree root4: %v", err)
+	if err := idxRecovered.VerifyAgainstStoredTree(ctx, scope, root4, treeStore, entryBudget); err != nil {
+		t.Fatalf("outbox-fed recovered index diverged from #69 tree root4: %v", err)
 	}
 
 	// Verify Search component telemetry recorded Healthy state.

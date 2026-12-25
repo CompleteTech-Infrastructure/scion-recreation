@@ -386,11 +386,13 @@ type OutboxEventResolver interface {
 	ResolveOutboxEvent(ctx context.Context, scope metadata.Scope, item metadata.OutboxItem) (PathIndexEvent, error)
 }
 
-// OutboxConsumeSummary combines OutboxConsumer page metrics (#39) with
-// incremental path-index application results.
+// OutboxConsumeSummary combines durable outbox consumption metrics (#39) with
+// incremental path-index application results. Buffered out-of-order events are
+// never durably checkpointed or acked until contiguously applied.
 type OutboxConsumeSummary struct {
 	Outbox             metadata.ConsumeResult
 	AppliedNow         int
+	DrainedBuffered    int
 	BufferedOutOfOrder int
 	IndexDeduplicated  int
 	StaleIgnored       int
@@ -487,6 +489,8 @@ type IncrementalPathIndex struct {
 	sortedEntries           []*pathMetaEntry
 	dirty                   bool
 	pendingByRev            map[uint64]pendingPathEvent
+	pendingByEvent          map[metadata.EventID]uint64
+	pendingAckItems         map[uint64]metadata.OutboxItem
 	receiptsByEvent         map[metadata.EventID]pathEventReceipt
 	receiptsByRev           map[uint64]pathEventReceipt
 	seeded                  bool
@@ -525,6 +529,8 @@ func NewIncrementalPathIndex(cfg PathIndexConfig) (*IncrementalPathIndex, error)
 		livePaths:       make(map[string]*pathMetaEntry),
 		tombstones:      make(map[string]pathTombstone),
 		pendingByRev:    make(map[uint64]pendingPathEvent),
+		pendingByEvent:  make(map[metadata.EventID]uint64),
+		pendingAckItems: make(map[uint64]metadata.OutboxItem),
 		receiptsByEvent: make(map[metadata.EventID]pathEventReceipt),
 		receiptsByRev:   make(map[uint64]pathEventReceipt),
 	}, nil
@@ -645,8 +651,7 @@ func (idx *IncrementalPathIndex) SeedFromStoredTree(ctx context.Context, scope m
 	}
 	if req.Revision == 0 || req.SourceUnixNanos < 0 ||
 		req.Publication.Repository != idx.repo ||
-		req.Publication.Changeset.Validate() != nil ||
-		len(req.Publication.ID) == 0 || len(req.Publication.Event) == 0 ||
+		metadata.ValidateOutboxItem(metadata.OutboxItem{ID: req.Publication.Event, Publication: req.Publication}) != nil ||
 		req.Root.Validate() != nil || isSearchNilDep(req.Reader) {
 		err := metadata.ErrInvalidArgument
 		idx.recordTelemetry(observability.Write, err, startNs, false)
@@ -824,14 +829,23 @@ func (idx *IncrementalPathIndex) ConsumeEvent(ctx context.Context, scope metadat
 		idx.recordTelemetry(observability.Write, err, startNs, false)
 		return PathConsumeResult{}, err
 	}
+	if pendRev, ok := idx.pendingByEvent[event.ID]; ok {
+		pending, exists := idx.pendingByRev[pendRev]
+		if exists && pending.receipt == receipt {
+			idx.deduplicatedEvents++
+			wm := idx.watermarkLocked()
+			idx.recordTelemetry(observability.Write, nil, startNs, wm.Fresh)
+			return PathConsumeResult{Outcome: OutcomeDeduplicated, Watermark: wm}, nil
+		}
+		idx.conflictsRejected++
+		err = metadata.ErrConflict
+		idx.recordTelemetry(observability.Write, err, startNs, false)
+		return PathConsumeResult{}, err
+	}
 	if len(idx.receiptsByEvent)+len(idx.pendingByRev) >= idx.limits.MaxEventReceipts {
 		err = metadata.ErrResourceExhausted
 		idx.recordTelemetry(observability.Write, err, startNs, false)
 		return PathConsumeResult{}, err
-	}
-
-	if event.Revision > idx.highestObservedRevision {
-		idx.highestObservedRevision = event.Revision
 	}
 
 	// Historical revision <= AppliedRevision (e.g. strictly older than baseline
@@ -840,6 +854,9 @@ func (idx *IncrementalPathIndex) ConsumeEvent(ctx context.Context, scope metadat
 	if event.Revision <= idx.appliedRevision {
 		idx.receiptsByEvent[receipt.eventID] = receipt
 		idx.receiptsByRev[receipt.revision] = receipt
+		if event.Revision > idx.highestObservedRevision {
+			idx.highestObservedRevision = event.Revision
+		}
 		idx.staleIgnoredEvents++
 		wm := idx.watermarkLocked()
 		idx.recordTelemetry(observability.Write, nil, startNs, wm.Fresh)
@@ -862,6 +879,10 @@ func (idx *IncrementalPathIndex) ConsumeEvent(ctx context.Context, scope metadat
 			snapshot: snap,
 			receipt:  receipt,
 		}
+		idx.pendingByEvent[event.ID] = event.Revision
+		if event.Revision > idx.highestObservedRevision {
+			idx.highestObservedRevision = event.Revision
+		}
 		wm := idx.watermarkLocked()
 		idx.recordTelemetry(observability.Write, nil, startNs, wm.Fresh)
 		return PathConsumeResult{Outcome: OutcomeBufferedOutOfOrder, Watermark: wm}, nil
@@ -882,12 +903,16 @@ func (idx *IncrementalPathIndex) ConsumeEvent(ctx context.Context, scope metadat
 		if err := idx.applySnapshotLocked(queued.event, queued.snapshot, queued.receipt); err != nil {
 			if errors.Is(err, metadata.ErrConflict) {
 				delete(idx.pendingByRev, nextRev)
+				delete(idx.pendingByEvent, queued.event.ID)
+				delete(idx.pendingAckItems, nextRev)
+				idx.recomputeHighestObservedLocked()
 			}
 			wm := idx.watermarkLocked()
 			idx.recordTelemetry(observability.Write, err, startNs, wm.Fresh)
 			return PathConsumeResult{Outcome: OutcomeApplied, DrainedCount: drained, Watermark: wm}, err
 		}
 		delete(idx.pendingByRev, nextRev)
+		delete(idx.pendingByEvent, queued.event.ID)
 		drained++
 	}
 
@@ -911,6 +936,9 @@ func (idx *IncrementalPathIndex) validateEventInput(ctx context.Context, event P
 	if event.ParentRevision != 0 && event.ParentRevision != event.Revision-1 {
 		return metadata.ErrInvalidArgument
 	}
+	if event.ExpectedPrevChangeset != nil && event.ExpectedPrevChangeset.Validate() != nil {
+		return metadata.ErrInvalidArgument
+	}
 	if err := event.Changeset.Validate(); err != nil {
 		return metadata.ErrInvalidArgument
 	}
@@ -920,8 +948,26 @@ func (idx *IncrementalPathIndex) validateEventInput(ctx context.Context, event P
 	return ctx.Err()
 }
 
+func (idx *IncrementalPathIndex) recomputeHighestObservedLocked() {
+	highest := idx.appliedRevision
+	for rev := range idx.pendingByRev {
+		if rev > highest {
+			highest = rev
+		}
+	}
+	idx.highestObservedRevision = highest
+}
+
 func (idx *IncrementalPathIndex) applySnapshotLocked(event PathIndexEvent, snap model.ChangesetInput, receipt pathEventReceipt) error {
-	if event.ExpectedPrevChangeset != nil && idx.appliedRevision > 0 && *event.ExpectedPrevChangeset != idx.appliedChangeset {
+	if prev, ok := idx.receiptsByEvent[receipt.eventID]; ok && prev != receipt {
+		idx.conflictsRejected++
+		return metadata.ErrConflict
+	}
+	if prevRev, ok := idx.receiptsByRev[receipt.revision]; ok && prevRev != receipt {
+		idx.conflictsRejected++
+		return metadata.ErrConflict
+	}
+	if event.ExpectedPrevChangeset != nil && (idx.appliedRevision == 0 || *event.ExpectedPrevChangeset != idx.appliedChangeset) {
 		idx.conflictsRejected++
 		return metadata.ErrConflict
 	}
@@ -1008,6 +1054,9 @@ func (idx *IncrementalPathIndex) applySnapshotLocked(event PathIndexEvent, snap 
 
 	idx.dirty = true
 	idx.appliedRevision = event.Revision
+	if event.Revision > idx.highestObservedRevision {
+		idx.highestObservedRevision = event.Revision
+	}
 	idx.appliedChangeset = event.Publication.Changeset
 	idx.appliedPubID = event.Publication.ID
 	idx.appliedEventID = event.ID
@@ -1069,55 +1118,235 @@ func (idx *IncrementalPathIndex) ConsumeBatch(ctx context.Context, scope metadat
 	return out, nil
 }
 
-// ConsumeOutboxPage consumes one bounded page from DurableOutbox via
-// metadata.OutboxConsumer (#39), deduplicating at both the durable outbox
-// checkpoint and the incremental path index.
+// ConsumeOutboxPage fetches one bounded outbox page from port, resolves and
+// ingests events into the incremental index, and only checkpoints/acks events
+// in outbox (#39) and port once they are contiguously applied (never acking
+// unapplied volatile-buffered events across crash or page boundaries).
 func (idx *IncrementalPathIndex) ConsumeOutboxPage(
 	ctx context.Context,
 	scope metadata.Scope,
-	consumer *metadata.OutboxConsumer,
+	port metadata.Port,
+	outbox *metadata.DurableOutbox,
+	consumerID string,
 	query metadata.OutboxQuery,
 	resolver OutboxEventResolver,
 ) (OutboxConsumeSummary, error) {
 	var summary OutboxConsumeSummary
-	if idx == nil || consumer == nil || isSearchNilDep(resolver) {
+	if idx == nil || isSearchNilDep(port) || outbox == nil || isSearchNilDep(resolver) {
 		return summary, metadata.ErrFailedPrecondition
 	}
+	startNs := idx.clock()
 	if err := idx.authorizeOp(ctx, scope, PathIndexOpIngest); err != nil {
+		idx.recordTelemetry(observability.Write, err, startNs, false)
 		return summary, err
 	}
-	outboxRes, err := consumer.ConsumePage(ctx, scope, query, func(hctx context.Context, item metadata.OutboxItem) ([]byte, error) {
-		ev, resErr := resolver.ResolveOutboxEvent(hctx, scope, item)
+	if consumerID == "" || len(consumerID) > metadata.MaxOutboxConsumerIDBytes || len(query.Cursor) > metadata.MaxOutboxCursorBytes {
+		err := metadata.ErrInvalidArgument
+		idx.recordTelemetry(observability.Write, err, startNs, false)
+		return summary, err
+	}
+	if err := query.Validate(); err != nil {
+		idx.recordTelemetry(observability.Write, err, startNs, false)
+		return summary, err
+	}
+
+	page, err := port.ListOutbox(ctx, scope, query)
+	if err != nil {
+		idx.recordTelemetry(observability.Write, err, startNs, false)
+		return summary, err
+	}
+	if len(page.Items) > int(query.Limit) || len(page.NextCursor) > metadata.MaxOutboxCursorBytes {
+		err = metadata.ErrCorruptData
+		idx.recordTelemetry(observability.Write, err, startNs, false)
+		return summary, err
+	}
+	for _, item := range page.Items {
+		if metadata.ValidateOutboxItem(item) != nil || item.Publication.Repository != scope.Repository {
+			err = metadata.ErrCorruptData
+			idx.recordTelemetry(observability.Write, err, startNs, false)
+			return summary, err
+		}
+	}
+	summary.Outbox.Listed = len(page.Items)
+	summary.Outbox.NextCursor = strings.Clone(page.NextCursor)
+
+	ackApplied := func(rev uint64, item metadata.OutboxItem, outcome PathConsumeOutcome) error {
+		shard, err := metadata.OutboxPartition(scope.Repository, item.ID)
+		if err != nil {
+			return err
+		}
+		alreadyAcked := false
+		cp, cpErr := outbox.GetCheckpoint(ctx, scope, consumerID, shard)
+		if cpErr != nil && !errors.Is(cpErr, metadata.ErrNotFound) {
+			return cpErr
+		}
+		if cpErr == nil {
+			for _, e := range cp.Entries {
+				if e.Event == item.ID {
+					if e.Changeset != item.Publication.Changeset || e.PublicationID != item.Publication.ID {
+						return metadata.ErrConflict
+					}
+					alreadyAcked = e.PortAcked
+					break
+				}
+			}
+		}
+		if !alreadyAcked {
+			meta := fmt.Appendf(nil, "rev=%d;outcome=%d", rev, outcome)
+			if err := outbox.PersistAndCheckpoint(ctx, scope,
+				[]metadata.OutboxEventInput{{Publication: item.Publication}},
+				&metadata.CheckpointUpdate{
+					ConsumerID: consumerID,
+					Partition:  shard,
+					Processed: []metadata.CheckpointEntry{{
+						Event:         item.ID,
+						Changeset:     item.Publication.Changeset,
+						PublicationID: item.Publication.ID,
+						PortAcked:     false,
+						Metadata:      meta,
+					}},
+					AckEvents: false,
+				},
+			); err != nil {
+				return err
+			}
+			summary.Outbox.Processed++
+		} else {
+			summary.Outbox.Deduplicated++
+		}
+		if err := port.AckOutbox(ctx, scope, item.ID); err != nil {
+			return err
+		}
+		if !alreadyAcked {
+			if _, err := outbox.CommitCheckpoint(ctx, scope, metadata.CheckpointUpdate{
+				ConsumerID: consumerID,
+				Partition:  shard,
+				Processed: []metadata.CheckpointEntry{{
+					Event:         item.ID,
+					Changeset:     item.Publication.Changeset,
+					PublicationID: item.Publication.ID,
+					PortAcked:     true,
+				}},
+				AckEvents: true,
+			}); err != nil {
+				return err
+			}
+		}
+		summary.Outbox.Acked++
+		return nil
+	}
+
+	drainBufferedAcks := func(appliedRev uint64) error {
+		type bufferedEntry struct {
+			rev  uint64
+			item metadata.OutboxItem
+		}
+		idx.mu.RLock()
+		var ready []bufferedEntry
+		for r, it := range idx.pendingAckItems {
+			if r <= appliedRev {
+				ready = append(ready, bufferedEntry{rev: r, item: it})
+			}
+		}
+		idx.mu.RUnlock()
+		slices.SortFunc(ready, func(a, b bufferedEntry) int {
+			return cmp.Compare(a.rev, b.rev)
+		})
+		for _, entry := range ready {
+			if err := ackApplied(entry.rev, entry.item, OutcomeApplied); err != nil {
+				return err
+			}
+			idx.mu.Lock()
+			delete(idx.pendingAckItems, entry.rev)
+			idx.mu.Unlock()
+		}
+		return nil
+	}
+
+	for _, item := range page.Items {
+		if err := ctx.Err(); err != nil {
+			idx.mu.RLock()
+			summary.Watermark = idx.watermarkLocked()
+			idx.mu.RUnlock()
+			return summary, err
+		}
+		ev, resErr := resolver.ResolveOutboxEvent(ctx, scope, item)
 		if resErr != nil {
-			return nil, resErr
+			idx.mu.RLock()
+			summary.Watermark = idx.watermarkLocked()
+			idx.mu.RUnlock()
+			idx.recordTelemetry(observability.Write, resErr, startNs, false)
+			return summary, resErr
 		}
 		if ev.ID != item.ID || ev.Publication != item.Publication {
-			return nil, metadata.ErrConflict
+			idx.mu.RLock()
+			summary.Watermark = idx.watermarkLocked()
+			idx.mu.RUnlock()
+			idx.recordTelemetry(observability.Write, metadata.ErrConflict, startNs, false)
+			return summary, metadata.ErrConflict
 		}
-		consRes, resErr := idx.ConsumeEvent(hctx, scope, ev)
-		if resErr != nil {
-			return nil, resErr
+		consRes, consErr := idx.ConsumeEvent(ctx, scope, ev)
+		if consErr != nil {
+			idx.mu.RLock()
+			summary.Watermark = idx.watermarkLocked()
+			idx.mu.RUnlock()
+			return summary, consErr
 		}
 		switch consRes.Outcome {
-		case OutcomeApplied:
-			summary.AppliedNow++
 		case OutcomeBufferedOutOfOrder:
+			idx.mu.Lock()
+			idx.pendingAckItems[ev.Revision] = item
+			idx.mu.Unlock()
 			summary.BufferedOutOfOrder++
+		case OutcomeApplied:
+			summary.AppliedNow += 1 + consRes.DrainedCount
+			summary.DrainedBuffered += consRes.DrainedCount
+			if err := ackApplied(ev.Revision, item, OutcomeApplied); err != nil {
+				idx.mu.RLock()
+				summary.Watermark = idx.watermarkLocked()
+				idx.mu.RUnlock()
+				return summary, err
+			}
+			if err := drainBufferedAcks(consRes.Watermark.AppliedRevision); err != nil {
+				idx.mu.RLock()
+				summary.Watermark = idx.watermarkLocked()
+				idx.mu.RUnlock()
+				return summary, err
+			}
 		case OutcomeDeduplicated:
+			if ev.Revision > consRes.Watermark.AppliedRevision {
+				idx.mu.Lock()
+				idx.pendingAckItems[ev.Revision] = item
+				idx.mu.Unlock()
+				summary.BufferedOutOfOrder++
+				continue
+			}
 			summary.IndexDeduplicated++
+			if err := ackApplied(ev.Revision, item, OutcomeDeduplicated); err != nil {
+				idx.mu.RLock()
+				summary.Watermark = idx.watermarkLocked()
+				idx.mu.RUnlock()
+				return summary, err
+			}
 		case OutcomeStaleIgnored:
 			summary.StaleIgnored++
+			if err := ackApplied(ev.Revision, item, OutcomeStaleIgnored); err != nil {
+				idx.mu.RLock()
+				summary.Watermark = idx.watermarkLocked()
+				idx.mu.RUnlock()
+				return summary, err
+			}
 		}
-		return fmt.Appendf(nil, "rev=%d;outcome=%d", ev.Revision, consRes.Outcome), nil
-	})
-	summary.Outbox = outboxRes
+	}
+
 	idx.mu.RLock()
 	summary.Watermark = idx.watermarkLocked()
 	idx.mu.RUnlock()
-	if err != nil {
-		idx.recordTelemetry(observability.Write, err, idx.clock(), summary.Watermark.Fresh)
+	if err := drainBufferedAcks(summary.Watermark.AppliedRevision); err != nil {
+		idx.recordTelemetry(observability.Write, err, startNs, false)
+		return summary, err
 	}
-	return summary, err
+	return summary, nil
 }
 
 // ReportKnownHead monotonically updates the highest known upstream revision
