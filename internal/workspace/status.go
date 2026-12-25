@@ -42,6 +42,14 @@ type CanonicalStatusUsage struct {
 	Snapshot derived.TreeGraphUsage
 }
 
+// CanonicalLocalDiffBudget configures canonical replay, base enumeration,
+// snapshot comparison, and cumulative local text diff bounds.
+type CanonicalLocalDiffBudget struct {
+	Replay   derived.TreeReplayBudget
+	Snapshot derived.TreeEntriesBudget
+	Compare  LocalDiffBudget
+}
+
 // CompareCanonicalStatus derives binding.Base from the complete supplied
 // topologically ordered canonical DAG and verified blobs before comparing
 // observed workspace bytes. Every source, including unrelated/later sources and
@@ -54,6 +62,54 @@ type CanonicalStatusUsage struct {
 // All outputs/errors/usage are private. Inputs must remain stable. A failure in
 // any phase returns nil deltas; usage is attempted work, not verified freshness.
 func CompareCanonicalStatus(ctx context.Context, repository [16]byte, binding Manifest, sources []derived.TreeSourceFrame, blobs map[model.BlobID][]byte, observed []ObservedFile, budget CanonicalStatusBudget) ([]query.FileDelta, CanonicalStatusUsage, error) {
+	return replayAndCompareCanonical(ctx, repository, binding, sources, blobs, observed, budget)
+}
+
+// CompareCanonicalStatusAndDiff replays the canonical DAG to verify binding.Base,
+// decodes only the required base blob frames from blobs within budget, and
+// returns exact deltas, rename candidates, and bounded local diffs.
+func CompareCanonicalStatusAndDiff(ctx context.Context, repository [16]byte, binding Manifest, sources []derived.TreeSourceFrame, blobs map[model.BlobID][]byte, observed []ObservedFile, budget CanonicalLocalDiffBudget) (StatusReport, CanonicalStatusUsage, error) {
+	var zero StatusReport
+	var used CanonicalStatusUsage
+	if ctx == nil {
+		return zero, used, ErrStatusInput
+	}
+	if _, err := query.DiffText(ctx, nil, nil, budget.Compare.Text); err != nil {
+		return zero, used, err
+	}
+	deltas, used, err := replayAndCompareCanonical(ctx, repository, binding, sources, blobs, observed, CanonicalStatusBudget{
+		Replay:   budget.Replay,
+		Snapshot: budget.Snapshot,
+		Compare:  budget.Compare.Status,
+	})
+	if err != nil {
+		return zero, used, err
+	}
+	report, err := buildStatusReport(ctx, binding, deltas, observed, budget.Compare.Text, func(id model.BlobID, extraBytes, remainingInput uint64) ([]byte, error) {
+		if extraBytes > remainingInput {
+			return nil, query.ErrDiffLimit
+		}
+		frame, ok := blobs[id]
+		if !ok {
+			return nil, storage.ErrNotFound
+		}
+		allowed := remainingInput - extraBytes
+		if uint64(len(frame)) >= 22 && uint64(len(frame)-22) > allowed {
+			return nil, query.ErrDiffLimit
+		}
+		var buf bytes.Buffer
+		if _, err := model.DecodeBlob(ctx, bytes.NewReader(frame), id, &buf, allowed); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	})
+	if err != nil {
+		return zero, used, err
+	}
+	return report, used, nil
+}
+
+func replayAndCompareCanonical(ctx context.Context, repository [16]byte, binding Manifest, sources []derived.TreeSourceFrame, blobs map[model.BlobID][]byte, observed []ObservedFile, budget CanonicalStatusBudget) ([]query.FileDelta, CanonicalStatusUsage, error) {
 	var used CanonicalStatusUsage
 	bad := func(err error) ([]query.FileDelta, CanonicalStatusUsage, error) { return nil, used, err }
 	// Validate comparison/selection admission before expensive canonical work.
@@ -348,6 +404,27 @@ func CompareStatusAndDiff(ctx context.Context, binding Manifest, baseSource mode
 	if err != nil {
 		return zero, err
 	}
+	return buildStatusReport(ctx, binding, deltas, observed, budget.Text, func(id model.BlobID, extraBytes, remainingInput uint64) ([]byte, error) {
+		b, ok := basePayloads[id]
+		if !ok {
+			return nil, storage.ErrNotFound
+		}
+		if uint64(len(b)) > remainingInput || extraBytes > remainingInput-uint64(len(b)) {
+			return nil, query.ErrDiffLimit
+		}
+		gotID, err := model.HashBlob(ctx, uint64(len(b)), bytes.NewReader(b))
+		if err != nil {
+			return nil, err
+		}
+		if gotID != id {
+			return nil, ErrStatusInput
+		}
+		return b, nil
+	})
+}
+
+func buildStatusReport(ctx context.Context, binding Manifest, deltas []query.FileDelta, observed []ObservedFile, textBudget query.TextDiffBudget, loadBase func(id model.BlobID, extraBytes, remainingInput uint64) ([]byte, error)) (StatusReport, error) {
+	var zero StatusReport
 	renames, err := InferRenameCandidates(ctx, deltas)
 	if err != nil {
 		return zero, err
@@ -365,7 +442,7 @@ func CompareStatusAndDiff(ctx context.Context, binding Manifest, baseSource mode
 			obsPayloads[row.Path] = row.Payload
 		}
 	}
-	remaining := budget.Text
+	remaining := textBudget
 	verifiedBase := make(map[model.BlobID][]byte)
 	lookupBasePayload := func(id model.BlobID, extraBytes uint64) ([]byte, error) {
 		if b, ok := verifiedBase[id]; ok {
@@ -374,19 +451,9 @@ func CompareStatusAndDiff(ctx context.Context, binding Manifest, baseSource mode
 			}
 			return b, nil
 		}
-		b, ok := basePayloads[id]
-		if !ok {
-			return nil, storage.ErrNotFound
-		}
-		if uint64(len(b)) > remaining.InputBytes || extraBytes > remaining.InputBytes-uint64(len(b)) {
-			return nil, query.ErrDiffLimit
-		}
-		gotID, err := model.HashBlob(ctx, uint64(len(b)), bytes.NewReader(b))
+		b, err := loadBase(id, extraBytes, remaining.InputBytes)
 		if err != nil {
 			return nil, err
-		}
-		if gotID != id {
-			return nil, ErrStatusInput
 		}
 		verifiedBase[id] = b
 		return b, nil
@@ -568,6 +635,7 @@ func ReadObservedFiles(ctx context.Context, root string, binding Manifest, entri
 
 	var usedEntries, usedPathBytes, usedPayload uint64
 	var out []ObservedFile
+	seen := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -575,6 +643,10 @@ func ReadObservedFiles(ctx context.Context, root string, binding Manifest, entri
 		if entry.Path.Validate() != nil {
 			return nil, ErrStatusInput
 		}
+		if _, dup := seen[string(entry.Path.Bytes())]; dup {
+			return nil, ErrStatusInput
+		}
+		seen[string(entry.Path.Bytes())] = struct{}{}
 		usedEntries++
 		if usedEntries > budget.Entries {
 			return nil, ErrStatusLimit

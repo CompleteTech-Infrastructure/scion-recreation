@@ -793,4 +793,198 @@ func TestReadObservedFilesNoFollowMissingAndBounds(t *testing.T) {
 	if _, err := readlinkRootBounded(dirRoot, "not-a-link", 1024); !errors.Is(err, ErrStatusInput) {
 		t.Fatalf("readlink on non-symlink err=%v, want ErrStatusInput", err)
 	}
+
+	// 6. Symlink workspace root itself is rejected; duplicate WatchEntry paths are rejected;
+	// symlink target exceeding PayloadBytes returns ErrStatusLimit.
+	symRoot := filepath.Join(t.TempDir(), "root-link")
+	if err := os.Symlink(rootBounds, symRoot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadObservedFiles(ctx, symRoot, binding, entries[:1], statusBudget()); !errors.Is(err, ErrStatusInput) {
+		t.Fatalf("symlink root err=%v, want ErrStatusInput", err)
+	}
+	if _, err := ReadObservedFiles(ctx, rootBounds, binding, []WatchEntry{entries[0], entries[0]}, statusBudget()); !errors.Is(err, ErrStatusInput) {
+		t.Fatalf("duplicate WatchEntry err=%v, want ErrStatusInput", err)
+	}
+	if err := os.Symlink("long-target-name", filepath.Join(rootBounds, "project", "big-link")); err != nil {
+		t.Fatal(err)
+	}
+	tightLinkPayload := StatusBudget{Entries: 8, PathBytes: 1024, PayloadBytes: 4, Changes: 8}
+	if _, err := ReadObservedFiles(ctx, rootBounds, binding, []WatchEntry{{Path: testPath(t, []byte("project/big-link"))}}, tightLinkPayload); !errors.Is(err, ErrStatusLimit) {
+		t.Fatalf("oversized symlink payload err=%v, want ErrStatusLimit", err)
+	}
+}
+
+func TestCanonicalStatusAndDiffComplete(t *testing.T) {
+	ctx := context.Background()
+	repo := [16]byte{11}
+	encodeBlob := func(raw []byte) (model.BlobID, []byte) {
+		id, err := model.HashBlob(ctx, uint64(len(raw)), bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if err := model.EncodeBlob(ctx, &buf, uint64(len(raw)), bytes.NewReader(raw)); err != nil {
+			t.Fatal(err)
+		}
+		return id, buf.Bytes()
+	}
+	makeSource := func(input model.ChangesetInput) derived.TreeSourceFrame {
+		v, err := model.NewChangeset(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := model.HashChangeset(ctx, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var frame bytes.Buffer
+		if err := model.EncodeChangeset(ctx, &frame, v); err != nil {
+			t.Fatal(err)
+		}
+		return derived.TreeSourceFrame{ID: id, Frame: frame.Bytes()}
+	}
+
+	baseFiles := []ObservedFile{
+		statusFile(t, "outside/skip.txt", model.SetRegular, []byte("outside\n")),
+		statusFile(t, "project/bin.dat", model.SetRegular, []byte{0x00, 0x10}),
+		statusFile(t, "project/del.txt", model.SetRegular, []byte("gone\n")),
+		statusFile(t, "project/edit.txt", model.SetRegular, []byte("a\nb\n")),
+		statusFile(t, "project/mode.sh", model.SetRegular, []byte("echo 1\n")),
+		statusFile(t, "project/move-src.txt", model.SetRegular, []byte("same-rename-body\n")),
+	}
+	rows := statusBase(t, baseFiles)
+	blobs := make(map[model.BlobID][]byte, len(baseFiles))
+	for _, bf := range baseFiles {
+		id, frame := encodeBlob(bf.Payload)
+		blobs[id] = frame
+	}
+	root := makeSource(model.ChangesetInput{RepoID: repo, Operations: rows[:3]})
+	head := makeSource(model.ChangesetInput{RepoID: repo, Parents: []model.ChangesetID{root.ID}, Operations: rows[3:]})
+	sources := []derived.TreeSourceFrame{root, head}
+
+	graph := derived.TreeGraphBudget{Visits: 4096, PageBytes: 4096 * derived.MaxTreePageBytes, ContextBytes: 64 << 20}
+	objects := derived.TreeObjectGraphBudget{Graph: graph, BlobBytes: 1 << 20}
+	step := derived.TreeCheckedWriteBudget{Parent: objects, Candidate: objects, Rewrite: derived.TreeChangesetBudget{Rewrite: derived.TreeRewriteBudget{Pages: 4096, ReadBytes: 4096 * derived.MaxTreePageBytes, WriteBytes: 4096 * derived.MaxTreePageBytes}, Operations: 4096, InputBytes: model.MaxChangesetPayload}}
+	budget := CanonicalLocalDiffBudget{
+		Replay:   derived.TreeReplayBudget{Sources: 4, SourceBytes: model.MaxChangesetPayload + 88, Pages: 4096, PageBytes: 4096 * derived.MaxTreePageBytes, Step: step},
+		Snapshot: derived.TreeEntriesBudget{Graph: graph, Entries: 16, PathBytes: 1024},
+		Compare:  localDiffBudget(),
+	}
+	binding := Manifest{Base: head.ID, SparseVersion: 1, Sparse: []model.Path{testPath(t, []byte("project"))}, State: Uncertain}
+	observed := []ObservedFile{
+		statusFile(t, "outside/skip.txt", model.SetRegular, []byte("ignored-edit\n")),
+		statusFile(t, "project/bin.dat", model.SetRegular, []byte{0x00, 0x20}),
+		statusFile(t, "project/edit.txt", model.SetRegular, []byte("a\nb2\n")),
+		statusFile(t, "project/mode.sh", model.SetExecutable, []byte("echo 1\n")),
+		statusFile(t, "project/move-dst.txt", model.SetExecutable, []byte("same-rename-body\n")),
+	}
+	report, usage, err := CompareCanonicalStatusAndDiff(ctx, repo, binding, sources, blobs, observed, budget)
+	if err != nil {
+		t.Fatalf("CompareCanonicalStatusAndDiff: %v", err)
+	}
+	if usage.Replay.Sources != 2 || usage.Snapshot.Visits == 0 || len(report.Renames) != 1 || string(report.Renames[0].From.Bytes()) != "project/move-src.txt" || !report.Renames[0].ModeChanged {
+		t.Fatalf("unexpected canonical report=%+v usage=%+v", report, usage)
+	}
+	byPath := make(map[string]LocalFileDiff, len(report.LocalDiffs))
+	for _, ld := range report.LocalDiffs {
+		byPath[string(ld.Delta.Path.Bytes())] = ld
+	}
+	if !byPath["project/bin.dat"].Binary || !byPath["project/mode.sh"].ModeChanged || byPath["project/mode.sh"].ContentChanged || byPath["project/edit.txt"].Text == nil || byPath["project/del.txt"].Text == nil || byPath["project/move-dst.txt"].RenameFrom == nil {
+		t.Fatalf("missing canonical local diff details: %+v", byPath)
+	}
+
+	// Upfront text budget rejection must happen before replay work.
+	badText := budget
+	badText.Compare.Text.InputBytes = 0
+	if _, u, err := CompareCanonicalStatusAndDiff(ctx, repo, binding, sources, blobs, observed, badText); !errors.Is(err, query.ErrDiffLimit) || u.Replay.Sources != 0 {
+		t.Fatalf("expected early ErrDiffLimit with zero replay usage, got u=%+v err=%v", u, err)
+	}
+
+	// Missing and corrupt canonical base blob frames fail closed.
+	delID, _ := rows[2].Target()
+	missingBlobs := make(map[model.BlobID][]byte, len(blobs))
+	for k, v := range blobs {
+		if k != delID {
+			missingBlobs[k] = v
+		}
+	}
+	if _, _, err := CompareCanonicalStatusAndDiff(ctx, repo, binding, sources, missingBlobs, observed, budget); err == nil {
+		t.Fatalf("expected error on missing canonical base blob")
+	}
+	corruptBlobs := make(map[model.BlobID][]byte, len(blobs))
+	for k, v := range blobs {
+		corruptBlobs[k] = append([]byte(nil), v...)
+	}
+	corruptBlobs[delID][len(corruptBlobs[delID])-1] ^= 0xff
+	if _, _, err := CompareCanonicalStatusAndDiff(ctx, repo, binding, sources, corruptBlobs, observed, budget); err == nil {
+		t.Fatalf("expected error on corrupt canonical base blob frame")
+	}
+
+	// Exhausting InputBytes on a canonical base blob rejects with ErrDiffLimit after replay.
+	tightIn := budget
+	tightIn.Compare.Text.InputBytes = 1
+	if _, u, err := CompareCanonicalStatusAndDiff(ctx, repo, binding, sources, blobs, observed, tightIn); !errors.Is(err, query.ErrDiffLimit) || u.Replay.Sources != 2 {
+		t.Fatalf("expected ErrDiffLimit after replay, got u=%+v err=%v", u, err)
+	}
+}
+
+func TestStatusIgnoredEventsBinaryAndModeOnlyEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	source := testChangeset(t, "ignored-binary-mode-edges")
+	binding := Manifest{
+		Base:          source,
+		SparseVersion: 1,
+		Sparse:        []model.Path{testPath(t, []byte("project"))},
+		State:         Clean, // Stale Clean / missed watcher event must never suppress disk comparison.
+		DirtyPaths: []model.Path{
+			testPath(t, []byte("outside/ignored")),
+			testPath(t, []byte("project/reverted.txt")),
+		},
+	}
+	baseFiles := []ObservedFile{
+		statusFile(t, "outside/ignored", model.SetRegular, []byte("base-out\n")),
+		statusFile(t, "project/bin-mode.dat", model.SetRegular, []byte{0x00, 0xaa, 0xbb}),
+		statusFile(t, "project/empty-mode.sh", model.SetRegular, nil),
+		statusFile(t, "project/reg-to-sym", model.SetRegular, []byte("same-target")),
+		statusFile(t, "project/reverted.txt", model.SetRegular, []byte("unchanged\n")),
+		statusFile(t, "project/unnotified.txt", model.SetRegular, []byte("before\n")),
+	}
+	observed := []ObservedFile{
+		statusFile(t, "outside/ignored", model.SetRegular, []byte("edited-out\n")),
+		statusFile(t, "project/bin-mode.dat", model.SetExecutable, []byte{0x00, 0xaa, 0xbb}),
+		statusFile(t, "project/empty-mode.sh", model.SetExecutable, nil),
+		statusFile(t, "project/reg-to-sym", model.SetSymlink, []byte("same-target")),
+		statusFile(t, "project/reverted.txt", model.SetRegular, []byte("unchanged\n")),
+		statusFile(t, "project/unnotified.txt", model.SetRegular, []byte("after\n")),
+	}
+	report, err := CompareStatusAndDiff(ctx, binding, source, statusBase(t, baseFiles), statusPayloads(t, baseFiles), observed, localDiffBudget())
+	if err != nil {
+		t.Fatalf("CompareStatusAndDiff: %v", err)
+	}
+	if len(report.Deltas) != 4 || len(report.LocalDiffs) != 4 {
+		t.Fatalf("unexpected delta/diff counts: %+v", report)
+	}
+	byPath := make(map[string]LocalFileDiff, len(report.LocalDiffs))
+	for _, ld := range report.LocalDiffs {
+		byPath[string(ld.Delta.Path.Bytes())] = ld
+	}
+	if _, ok := byPath["outside/ignored"]; ok {
+		t.Fatalf("unselected path leaked")
+	}
+	if _, ok := byPath["project/reverted.txt"]; ok {
+		t.Fatalf("false dirty hint emitted spurious diff for unchanged file")
+	}
+	if d := byPath["project/bin-mode.dat"]; !d.Binary || !d.ModeChanged || d.ContentChanged || d.Text != nil {
+		t.Fatalf("binary mode-only=%+v", d)
+	}
+	if d := byPath["project/empty-mode.sh"]; d.Binary || !d.ModeChanged || d.ContentChanged || d.Text != nil {
+		t.Fatalf("empty mode-only=%+v", d)
+	}
+	if d := byPath["project/reg-to-sym"]; !d.Binary || !d.ModeChanged || d.ContentChanged || d.Text != nil {
+		t.Fatalf("reg-to-sym same-bytes=%+v", d)
+	}
+	if d := byPath["project/unnotified.txt"]; d.Binary || d.ModeChanged || !d.ContentChanged || d.Text == nil {
+		t.Fatalf("unnotified edit under Clean state=%+v", d)
+	}
 }
