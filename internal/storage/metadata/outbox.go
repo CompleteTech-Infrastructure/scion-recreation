@@ -224,6 +224,9 @@ func openDurableOutbox(path string, opts OutboxOptions, auth OutboxAuthority, op
 	if err != nil {
 		return nil, outboxStorageError(err)
 	}
+	if err = syscall.Flock(int(s.dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return nil, errors.Join(ErrUnavailable, err)
+	}
 	s.root, err = os.OpenRoot(path)
 	if err != nil {
 		return nil, outboxStorageError(err)
@@ -599,6 +602,8 @@ func decodePartitionState(data []byte, repo [16]byte, shard uint8, opts OutboxOp
 		events:      make([]storedEvent, 0, evCount),
 		checkpoints: make([]storedCheckpoint, 0, cpCount),
 	}
+	eventsByID := make(map[EventID]storedEvent, evCount)
+	pubIDs := make(map[PublicationID]struct{}, evCount)
 	for i := uint32(0); i < evCount; i++ {
 		if len(b) < 32 {
 			return nil, ErrCorruptData
@@ -623,6 +628,10 @@ func decodePartitionState(data []byte, repo [16]byte, shard uint8, opts OutboxOp
 			return nil, ErrCorruptData
 		}
 		ev.pubID = PublicationID(rawPub)
+		if _, dupPub := pubIDs[ev.pubID]; dupPub {
+			return nil, ErrCorruptData
+		}
+		pubIDs[ev.pubID] = struct{}{}
 		if ev.metadata, err = readBytes32(opts.MaxMetadataBytes); err != nil {
 			return nil, err
 		}
@@ -632,6 +641,7 @@ func decodePartitionState(data []byte, repo [16]byte, shard uint8, opts OutboxOp
 		if i > 0 && compareStoredEvent(st.events[i-1], ev) >= 0 {
 			return nil, ErrCorruptData
 		}
+		eventsByID[ev.event] = ev
 		st.events = append(st.events, ev)
 	}
 
@@ -696,6 +706,9 @@ func decodePartitionState(data []byte, repo [16]byte, shard uint8, opts OutboxOp
 				pubID:     PublicationID(rawPub),
 				portAcked: portAcked,
 				metadata:  emeta,
+			}
+			if ev, exists := eventsByID[entry.event]; exists && (ev.changeset != entry.changeset || ev.pubID != entry.pubID) {
+				return nil, ErrCorruptData
 			}
 			if j > 0 && cmp.Compare(cp.entries[j-1].event, entry.event) >= 0 {
 				return nil, ErrCorruptData
@@ -1054,15 +1067,14 @@ func applyCheckpointLocked(st *partitionState, scope Scope, update CheckpointUpd
 		if shard != update.Partition {
 			return -1, ErrInvalidArgument
 		}
-		if update.AckEvents {
-			evIdx, found := findEventByID(st, route, entry.Event)
-			if !found {
-				return -1, ErrNotFound
-			}
+		evIdx, found := findEventByID(st, route, entry.Event)
+		if found {
 			ev := st.events[evIdx]
 			if ev.changeset != entry.Changeset || ev.pubID != entry.PublicationID {
 				return -1, ErrConflict
 			}
+		} else if update.AckEvents {
+			return -1, ErrNotFound
 		}
 		cloned := storedCheckpointEntry{
 			event:     EventID(strings.Clone(string(entry.Event))),
@@ -1235,12 +1247,20 @@ func (s *DurableOutbox) persistAndCheckpointInternal(ctx context.Context, scope 
 		return err
 	}
 	defer s.release()
-	op := OutboxOpPublish
-	if checkpoint != nil {
-		op = OutboxOpCheckpoint
+	if len(events) > 0 {
+		if err := s.authorize(ctx, scope, OutboxOpPublish); err != nil {
+			return err
+		}
 	}
-	if err := s.authorize(ctx, scope, op); err != nil {
-		return err
+	if checkpoint != nil {
+		if err := s.authorize(ctx, scope, OutboxOpCheckpoint); err != nil {
+			return err
+		}
+		if checkpoint.AckEvents {
+			if err := s.authorize(ctx, scope, OutboxOpAck); err != nil {
+				return err
+			}
+		}
 	}
 	if len(events) > s.opts.MaxEventsPerPartition {
 		return ErrResourceExhausted
@@ -1521,6 +1541,11 @@ func (s *DurableOutbox) CommitCheckpoint(ctx context.Context, scope Scope, updat
 	if err := s.authorize(ctx, scope, OutboxOpCheckpoint); err != nil {
 		return ConsumerCheckpoint{}, err
 	}
+	if update.AckEvents {
+		if err := s.authorize(ctx, scope, OutboxOpAck); err != nil {
+			return ConsumerCheckpoint{}, err
+		}
+	}
 	s.partMu[update.Partition].Lock()
 	defer s.partMu[update.Partition].Unlock()
 
@@ -1651,12 +1676,13 @@ func (c *OutboxConsumer) ConsumePage(ctx context.Context, scope Scope, query Out
 		}
 	}
 	res.Listed = len(page.Items)
+	seenInPage := make(map[EventID]struct{}, len(page.Items))
 
 	for _, item := range page.Items {
 		if err = ctx.Err(); err != nil {
 			return res, err
 		}
-		if err = c.processItem(ctx, scope, item, handler, &res); err != nil {
+		if err = c.processItem(ctx, scope, item, handler, seenInPage, &res); err != nil {
 			return res, err
 		}
 	}
@@ -1664,7 +1690,7 @@ func (c *OutboxConsumer) ConsumePage(ctx context.Context, scope Scope, query Out
 	return res, nil
 }
 
-func (c *OutboxConsumer) processItem(ctx context.Context, scope Scope, item OutboxItem, handler OutboxHandler, res *ConsumeResult) error {
+func (c *OutboxConsumer) processItem(ctx context.Context, scope Scope, item OutboxItem, handler OutboxHandler, seenInPage map[EventID]struct{}, res *ConsumeResult) error {
 	shard, err := OutboxPartition(scope.Repository, item.ID)
 	if err != nil {
 		return err
@@ -1692,28 +1718,31 @@ func (c *OutboxConsumer) processItem(ctx context.Context, scope Scope, item Outb
 			return ErrConflict
 		}
 		res.Deduplicated++
-		if existing.PortAcked {
+		if _, ackedInPage := seenInPage[item.ID]; ackedInPage && existing.PortAcked {
 			return nil
 		}
 		if err = c.port.AckOutbox(ctx, scope, item.ID); err != nil {
 			return err
 		}
-		if err = c.store.persistAndCheckpointInternal(ctx, scope,
-			[]OutboxEventInput{{Publication: item.Publication}},
-			&CheckpointUpdate{
-				ConsumerID: c.consumerID,
-				Partition:  shard,
-				Processed: []CheckpointEntry{{
-					Event:         item.ID,
-					Changeset:     item.Publication.Changeset,
-					PublicationID: item.Publication.ID,
-					PortAcked:     true,
-				}},
-				AckEvents: true,
-			},
-			true,
-		); err != nil {
-			return err
+		seenInPage[item.ID] = struct{}{}
+		if !existing.PortAcked {
+			if err = c.store.persistAndCheckpointInternal(ctx, scope,
+				[]OutboxEventInput{{Publication: item.Publication}},
+				&CheckpointUpdate{
+					ConsumerID: c.consumerID,
+					Partition:  shard,
+					Processed: []CheckpointEntry{{
+						Event:         item.ID,
+						Changeset:     item.Publication.Changeset,
+						PublicationID: item.Publication.ID,
+						PortAcked:     true,
+					}},
+					AckEvents: true,
+				},
+				true,
+			); err != nil {
+				return err
+			}
 		}
 		res.Acked++
 		return nil
@@ -1750,6 +1779,7 @@ func (c *OutboxConsumer) processItem(ctx context.Context, scope Scope, item Outb
 	if err = c.port.AckOutbox(ctx, scope, item.ID); err != nil {
 		return err
 	}
+	seenInPage[item.ID] = struct{}{}
 	entry.PortAcked = true
 	if _, err = c.store.CommitCheckpoint(ctx, scope, CheckpointUpdate{
 		ConsumerID: c.consumerID,

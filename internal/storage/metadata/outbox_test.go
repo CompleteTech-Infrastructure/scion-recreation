@@ -18,15 +18,19 @@ import (
 )
 
 type stubOutboxAuth struct {
-	mu  sync.Mutex
-	err error
-	ops []string
+	mu     sync.Mutex
+	err    error
+	denyOp map[string]error
+	ops    []string
 }
 
 func (a *stubOutboxAuth) Authorize(_ context.Context, _ Scope, op string) error {
 	a.mu.Lock()
 	a.ops = append(a.ops, op)
 	err := a.err
+	if err == nil && a.denyOp != nil {
+		err = a.denyOp[op]
+	}
 	a.mu.Unlock()
 	return err
 }
@@ -675,8 +679,12 @@ func TestOutboxConsumerDuplicateAndOutOfOrderSiblings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res2.Processed != 0 || res2.Deduplicated != 3 {
-		t.Fatalf("expected 3 deduplicated redeliveries, got %+v", res2)
+	if res2.Processed != 0 || res2.Deduplicated != 3 || res2.Acked != 3 {
+		t.Fatalf("expected 3 deduplicated+acked redeliveries, got %+v", res2)
+	}
+	leftover, err := port.ListOutbox(context.Background(), scope, OutboxQuery{Limit: 10})
+	if err != nil || len(leftover.Items) != 0 {
+		t.Fatalf("redelivered items left unacked on port: %+v (%v)", leftover, err)
 	}
 
 	// Independent second consumer can still replay all persisted events in sameShard
@@ -705,6 +713,7 @@ func TestOutboxConsumerDuplicateAndOutOfOrderSiblings(t *testing.T) {
 	// Conflicting publication under an already-checkpointed EventID fails closed.
 	badPub := testPublication(t, repo, 99, "bad", string(pubA.Event))
 	port.mu.Lock()
+	delete(port.acked, port.key(repo, badPub.Event))
 	port.deliveries = []OutboxItem{{ID: badPub.Event, Publication: badPub}}
 	port.mu.Unlock()
 	if _, err := consumer2.ConsumePage(context.Background(), scope, OutboxQuery{Limit: 4}, func(context.Context, OutboxItem) ([]byte, error) {
@@ -1030,4 +1039,109 @@ func TestDurableOutboxConcurrentPartitionsRace(t *testing.T) {
 	if err != nil || len(pending.Items) != 0 {
 		t.Fatalf("expected 0 pending items after reopen, got %d (%v)", len(pending.Items), err)
 	}
+}
+
+func TestDurableOutboxPerOpAuthCheckpointConflictAndFlockContention(t *testing.T) {
+	auth := &stubOutboxAuth{denyOp: make(map[string]error)}
+	s, dir := openTestOutbox(t, auth, defaultOutboxOpts())
+	repo := [16]byte{0x88}
+	scope := Scope{Repository: repo, Principal: "svc", Session: "s1"}
+
+	// Finding 4: second concurrent OpenDurableOutbox on same directory must fail closed.
+	if _, err := OpenDurableOutbox(dir, defaultOutboxOpts(), auth); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("concurrent open got %v, want ErrUnavailable", err)
+	}
+
+	pub := testPublication(t, repo, 1, "auth", "evt-auth-1")
+	shard, _ := OutboxPartition(repo, pub.Event)
+	if _, err := s.PersistEvent(context.Background(), scope, OutboxEventInput{Publication: pub, Metadata: []byte("m")}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Finding 1: PersistAndCheckpoint must independently authorize OutboxOpPublish and OutboxOpAck.
+	pub2 := testPublication(t, repo, 2, "auth2", "evt-auth-2")
+	shard2, _ := OutboxPartition(repo, pub2.Event)
+	auth.mu.Lock()
+	auth.denyOp[OutboxOpPublish] = ErrPermissionDenied
+	auth.mu.Unlock()
+	if err := s.PersistAndCheckpoint(context.Background(), scope,
+		[]OutboxEventInput{{Publication: pub2}},
+		&CheckpointUpdate{ConsumerID: "c1", Partition: shard2},
+	); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("PersistAndCheckpoint without OutboxOpPublish got %v, want ErrPermissionDenied", err)
+	}
+	auth.mu.Lock()
+	delete(auth.denyOp, OutboxOpPublish)
+	auth.denyOp[OutboxOpAck] = ErrPermissionDenied
+	auth.mu.Unlock()
+	if err := s.PersistAndCheckpoint(context.Background(), scope,
+		[]OutboxEventInput{{Publication: pub2}},
+		&CheckpointUpdate{
+			ConsumerID: "c1",
+			Partition:  shard2,
+			Processed:  []CheckpointEntry{{Event: pub2.Event, Changeset: pub2.Changeset, PublicationID: pub2.ID, PortAcked: true}},
+			AckEvents:  true,
+		},
+	); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("PersistAndCheckpoint(AckEvents=true) without OutboxOpAck got %v, want ErrPermissionDenied", err)
+	}
+	if _, err := s.CommitCheckpoint(context.Background(), scope, CheckpointUpdate{
+		ConsumerID: "c1",
+		Partition:  shard,
+		Processed:  []CheckpointEntry{{Event: pub.Event, Changeset: pub.Changeset, PublicationID: pub.ID, PortAcked: true}},
+		AckEvents:  true,
+	}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("CommitCheckpoint(AckEvents=true) without OutboxOpAck got %v, want ErrPermissionDenied", err)
+	}
+	auth.mu.Lock()
+	delete(auth.denyOp, OutboxOpAck)
+	auth.mu.Unlock()
+
+	// Finding 3: CommitCheckpoint with AckEvents=false must still reject conflicting (Changeset, PublicationID) against st.events.
+	conflictPub := testPublication(t, repo, 99, "conflict", string(pub.Event))
+	if _, err := s.CommitCheckpoint(context.Background(), scope, CheckpointUpdate{
+		ConsumerID: "c1",
+		Partition:  shard,
+		Processed:  []CheckpointEntry{{Event: pub.Event, Changeset: conflictPub.Changeset, PublicationID: conflictPub.ID}},
+		AckEvents:  false,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("CommitCheckpoint(AckEvents=false) conflicting binding got %v, want ErrConflict", err)
+	}
+
+	// Finding 3 (decodePartitionState): contradictory event/checkpoint state with valid SHA-256 fails ErrCorruptData.
+	badState := &partitionState{
+		shard: shard,
+		repo:  repo,
+		events: []storedEvent{{
+			route:     func() [32]byte { r, _, _ := outboxRoute(repo, pub.Event); return r }(),
+			event:     pub.Event,
+			changeset: pub.Changeset,
+			pubID:     pub.ID,
+		}},
+		checkpoints: []storedCheckpoint{{
+			consumerID: "c1",
+			entries: []storedCheckpointEntry{{
+				event:     pub.Event,
+				changeset: conflictPub.Changeset,
+				pubID:     conflictPub.ID,
+			}},
+		}},
+	}
+	encoded, err := encodePartitionState(badState, defaultOutboxOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodePartitionState(encoded, repo, shard, defaultOutboxOpts()); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("contradictory partition decode got %v, want ErrCorruptData", err)
+	}
+
+	// Releasing flock on Close allows reopening the same directory.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := OpenDurableOutbox(dir, defaultOutboxOpts(), auth)
+	if err != nil {
+		t.Fatalf("reopen after Close failed: %v", err)
+	}
+	_ = s2.Close()
 }
