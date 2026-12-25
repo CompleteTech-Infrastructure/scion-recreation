@@ -10,6 +10,7 @@ import (
 	"io"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1946,5 +1947,120 @@ func TestAdmissionVerifiedSessionExpiryRejectsQueuedAndOperations(t *testing.T) 
 	retained.Release()
 	if got := a.Stats(); got != (AdmissionStats{}) {
 		t.Fatalf("expired session cleanup leaked: %+v", got)
+	}
+}
+
+func TestAdmissionQueuedWaiterDoesNotDoubleCountVerifying(t *testing.T) {
+	clock := func() (time.Time, error) { return time.Unix(150, 0), nil }
+	idKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
+	sessKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{99}, 32))
+	mint := func(subject string, sessionByte byte) (*IdentityCredential, *SessionProof) {
+		ic := IdentityClaims{
+			Issuer:        "issuer-A",
+			KeyID:         "key-1",
+			Subject:       subject,
+			Class:         Human,
+			Audience:      "authority",
+			NotBeforeUnix: 100,
+			ExpiresAtUnix: 200,
+		}
+		cred := &IdentityCredential{Claims: ic, Signature: ed25519.Sign(idKey, vectorTranscript(ic))}
+		h := sha256.New()
+		h.Write(vectorTranscript(ic))
+		h.Write(cred.Signature)
+		sc := SessionClaims{
+			AuthorityIssuer: "session-issuer",
+			KeyID:           "session-key",
+			Principal:       PrincipalID{"issuer-A", subject, Human},
+			Audience:        "authority",
+			Tenant:          "tenant",
+			NotBeforeUnix:   110,
+			ExpiresAtUnix:   190,
+		}
+		copy(sc.CredentialHash[:], h.Sum(nil))
+		sc.Repository[0] = 1
+		sc.Session[0] = sessionByte
+		proof := &SessionProof{Version: 1, Claims: sc, Signature: ed25519.Sign(sessKey, sessionVector(sc))}
+		return cred, proof
+	}
+
+	var verifyCalls atomic.Int64
+	resolver, err := NewIdentityResolver(
+		"authority",
+		map[string]map[string]ed25519.PublicKey{"issuer-A": {"key-1": idKey.Public().(ed25519.PublicKey)}},
+		clock,
+		func(context.Context, IdentityClaims) (RevocationState, error) {
+			verifyCalls.Add(1)
+			return RevocationActive, nil
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := NewSessionVerifier(
+		resolver,
+		"authority",
+		map[string]map[string]ed25519.PublicKey{"session-issuer": {"session-key": sessKey.Public().(ed25519.PublicKey)}},
+		clock,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Capacity = InFlight(1) + Waiters(2) = 3.
+	a := admissionTestNew(t, func(l *AdmissionLimits) {
+		l.InFlight, l.PerPrincipal, l.Waiters, l.PerPrincipalWaiters = 1, 1, 2, 1
+	})
+	credA, proofA := mint("subj-A", 1)
+	credB, proofB := mint("subj-B", 2)
+	credC, proofC := mint("subj-C", 3)
+	credD, proofD := mint("subj-D", 4)
+
+	pA, _, err := a.AcquireSession(context.Background(), verifier, credA, proofA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Queued waiter B finishes VerifySession and enters a.queue (active=1, queued=1, verifying=0).
+	resB := make(chan admissionAcquireResult, 1)
+	go func() {
+		q, _, e := a.AcquireSession(context.Background(), verifier, credB, proofB)
+		resB <- admissionAcquireResult{q, e}
+	}()
+	admissionWaitQueued(t, a, 1)
+
+	// Unrelated principal C must NOT be blocked by double-counting B in both queue and verifying.
+	resC := make(chan admissionAcquireResult, 1)
+	go func() {
+		q, _, e := a.AcquireSession(context.Background(), verifier, credC, proofC)
+		resC <- admissionAcquireResult{q, e}
+	}()
+	admissionWaitQueued(t, a, 2)
+
+	// Now active(1) + queued(2) = 3 == InFlight+Waiters: caller D fails ErrAdmissionLimit before VerifySession.
+	beforeD := verifyCalls.Load()
+	if _, _, err := a.AcquireSession(context.Background(), verifier, credD, proofD); !errors.Is(err, ErrAdmissionLimit) {
+		pA.Release()
+		t.Fatalf("expected ErrAdmissionLimit at full InFlight+Waiters, got %v", err)
+	}
+	if verifyCalls.Load() != beforeD {
+		pA.Release()
+		t.Fatalf("caller D bypassed concurrency bound into VerifySession: calls=%d/%d", verifyCalls.Load(), beforeD)
+	}
+
+	pA.Release()
+	bOut := <-resB
+	if bOut.err != nil || bOut.permit == nil {
+		t.Fatalf("waiter B failed: %+v", bOut)
+	}
+	bOut.permit.Release()
+	cOut := <-resC
+	if cOut.err != nil || cOut.permit == nil {
+		t.Fatalf("waiter C failed: %+v", cOut)
+	}
+	cOut.permit.Release()
+
+	if got := a.Stats(); got != (AdmissionStats{}) {
+		t.Fatalf("stats leaked: %+v", got)
 	}
 }

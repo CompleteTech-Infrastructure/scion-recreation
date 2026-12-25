@@ -18,6 +18,7 @@ import (
 	"canopy.local/canopy/internal/authz"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/metadata"
@@ -58,6 +59,8 @@ type MethodPolicy struct {
 
 // SessionExtractor extracts internal identity and session proofs from incoming
 // gRPC context and metadata without mutating or trusting unverified claims.
+// Extractors run per-RPC on admission-bounded goroutines and must remain O(1)
+// non-blocking header parsing (never performing blocking I/O).
 type SessionExtractor func(ctx context.Context, md metadata.MD) (*authz.IdentityCredential, *authz.SessionProof, error)
 
 // GateConfig configures an AdmissionGate for gRPC servers.
@@ -356,12 +359,13 @@ func nilGateServerOptions() []grpc.ServerOption {
 // (2 MiB max receive ceiling enforced before allocation at the length-prefix
 // stage), bounded stream concurrency, and strict pre-decode admission.
 // Callers must register services via AdmittedServer / RegisterService / Registrar
-// and must use Serve(net.Listener) (grpc.Server.ServeHTTP is unsupported).
+// (raw unary registration invokes dec before UnaryServerInterceptor) and must use
+// Serve(net.Listener) (grpc.Server.ServeHTTP is unsupported).
 func (g *AdmissionGate) ServerOptions() []grpc.ServerOption {
 	if g == nil {
 		return nilGateServerOptions()
 	}
-	return g.serverOptionsForTier(g.maxReadOrBeginRecvMsgSize(), false)
+	return g.serverOptionsForTier(g.maxReadOrBeginRecvMsgSize(), false, nil, nil, nil)
 }
 
 // UploadServerOptions returns the grpc.ServerOption set for upload chunk/finish
@@ -372,15 +376,33 @@ func (g *AdmissionGate) UploadServerOptions() []grpc.ServerOption {
 	if g == nil {
 		return nilGateServerOptions()
 	}
-	return g.serverOptionsForTier(g.maxUploadRecvMsgSize(), true)
+	return g.serverOptionsForTier(g.maxUploadRecvMsgSize(), true, nil, nil, nil)
 }
 
-func (g *AdmissionGate) serverOptionsForTier(maxRecv int, uploadOnly bool) []grpc.ServerOption {
+func (g *AdmissionGate) serverOptionsForTier(maxRecv int, uploadOnly bool, creds credentials.TransportCredentials, innerUnary []grpc.UnaryServerInterceptor, innerStream []grpc.StreamServerInterceptor) []grpc.ServerOption {
 	tapFn := g.tapHandle
 	if uploadOnly {
 		tapFn = g.tapHandleUpload
 	}
-	return []grpc.ServerOption{
+	unary := make([]grpc.UnaryServerInterceptor, 0, 1+len(innerUnary))
+	unary = append(unary, g.unaryServerInterceptor(uploadOnly))
+	for _, fn := range innerUnary {
+		if fn != nil {
+			unary = append(unary, fn)
+		}
+	}
+	stream := make([]grpc.StreamServerInterceptor, 0, 1+len(innerStream))
+	stream = append(stream, g.streamServerInterceptor(uploadOnly))
+	for _, fn := range innerStream {
+		if fn != nil {
+			stream = append(stream, fn)
+		}
+	}
+	opts := make([]grpc.ServerOption, 0, 10)
+	if creds != nil {
+		opts = append(opts, grpc.Creds(creds))
+	}
+	opts = append(opts,
 		grpc.MaxRecvMsgSize(maxRecv),
 		grpc.MaxSendMsgSize(g.maxSendMsgSize()),
 		grpc.MaxConcurrentStreams(g.maxConcurrentStreams()),
@@ -388,8 +410,43 @@ func (g *AdmissionGate) serverOptionsForTier(maxRecv int, uploadOnly bool) []grp
 		grpc.InTapHandle(tapFn),
 		grpc.ForceServerCodecV2(g.codec),
 		grpc.StatsHandler(&gateStatsHandler{gate: g, uploadOnly: uploadOnly}),
-		grpc.ChainUnaryInterceptor(g.unaryServerInterceptor(uploadOnly)),
-		grpc.ChainStreamInterceptor(g.streamServerInterceptor(uploadOnly)),
+		grpc.ChainUnaryInterceptor(unary...),
+		grpc.ChainStreamInterceptor(stream...),
+	)
+	return opts
+}
+
+// AdmittedServerOption configures an AdmittedServer without allowing overrides
+// of AdmissionGate size limits, codec, tap handle, concurrency caps, or outer
+// admission interceptors.
+type AdmittedServerOption func(*admittedServerConfig)
+
+type admittedServerConfig struct {
+	creds  credentials.TransportCredentials
+	unary  []grpc.UnaryServerInterceptor
+	stream []grpc.StreamServerInterceptor
+}
+
+// WithServerCredentials attaches transport credentials to an AdmittedServer.
+func WithServerCredentials(creds credentials.TransportCredentials) AdmittedServerOption {
+	return func(c *admittedServerConfig) {
+		c.creds = creds
+	}
+}
+
+// WithInnerUnaryInterceptor appends unary interceptors inner to (after)
+// AdmissionGate authentication, quota, and policy enforcement.
+func WithInnerUnaryInterceptor(interceptors ...grpc.UnaryServerInterceptor) AdmittedServerOption {
+	return func(c *admittedServerConfig) {
+		c.unary = append(c.unary, interceptors...)
+	}
+}
+
+// WithInnerStreamInterceptor appends stream interceptors inner to (after)
+// AdmissionGate authentication, quota, and policy enforcement.
+func WithInnerStreamInterceptor(interceptors ...grpc.StreamServerInterceptor) AdmittedServerOption {
+	return func(c *admittedServerConfig) {
+		c.stream = append(c.stream, interceptors...)
 	}
 }
 
@@ -425,29 +482,33 @@ func (s *AdmittedServer) GetServiceInfo() map[string]grpc.ServiceInfo {
 
 // NewServer constructs a Read/Begin gRPC server configured with ServerOptions
 // whose RegisterService enforces WrapServiceDesc before protobuf decoding.
-// Caller extra options are prepended so AdmissionGate security options cannot be overridden.
-func (g *AdmissionGate) NewServer(extra ...grpc.ServerOption) (*AdmittedServer, error) {
+func (g *AdmissionGate) NewServer(extra ...AdmittedServerOption) (*AdmittedServer, error) {
 	if g == nil {
 		return nil, authz.ErrAdmissionInvalid
 	}
-	core := g.ServerOptions()
-	opts := make([]grpc.ServerOption, 0, len(extra)+len(core))
-	opts = append(opts, extra...)
-	opts = append(opts, core...)
+	var cfg admittedServerConfig
+	for _, opt := range extra {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	opts := g.serverOptionsForTier(g.maxReadOrBeginRecvMsgSize(), false, cfg.creds, cfg.unary, cfg.stream)
 	return &AdmittedServer{srv: grpc.NewServer(opts...), gate: g}, nil
 }
 
 // NewUploadServer constructs an Upload gRPC server configured with
 // UploadServerOptions whose RegisterService enforces WrapServiceDesc.
-// Caller extra options are prepended so AdmissionGate security options cannot be overridden.
-func (g *AdmissionGate) NewUploadServer(extra ...grpc.ServerOption) (*AdmittedServer, error) {
+func (g *AdmissionGate) NewUploadServer(extra ...AdmittedServerOption) (*AdmittedServer, error) {
 	if g == nil {
 		return nil, authz.ErrAdmissionInvalid
 	}
-	core := g.UploadServerOptions()
-	opts := make([]grpc.ServerOption, 0, len(extra)+len(core))
-	opts = append(opts, extra...)
-	opts = append(opts, core...)
+	var cfg admittedServerConfig
+	for _, opt := range extra {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	opts := g.serverOptionsForTier(g.maxUploadRecvMsgSize(), true, cfg.creds, cfg.unary, cfg.stream)
 	return &AdmittedServer{srv: grpc.NewServer(opts...), gate: g}, nil
 }
 

@@ -265,17 +265,28 @@ func (a *Admission) AcquireSession(ctx context.Context, verifier *SessionVerifie
 	a.verifying++
 	a.mu.Unlock()
 
+	verifyingReleased := false
 	defer func() {
-		a.mu.Lock()
-		a.verifying--
-		a.mu.Unlock()
+		if !verifyingReleased {
+			a.mu.Lock()
+			a.verifying--
+			a.mu.Unlock()
+		}
 	}()
 
 	vs, err := verifier.VerifySession(ctx, credential, proof)
 	if err != nil {
 		return nil, VerifiedSession{}, err
 	}
-	p, err := a.acquireVerified(ctx, verifier, vs)
+	copyVS := vs
+	principal := copyVS.Claims().Principal
+	if !admissionPrincipalValid(principal) {
+		return nil, VerifiedSession{}, ErrAdmissionInvalid
+	}
+	a.mu.Lock()
+	verifyingReleased = true
+	a.verifying--
+	p, err := a.acquireLocked(ctx, principal, nil, verifier, &copyVS)
 	if err != nil {
 		return nil, VerifiedSession{}, err
 	}
@@ -343,6 +354,11 @@ func (a *Admission) acquire(ctx context.Context, principal PrincipalID, session 
 		return nil, ErrAdmissionInvalid
 	}
 	a.mu.Lock()
+	return a.acquireLocked(ctx, principal, session, verifier, verified)
+}
+
+// acquireLocked requires a.mu held on entry and releases a.mu before returning.
+func (a *Admission) acquireLocked(ctx context.Context, principal PrincipalID, session *admissionSession, verifier *SessionVerifier, verified *VerifiedSession) (*AdmissionPermit, error) {
 	if err := ctx.Err(); err != nil {
 		a.mu.Unlock()
 		return nil, err

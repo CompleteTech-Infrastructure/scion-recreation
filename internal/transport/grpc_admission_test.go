@@ -800,6 +800,17 @@ func TestGRPCAdmissionRawRegisterFallbackEnforcesAuthAndWire(t *testing.T) {
 	if rawObj.calls.Load() != 1 || spy.unmarshalCalls.Load() != 1 {
 		t.Fatalf("expected raw stream to execute 1 handler and 1 StrictCodec call, got calls=%d unmarshal=%d", rawObj.calls.Load(), spy.unmarshalCalls.Load())
 	}
+	waitAdmissionZero := func(msg string) {
+		t.Helper()
+		dl := time.Now().Add(2 * time.Second)
+		for adm.Stats() != (authz.AdmissionStats{}) {
+			if time.Now().After(dl) {
+				t.Fatalf("%s: %+v", msg, adm.Stats())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitAdmissionZero("raw stream did not drain before raw unary subcase")
 
 	// 2. Raw unary fails closed in StrictCodec.Unmarshal before reading/copying/unmarshaling.
 	if _, err := upClientB.BeginUpload(badCtx, &objectsv1.BeginUploadRequest{
@@ -807,11 +818,13 @@ func TestGRPCAdmissionRawRegisterFallbackEnforcesAuthAndWire(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "unwrapped unary handler rejected") || rawUp.calls.Load() != 0 {
 		t.Fatalf("raw unary invalid creds: err=%v calls=%d", err, rawUp.calls.Load())
 	}
+	waitAdmissionZero("raw unary invalid creds did not drain")
 	if _, err := upClientB.BeginUpload(ctx, &objectsv1.BeginUploadRequest{
 		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{5}, 16)},
 	}); err == nil || !strings.Contains(err.Error(), "unwrapped unary handler rejected") || rawUp.calls.Load() != 0 {
 		t.Fatalf("raw unary valid creds should fail closed before handler: err=%v calls=%d", err, rawUp.calls.Load())
 	}
+	waitAdmissionZero("raw unary valid creds did not drain before saturation subcase")
 	if err := gate.Codec().Unmarshal(mem.BufferSlice{mem.SliceBuffer(wireValue(1, 1))}, &objectsv1.BeginUploadRequest{}); err == nil {
 		t.Fatal("direct Codec.Unmarshal without admittedWireTarget must fail closed")
 	}
@@ -1220,12 +1233,19 @@ func TestGRPCAdmissionPolicyOverrideAndUploadOnlyDefense(t *testing.T) {
 	}
 
 	// Verify AdmittedServer enforces WrapServiceDesc via RegisterService,
-	// cannot have MaxRecvMsgSize overridden by extra options, and does not expose http.Handler.
+	// runs inner interceptors strictly AFTER gate admission, and does not expose http.Handler.
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	admSrv, err := gate.NewServer(grpc.MaxRecvMsgSize(1))
+	var innerCalls atomic.Int64
+	admSrv, err := gate.NewServer(WithInnerUnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if _, ok := AdmittedSessionFromContext(ctx); !ok {
+			t.Fatal("inner unary interceptor ran before AdmissionGate established AdmittedSession")
+		}
+		innerCalls.Add(1)
+		return handler(ctx, req)
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1250,11 +1270,14 @@ func TestGRPCAdmissionPolicyOverrideAndUploadOnlyDefense(t *testing.T) {
 		admSrv.Stop()
 		<-done
 	}()
+	if _, err := objectsv1.NewObjectServiceClient(cc).Capabilities(context.Background(), validCapabilitiesRequest()); status.Code(err) != codes.Unauthenticated || innerCalls.Load() != 0 {
+		t.Fatalf("unauthenticated call reached inner interceptor: err=%v innerCalls=%d", err, innerCalls.Load())
+	}
 	ctxAuth, err := AppendSessionMetadata(context.Background(), f.cred, f.proof)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := objectsv1.NewObjectServiceClient(cc).Capabilities(ctxAuth, validCapabilitiesRequest()); err != nil || objSrv.calls.Load() != 1 {
-		t.Fatalf("AdmittedServer Capabilities failed: err=%v calls=%d", err, objSrv.calls.Load())
+	if _, err := objectsv1.NewObjectServiceClient(cc).Capabilities(ctxAuth, validCapabilitiesRequest()); err != nil || objSrv.calls.Load() != 1 || innerCalls.Load() != 1 {
+		t.Fatalf("AdmittedServer Capabilities failed: err=%v calls=%d inner=%d", err, objSrv.calls.Load(), innerCalls.Load())
 	}
 }
