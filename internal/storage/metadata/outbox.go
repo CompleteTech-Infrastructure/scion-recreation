@@ -1382,7 +1382,7 @@ type outboxCursor struct {
 	event EventID
 }
 
-func encodeOutboxCursor(c outboxCursor) string {
+func encodePartitionOutboxCursor(c outboxCursor) string {
 	raw := make([]byte, 0, 1+16+1+1+32+len(c.event))
 	raw = append(raw, outboxCursorVer)
 	raw = append(raw, c.repo[:]...)
@@ -1392,7 +1392,7 @@ func encodeOutboxCursor(c outboxCursor) string {
 	return "v1:" + hex.EncodeToString(raw)
 }
 
-func decodeOutboxCursor(s string, repo [16]byte, mode byte) (outboxCursor, error) {
+func decodePartitionOutboxCursor(s string, repo [16]byte, mode byte) (outboxCursor, error) {
 	var zero outboxCursor
 	if len(s) > MaxOutboxCursorBytes || !strings.HasPrefix(s, "v1:") {
 		return zero, ErrInvalidArgument
@@ -1457,7 +1457,7 @@ func (s *DurableOutbox) listRange(ctx context.Context, scope Scope, startShard, 
 	var cur outboxCursor
 	if query.Cursor != "" {
 		var err error
-		cur, err = decodeOutboxCursor(query.Cursor, scope.Repository, mode)
+		cur, err = decodePartitionOutboxCursor(query.Cursor, scope.Repository, mode)
 		if err != nil {
 			return OutboxPage{}, err
 		}
@@ -1487,7 +1487,7 @@ func (s *DurableOutbox) listRange(ctx context.Context, scope Scope, startShard, 
 	if hasMore && len(items) > 0 {
 		last := items[len(items)-1]
 		route, shard, _ := outboxRoute(scope.Repository, last.ID)
-		nextCursor = encodeOutboxCursor(outboxCursor{
+		nextCursor = encodePartitionOutboxCursor(outboxCursor{
 			repo:  scope.Repository,
 			mode:  mode,
 			shard: shard,
