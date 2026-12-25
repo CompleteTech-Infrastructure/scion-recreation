@@ -8,9 +8,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"canopy.local/canopy/internal/model"
 	"canopy.local/canopy/internal/storage/blob"
@@ -45,6 +47,7 @@ type localPublishMetadata struct {
 	casCalls    atomic.Int64
 	getRefCalls atomic.Int64
 	hook        func(stage string) error
+	hookCtx     func(ctx context.Context, stage string) error
 	seq         int
 }
 
@@ -117,6 +120,11 @@ func (m *localPublishMetadata) Publish(ctx context.Context, s metadata.Scope, r 
 	m.outbox = append(m.outbox, metadata.OutboxItem{ID: pub.Event, Publication: pub})
 	if m.hook != nil {
 		if err := m.hook("publish-after-commit-unknown"); err != nil {
+			return metadata.Publication{}, err
+		}
+	}
+	if m.hookCtx != nil {
+		if err := m.hookCtx(ctx, "publish-after-commit-unknown"); err != nil {
 			return metadata.Publication{}, err
 		}
 	}
@@ -611,6 +619,228 @@ func TestPublishDetachedFaultsAtEveryStageNeverAcknowledgeLostOrMutateRef(t *tes
 		}
 		if concMeta.casCalls.Load() != 0 || concMeta.getRefCalls.Load() != 0 {
 			t.Fatal("ref call under concurrent publish")
+		}
+	}
+}
+
+func TestPublishDetachedSnapshotIsolationStage0DigestAndCommitCancelUnknown(t *testing.T) {
+	ctx := context.Background()
+	scope, _, budget := fixture()
+	ingest, objStore := setupRealBlobAndObjectStores(t)
+
+	durablePayload := []byte("snapshot-isolation-blob")
+	blobDurable, frameDurable := encodeBlobFrameForPublish(t, durablePayload)
+	if _, err := ingest.Put(ctx, blobDurable, uint64(len(durablePayload)), bytes.NewReader(frameDurable)); err != nil {
+		t.Fatal(err)
+	}
+	otherPayload := []byte("mutated-after-preowned")
+	blobOther, _ := encodeBlobFrameForPublish(t, otherPayload)
+
+	pA, _ := model.NewPath([]byte("a.txt"))
+	opOrig, _ := model.NewOperation(pA, model.SetRegular, &blobDurable)
+	opMutated, _ := model.NewOperation(pA, model.SetRegular, &blobOther)
+
+	// 1. Mutating caller input slices inside AuthorizePublish (both authz arg and original input)
+	// cannot cause AuthorizePublish, Validate, or PutChangeset to observe different payloads.
+	{
+		meta := newLocalPublishMetadata()
+		origCS := model.ChangesetInput{
+			RepoID:     scope.Repository,
+			Message:    []byte("immutable-msg"),
+			Operations: []model.Operation{opOrig},
+		}
+		wantOwned, err := model.NewChangeset(origCS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantID, err := model.HashChangeset(ctx, wantOwned)
+		if err != nil {
+			t.Fatal(err)
+		}
+		callerInput := model.ChangesetInput{
+			RepoID:     scope.Repository,
+			Message:    append([]byte(nil), origCS.Message...),
+			Operations: []model.Operation{opOrig},
+		}
+		var seenMsg string
+		ports := PublishPorts{
+			Authorize: publishAuthFake(func(_ context.Context, _ metadata.Scope, authArg model.ChangesetInput, authID model.ChangesetID) error {
+				if authID != wantID {
+					return fmt.Errorf("unexpected authID %v != %v", authID, wantID)
+				}
+				// Mutate both the authorizer argument copy and the caller's slices.
+				authArg.Message[0] = 'X'
+				authArg.Operations[0] = opMutated
+				callerInput.Message[0] = 'Y'
+				callerInput.Operations[0] = opMutated
+				return nil
+			}),
+			Blobs:      BlobReceiptChecker(ingest),
+			Changesets: ObjectsStoreWriter(objStore),
+			Metadata:   meta,
+			Trees: treeFake(func(_ context.Context, _ metadata.Scope, ti TreeInput, _ TreeBudget) error {
+				seenMsg = string(ti.Changeset.Snapshot().Message)
+				return nil
+			}),
+		}
+		res, err := PublishDetached(ctx, scope, PublishInput{
+			MutationKey: "snapshot-iso-1",
+			Event:       "evt-snapshot-iso-1",
+			Changeset:   callerInput,
+			Base:        BaseExpectation{Mode: BaseRoot},
+		}, budget, ports)
+		if err != nil || res.ID != wantID || seenMsg != "immutable-msg" {
+			t.Fatalf("snapshot isolation failed: err=%v res.ID=%v wantID=%v seenMsg=%q", err, res.ID, wantID, seenMsg)
+		}
+	}
+
+	// 2. Invalid PublishRequest / PublicationRequestDigest fails in Stage 0 BEFORE
+	// AuthorizePublish, Parents, Trees, VerifyBlobDurable, or PutChangeset is called.
+	{
+		for _, tc := range []struct {
+			name string
+			key  string
+			evt  metadata.EventID
+			repo [16]byte
+		}{
+			{"oversized-key", strings.Repeat("k", metadata.MaxMutationKeyBytes+1), "evt-ok", scope.Repository},
+			{"oversized-event", "key-ok", metadata.EventID(strings.Repeat("e", metadata.MaxPublicationEventBytes+1)), scope.Repository},
+			{"wrong-repo", "key-ok", "evt-ok", [16]byte{0x99}},
+		} {
+			meta := newLocalPublishMetadata()
+			var calls []string
+			ports := PublishPorts{
+				Authorize: publishAuthFake(func(context.Context, metadata.Scope, model.ChangesetInput, model.ChangesetID) error {
+					calls = append(calls, "auth")
+					return nil
+				}),
+				Blobs: blobDurabilityFake(func(context.Context, metadata.Scope, model.BlobID) error {
+					calls = append(calls, "blob")
+					return nil
+				}),
+				Changesets: changesetWriterFake(func(context.Context, metadata.Scope, model.ChangesetID, io.Reader) error {
+					calls = append(calls, "object")
+					return nil
+				}),
+				Metadata: meta,
+				Trees: treeFake(func(context.Context, metadata.Scope, TreeInput, TreeBudget) error {
+					calls = append(calls, "tree")
+					return nil
+				}),
+			}
+			_, err := PublishDetached(ctx, scope, PublishInput{
+				MutationKey: tc.key,
+				Event:       tc.evt,
+				Changeset:   model.ChangesetInput{RepoID: tc.repo, Message: []byte("stage0"), Operations: []model.Operation{opOrig}},
+				Base:        BaseExpectation{Mode: BaseRoot},
+			}, budget, ports)
+			if !errors.Is(err, metadata.ErrInvalidArgument) || len(calls) != 0 {
+				t.Fatalf("%s: err=%v calls=%v, want ErrInvalidArgument with zero downstream calls", tc.name, err, calls)
+			}
+		}
+	}
+
+	// 3. Cancellation or deadline expiry during/immediately after Metadata.Publish
+	// ALWAYS wraps metadata.ErrOutcomeUnknown (even if Publish returned nil or DeadlineExceeded),
+	// returns zero PublishResult, and recovers cleanly on retry.
+	{
+		// 3a: Metadata.Publish commits and cancels outer ctx before returning nil.
+		meta := newLocalPublishMetadata()
+		cctx, cancel := context.WithCancel(ctx)
+		cancelOnce := true
+		meta.hook = func(stage string) error {
+			if stage == "publish-after-commit-unknown" && cancelOnce {
+				cancelOnce = false
+				cancel()
+			}
+			return nil
+		}
+		ports := PublishPorts{
+			Authorize:  publishAuthFake(func(context.Context, metadata.Scope, model.ChangesetInput, model.ChangesetID) error { return nil }),
+			Blobs:      BlobReceiptChecker(ingest),
+			Changesets: ObjectsStoreWriter(objStore),
+			Metadata:   meta,
+			Trees:      treeFake(func(context.Context, metadata.Scope, TreeInput, TreeBudget) error { return nil }),
+		}
+		in := PublishInput{
+			MutationKey: "post-publish-cancel-nil",
+			Event:       "evt-post-publish-cancel-nil",
+			Changeset:   model.ChangesetInput{RepoID: scope.Repository, Message: []byte("cancel-nil"), Operations: []model.Operation{opOrig}},
+			Base:        BaseExpectation{Mode: BaseRoot},
+		}
+		res, err := PublishDetached(cctx, scope, in, budget, ports)
+		if !errors.Is(err, metadata.ErrOutcomeUnknown) || !errors.Is(err, context.Canceled) || res != (PublishResult{}) {
+			t.Fatalf("post-publish canceled nil err=%v res=%+v, want ErrOutcomeUnknown+Canceled", err, res)
+		}
+		rec, err := PublishDetached(ctx, scope, in, budget, ports)
+		if err != nil || rec.Publication.Event != in.Event || len(meta.outbox) != 1 {
+			t.Fatalf("retry after post-publish cancel failed: err=%v rec=%+v outbox=%d", err, rec, len(meta.outbox))
+		}
+
+		// 3b: Metadata.Publish commits and returns context.DeadlineExceeded.
+		metaDL := newLocalPublishMetadata()
+		dlOnce := true
+		metaDL.hook = func(stage string) error {
+			if stage == "publish-after-commit-unknown" && dlOnce {
+				dlOnce = false
+				return context.DeadlineExceeded
+			}
+			return nil
+		}
+		portsDL := PublishPorts{
+			Authorize:  publishAuthFake(func(context.Context, metadata.Scope, model.ChangesetInput, model.ChangesetID) error { return nil }),
+			Blobs:      BlobReceiptChecker(ingest),
+			Changesets: ObjectsStoreWriter(objStore),
+			Metadata:   metaDL,
+			Trees:      treeFake(func(context.Context, metadata.Scope, TreeInput, TreeBudget) error { return nil }),
+		}
+		inDL := PublishInput{
+			MutationKey: "post-publish-dl",
+			Event:       "evt-post-publish-dl",
+			Changeset:   model.ChangesetInput{RepoID: scope.Repository, Message: []byte("dl-commit"), Operations: []model.Operation{opOrig}},
+			Base:        BaseExpectation{Mode: BaseRoot},
+		}
+		resDL, err := PublishDetached(ctx, scope, inDL, budget, portsDL)
+		if !errors.Is(err, metadata.ErrOutcomeUnknown) || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, metadata.ErrDeadlineExceeded) || resDL != (PublishResult{}) {
+			t.Fatalf("post-publish DeadlineExceeded err=%v res=%+v, want ErrOutcomeUnknown+DeadlineExceeded", err, resDL)
+		}
+		recDL, err := PublishDetached(ctx, scope, inDL, budget, portsDL)
+		if err != nil || recDL.Publication.Event != inDL.Event || len(metaDL.outbox) != 1 {
+			t.Fatalf("retry after post-publish deadline failed: err=%v rec=%+v outbox=%d", err, recDL, len(metaDL.outbox))
+		}
+
+		// 3c: budget.MaxDuration expires inside Metadata.Publish right after commit.
+		metaBudget := newLocalPublishMetadata()
+		waitOnce := true
+		metaBudget.hookCtx = func(pctx context.Context, stage string) error {
+			if stage == "publish-after-commit-unknown" && waitOnce {
+				waitOnce = false
+				<-pctx.Done()
+			}
+			return nil
+		}
+		shortBudget := budget
+		shortBudget.MaxDuration = 200 * time.Millisecond
+		portsBudget := PublishPorts{
+			Authorize:  publishAuthFake(func(context.Context, metadata.Scope, model.ChangesetInput, model.ChangesetID) error { return nil }),
+			Blobs:      BlobReceiptChecker(ingest),
+			Changesets: ObjectsStoreWriter(objStore),
+			Metadata:   metaBudget,
+			Trees:      treeFake(func(context.Context, metadata.Scope, TreeInput, TreeBudget) error { return nil }),
+		}
+		inBudget := PublishInput{
+			MutationKey: "post-publish-budget-exp",
+			Event:       "evt-post-publish-budget-exp",
+			Changeset:   model.ChangesetInput{RepoID: scope.Repository, Message: []byte("budget-exp"), Operations: []model.Operation{opOrig}},
+			Base:        BaseExpectation{Mode: BaseRoot},
+		}
+		resBudget, err := PublishDetached(ctx, scope, inBudget, shortBudget, portsBudget)
+		if !errors.Is(err, metadata.ErrOutcomeUnknown) || !errors.Is(err, metadata.ErrDeadlineExceeded) || resBudget != (PublishResult{}) {
+			t.Fatalf("post-publish budget expiry err=%v res=%+v, want ErrOutcomeUnknown+ErrDeadlineExceeded", err, resBudget)
+		}
+		recBudget, err := PublishDetached(ctx, scope, inBudget, budget, portsBudget)
+		if err != nil || recBudget.Publication.Event != inBudget.Event || len(metaBudget.outbox) != 1 {
+			t.Fatalf("retry after budget expiry failed: err=%v rec=%+v outbox=%d", err, recBudget, len(metaBudget.outbox))
 		}
 	}
 }

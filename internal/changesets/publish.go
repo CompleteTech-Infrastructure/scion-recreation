@@ -173,13 +173,31 @@ func PublishDetached(ctx context.Context, scope metadata.Scope, in PublishInput,
 		return zero, portFailure(ctx, err)
 	}
 
-	// Stage 0a: Authorize before touching parents, trees, blobs, objects, or metadata.
-	if err := ports.Authorize.AuthorizePublish(ctx, scope, in.Changeset, preID); err != nil {
+	// Stage 0a: Validate and bind complete publication request digest before
+	// authorization, parent/tree lookups, blob checks, or object writes.
+	pubReq := metadata.PublishRequest{
+		Mutation:  metadata.Mutation{Key: in.MutationKey},
+		ID:        preID,
+		Changeset: preOwned,
+		Event:     in.Event,
+	}
+	if err := pubReq.Validate(scope); err != nil {
+		return zero, portFailure(ctx, err)
+	}
+	digest, err := metadata.PublicationRequestDigest(ctx, scope, pubReq)
+	if err != nil {
+		return zero, portFailure(ctx, err)
+	}
+	pubReq.Mutation.RequestDigest = digest
+
+	// Stage 0b: Authorize on an independent snapshot before touching parents,
+	// trees, blobs, objects, or metadata.
+	if err := ports.Authorize.AuthorizePublish(ctx, scope, preOwned.Snapshot(), preID); err != nil {
 		return zero, portFailure(ctx, err)
 	}
 
-	// Stage 0b: Full COM-01 validation (durable parents + complete first-parent final tree).
-	owned, err := Validate(ctx, scope, in.Changeset, in.Base, budget, Ports{
+	// Stage 0c: Full COM-01 validation on an independent snapshot.
+	owned, err := Validate(ctx, scope, preOwned.Snapshot(), in.Base, budget, Ports{
 		Parents: parentLookup,
 		Trees:   ports.Trees,
 	})
@@ -221,23 +239,13 @@ func PublishDetached(ctx context.Context, scope metadata.Scope, in PublishInput,
 		return zero, storagePortFailure(ctx, err)
 	}
 
-	// Stage 3: Bind complete intent digest and commit atomic metadata + outbox (never CASRef).
-	pubReq := metadata.PublishRequest{
-		Mutation:  metadata.Mutation{Key: in.MutationKey},
-		ID:        id,
-		Changeset: owned,
-		Event:     in.Event,
-	}
-	digest, err := metadata.PublicationRequestDigest(ctx, scope, pubReq)
-	if err != nil {
-		return zero, portFailure(ctx, err)
-	}
-	pubReq.Mutation.RequestDigest = digest
+	// Stage 3: Commit atomic metadata + outbox (never CASRef); any cancellation,
+	// deadline expiry, or ambiguous error around Publish preserves ErrOutcomeUnknown.
 	if err := contextFailure(ctx); err != nil {
 		return zero, err
 	}
 	pub, err := ports.Metadata.Publish(ctx, scope, pubReq)
-	if err := portFailure(ctx, err); err != nil {
+	if err := publishCommitFailure(ctx, err); err != nil {
 		return zero, err
 	}
 	if pub.Repository != scope.Repository || pub.Changeset != id || pub.ID == "" || pub.Event == "" {
@@ -266,6 +274,29 @@ func collectUniqueBlobs(ops []model.Operation) []model.BlobID {
 		}
 	}
 	return out
+}
+
+func publishCommitFailure(ctx context.Context, err error) error {
+	if ctxErr := contextFailure(ctx); ctxErr != nil {
+		if err != nil {
+			return failure(metadata.ErrOutcomeUnknown, ctxErr, dependencyFailure(err))
+		}
+		return failure(metadata.ErrOutcomeUnknown, ctxErr)
+	}
+	if err == nil {
+		return nil
+	}
+	dep := dependencyFailure(err)
+	switch {
+	case errors.Is(dep, metadata.ErrOutcomeUnknown),
+		errors.Is(dep, metadata.ErrDeadlineExceeded),
+		errors.Is(dep, metadata.ErrUnavailable),
+		errors.Is(dep, context.DeadlineExceeded),
+		errors.Is(dep, context.Canceled):
+		return failure(metadata.ErrOutcomeUnknown, dep)
+	default:
+		return dep
+	}
 }
 
 func storagePortFailure(ctx context.Context, err error) error {
