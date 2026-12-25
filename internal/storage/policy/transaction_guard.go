@@ -192,7 +192,7 @@ func (s *Store) RecheckCurrent(ctx context.Context, tx pgx.Tx, scope metadata.Sc
 		return nil, metadata.ErrPermissionDenied
 	}
 	minimum := authz.RepositoryMetadataRead
-	if intent.Kind() == metadata.IntentPublication {
+	if intent.Kind().RequiresWrite() {
 		minimum = authz.RepositoryWrite
 	}
 	return s.recheckCurrent(ctx, tx, scope, intent, minimum, false)

@@ -108,7 +108,7 @@ func capabilityForIntent(intent metadata.OperationIntent) (authz.RepositoryCapab
 	if intent.Validate() != nil {
 		return "", false
 	}
-	if intent.Kind() == metadata.IntentPublication {
+	if intent.Kind().RequiresWrite() {
 		return authz.RepositoryWrite, true
 	}
 	return authz.RepositoryMetadataRead, true
