@@ -3,7 +3,8 @@ package authz
 import (
 	"bytes"
 	"context"
-	"sort"
+	"sync/atomic"
+	"weak"
 
 	"canopy.local/canopy/internal/model"
 )
@@ -208,6 +209,56 @@ type pathTrieNode struct {
 	children map[string]*pathTrieNode
 }
 
+type namedTrieNode struct {
+	exact    bool
+	children map[string]*namedTrieNode
+}
+
+type cachedPrincipalTrie struct {
+	engine    weak.Pointer[PathPolicyEngine]
+	principal PrincipalID
+	root      *pathTrieNode
+}
+
+var principalTrieCache [64]atomic.Pointer[cachedPrincipalTrie]
+
+func trieCacheIndex(scope RepositoryScope, version uint64, principal PrincipalID) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64) ^ version
+	h *= prime64
+	mixStr := func(s string) {
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= prime64
+		}
+		h ^= 0xff
+		h *= prime64
+	}
+	mixStr(scope.TenantID)
+	mixStr(scope.RepositoryID)
+	mixStr(principal.Issuer)
+	mixStr(principal.Subject)
+	mixStr(string(principal.Class))
+	return h & 63
+}
+
+func (e *PathPolicyEngine) principalPathTrie(principal PrincipalID) *pathTrieNode {
+	idx := trieCacheIndex(e.scope, e.version, principal)
+	if hit := principalTrieCache[idx].Load(); hit != nil && hit.engine.Value() == e && hit.principal == principal {
+		return hit.root
+	}
+	root := buildPathTrie(e.rules[principal])
+	principalTrieCache[idx].Store(&cachedPrincipalTrie{
+		engine:    weak.Make(e),
+		principal: principal,
+		root:      root,
+	})
+	return root
+}
+
 func buildPathTrie(prRules map[string]pathRights) *pathTrieNode {
 	root := &pathTrieNode{rights: prRules[""]}
 	if !root.rights.permits(pathBit(PathTraverse)) || len(prRules) <= 1 {
@@ -240,53 +291,36 @@ func buildPathTrie(prRules map[string]pathRights) *pathTrieNode {
 	return root
 }
 
-func isExactNamed(sortedNamed [][]byte, path []byte) bool {
-	if len(sortedNamed) == 0 {
-		return false
+func buildNamedTrie(paths [][]byte) *namedTrieNode {
+	if len(paths) == 0 {
+		return nil
 	}
-	idx := sort.Search(len(sortedNamed), func(j int) bool {
-		return bytes.Compare(sortedNamed[j], path) >= 0
-	})
-	return idx < len(sortedNamed) && bytes.Equal(sortedNamed[idx], path)
+	root := &namedTrieNode{}
+	for _, p := range paths {
+		cur := root
+		segStart := 0
+		for i := 0; i <= len(p); i++ {
+			if i != len(p) && p[i] != '/' {
+				continue
+			}
+			seg := string(p[segStart:i])
+			if cur.children == nil {
+				cur.children = make(map[string]*namedTrieNode)
+			}
+			next := cur.children[seg]
+			if next == nil {
+				next = &namedTrieNode{}
+				cur.children[seg] = next
+			}
+			cur = next
+			segStart = i + 1
+		}
+		cur.exact = true
+	}
+	return root
 }
 
-func comparePrefixSlash(x, prefix []byte) int {
-	n := min(len(x), len(prefix))
-	if c := bytes.Compare(x[:n], prefix[:n]); c != 0 {
-		return c
-	}
-	if len(x) <= len(prefix) {
-		return -1
-	}
-	if x[len(prefix)] < '/' {
-		return -1
-	}
-	if x[len(prefix)] > '/' {
-		return 1
-	}
-	return 0
-}
-
-// hasNamedAtOrUnder reports whether prefix itself or a descendant prefix/...
-// is in sortedNamed. Used only for strict ancestor directory components (never
-// at the leaf i == len(path)) so naming dir/file never exempts standalone dir.
-func hasNamedAtOrUnder(sortedNamed [][]byte, prefix []byte) bool {
-	if len(sortedNamed) == 0 {
-		return false
-	}
-	if isExactNamed(sortedNamed, prefix) {
-		return true
-	}
-	idx := sort.Search(len(sortedNamed), func(j int) bool {
-		return comparePrefixSlash(sortedNamed[j], prefix) >= 0
-	})
-	return idx < len(sortedNamed) &&
-		len(sortedNamed[idx]) > len(prefix) &&
-		sortedNamed[idx][len(prefix)] == '/' &&
-		bytes.Equal(sortedNamed[idx][:len(prefix)], prefix)
-}
-
-func pathVisibleInOutputTrie(root *pathTrieNode, path []byte, sortedNamed [][]byte) bool {
+func pathVisibleInOutputTrie(root *pathTrieNode, path []byte, namedRoot *namedTrieNode) bool {
 	if root == nil {
 		return false
 	}
@@ -295,22 +329,27 @@ func pathVisibleInOutputTrie(root *pathTrieNode, path []byte, sortedNamed [][]by
 		return false
 	}
 	trieNode := root
+	namedNode := namedRoot
 	segStart := 0
 	for i := 0; i <= len(path); i++ {
 		if i != len(path) && path[i] != '/' {
 			continue
 		}
+		seg := string(path[segStart:i])
+		if namedNode != nil {
+			namedNode = namedNode.children[seg]
+		}
 		if !rights.permits(pathBit(PathList)) {
 			if i < len(path) {
-				if !hasNamedAtOrUnder(sortedNamed, path[:i]) {
+				if namedNode == nil {
 					return false
 				}
-			} else if !isExactNamed(sortedNamed, path) {
+			} else if namedNode == nil || !namedNode.exact {
 				return false
 			}
 		}
 		if trieNode != nil {
-			trieNode = trieNode.children[string(path[segStart:i])]
+			trieNode = trieNode.children[seg]
 			if trieNode != nil {
 				rights = rights.with(trieNode.rights)
 			}
@@ -346,9 +385,11 @@ func (e *PathPolicyEngine) filterPathPairs(ctx context.Context, identity Identit
 		state.VisibleBytes < 0 || state.VisibleBytes > MaxSourceAccessBytes {
 		return deny()
 	}
-	var sortedNamed [][]byte
+	var clonedNamed [][]byte
 	if len(namedPaths) > 0 {
-		sortedNamed = make([][]byte, 0, len(namedPaths))
+		if count > 0 {
+			clonedNamed = make([][]byte, 0, len(namedPaths))
+		}
 		namedRem := MaxSourceAccessBytes
 		for _, p := range namedPaths {
 			if ctx.Err() != nil || len(p) == 0 || uint64(len(p)) > model.MaxPathBytes || len(p) > namedRem {
@@ -359,11 +400,10 @@ func (e *PathPolicyEngine) filterPathPairs(ctx context.Context, identity Identit
 				return deny()
 			}
 			namedRem -= len(cp)
-			sortedNamed = append(sortedNamed, cp)
+			if count > 0 {
+				clonedNamed = append(clonedNamed, cp)
+			}
 		}
-		sort.Slice(sortedNamed, func(i, j int) bool {
-			return bytes.Compare(sortedNamed[i], sortedNamed[j]) < 0
-		})
 	}
 
 	batchCap := min(count, MaxSourceDiscoveryEntries)
@@ -402,7 +442,6 @@ func (e *PathPolicyEngine) filterPathPairs(ctx context.Context, identity Identit
 		snapshot = append(snapshot, pathPair{primary: p, hasSecond: rawPair.hasSecond, secondary: sec})
 	}
 	consumed := len(snapshot)
-	rootTrie := buildPathTrie(e.rules[identity.Principal])
 
 	r := e.repository
 	r.mu.RLock()
@@ -414,6 +453,11 @@ func (e *PathPolicyEngine) filterPathPairs(ctx context.Context, identity Identit
 		!e.pathAllowed(identity.Principal, PathSelector{Root: true}, PathTraverse) {
 		return deny()
 	}
+	if consumed == 0 {
+		return nil, 0, PathDecision{Allowed: true, PolicyVersion: version}, nil
+	}
+	rootTrie := e.principalPathTrie(identity.Principal)
+	namedTrie := buildNamedTrie(clonedNamed)
 	var visible []pathPair
 	visPaths := state.VisiblePaths
 	visBytes := state.VisibleBytes
@@ -421,8 +465,8 @@ func (e *PathPolicyEngine) filterPathPairs(ctx context.Context, identity Identit
 		if ctx.Err() != nil {
 			return deny()
 		}
-		ok := pathVisibleInOutputTrie(rootTrie, pair.primary, sortedNamed)
-		if pair.hasSecond && !pathVisibleInOutputTrie(rootTrie, pair.secondary, sortedNamed) {
+		ok := pathVisibleInOutputTrie(rootTrie, pair.primary, namedTrie)
+		if pair.hasSecond && !pathVisibleInOutputTrie(rootTrie, pair.secondary, namedTrie) {
 			ok = false
 		}
 		if ok {

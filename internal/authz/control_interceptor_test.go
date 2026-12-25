@@ -591,7 +591,8 @@ func TestDiffAuthorizationAndOutputFiltering(t *testing.T) {
 		t.Fatalf("prefix neighbor leaked dir/old: vis=%+v dec=%+v err=%v", neighVis, neighDec, err)
 	}
 
-	// Deep max-component max-length valid path (1024 components) evaluates linearly without quadratic prefix hashing.
+	// Deep max-component max-length valid path (1024 components) evaluates linearly both with
+	// ROOT PathList and WITHOUT ROOT PathList (walking the component namedTrie).
 	deepSeg := append(bytes.Repeat([]byte("a"), 59), '/')
 	deepPath := append(bytes.Repeat(deepSeg, 1022), 'z')
 	deepFull := append([]byte("public/"), deepPath...)
@@ -600,6 +601,13 @@ func TestDiffAuthorizationAndOutputFiltering(t *testing.T) {
 		[]authz.DiffOutputEntry{{Path: deepFull}})
 	if err != nil || !deepDec.Allowed || deepConsumed != 1 || len(deepVis) != 1 {
 		t.Fatalf("deep path filter failed: vis=%d consumed=%d dec=%+v err=%v", len(deepVis), deepConsumed, deepDec, err)
+	}
+	deepAncestor := deepFull[:len(deepFull)-2]
+	deepNoListVis, deepNoListConsumed, deepNoListDec, err := eNoRootList.FilterDiffEntries(context.Background(), id, scope, 0, false, false,
+		[][]byte{deepFull}, nil,
+		[]authz.DiffOutputEntry{{Path: deepAncestor}, {Path: deepFull}})
+	if err != nil || !deepNoListDec.Allowed || deepNoListConsumed != 2 || len(deepNoListVis) != 1 || !bytes.Equal(deepNoListVis[0].Path, deepFull) {
+		t.Fatalf("deep path without ROOT PathList failed: vis=%d consumed=%d dec=%+v err=%v", len(deepNoListVis), deepNoListConsumed, deepNoListDec, err)
 	}
 
 	// All-hidden diff must be indistinguishable from an empty diff.
