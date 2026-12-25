@@ -24,6 +24,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakeReservation struct {
@@ -1099,5 +1101,195 @@ func TestReceiveObjectsRejectsMaliciousOrInterruptedStreams(t *testing.T) {
 	}}
 	if sum, err := ReceiveObjects(ctx, noToken, wanted, MaxResponseMessageBytes, MaxStreamBytes); err != ErrCorruptObject || sum.CompletedCount != 0 {
 		t.Fatalf("accepted DELIVERED_VERIFIED without token: sum=%+v err=%v", sum, err)
+	}
+}
+
+func TestGetObjectsOversizeWrappedErrorsAndOversizedRangePlan(t *testing.T) {
+	// 1. Oversize whole-object item (> MaxWholeFrameBytes-22) MUST emit ITEM_ERROR(FAILED_PRECONDITION)
+	// before ReserveLogicalBytes or OpenObject are called.
+	{
+		f := startObjectRPCFixture(t, TierNode, []objectsv1.StorageCodec{objectsv1.StorageCodec_CODEC_RAW}, MinResponseMessageBytes)
+		defer f.cleanup()
+		ctx := f.authCtx(context.Background())
+
+		tid, _ := canonicalBlobFixture(t, []byte("oversize-item"))
+		f.auth.budget = 1 // ReserveLogicalBytes would return RESOURCE_EXHAUSTED if reached.
+		f.auth.items[tid] = AuthorizedReadItem{
+			Allowed:             true,
+			LogicalPayloadBytes: MaxWholeFrameBytes - 21,
+			ExpiresUnixMillis:   f.auth.expiresMS,
+		}
+		openCalled := false
+		f.store.objects[tid] = func() (StoredObject, error) {
+			openCalled = true
+			return StoredObject{}, ErrObjectNotFound
+		}
+
+		reqID := [16]byte{30}
+		wanted := []*objectsv1.WantedObject{{
+			ObjectId:   &objectsv1.TypedObjectId{CanonicalTid: tidBytes(tid)},
+			ObjectKind: objectsv1.ObjectKind_RAW_BLOB,
+			Grant:      f.makeGrant("g-over", 9),
+		}}
+		stream, err := f.client.GetObjects(ctx, &objectsv1.GetObjectsRequest{
+			Context:   f.readContext(reqID),
+			Wanted:    wanted,
+			Transport: &objectsv1.RequestContext{ApiVersion: APIVersion, RequestId: append([]byte(nil), reqID[:]...)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary, err := ReceiveObjects(ctx, stream, wanted, MinResponseMessageBytes, MaxStreamBytes)
+		if err != nil {
+			t.Fatalf("ReceiveObjects: %v", err)
+		}
+		if openCalled || f.auth.reserved != 0 {
+			t.Fatalf("oversize check ran too late: openCalled=%v reserved=%d", openCalled, f.auth.reserved)
+		}
+		if len(summary.Items) != 1 || summary.Items[0].ErrorCode != objectsv1.ErrorCode_FAILED_PRECONDITION {
+			t.Fatalf("oversize code mismatch: items=%+v", summary.Items)
+		}
+	}
+
+	// 2. Wrapped AuthorityError and wrapped FailedPrecondition status inside CopyObject
+	// MUST preserve UNAVAILABLE / FAILED_PRECONDITION rather than downgrading to CORRUPT_DATA.
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode objectsv1.ErrorCode
+	}{
+		{
+			name:     "wrapped_authority_error",
+			err:      AuthorityError{Code: AuthorityUnavailable},
+			wantCode: objectsv1.ErrorCode_UNAVAILABLE,
+		},
+		{
+			name:     "wrapped_grpc_failed_precondition",
+			err:      status.Error(codes.FailedPrecondition, "grant expired mid-copy"),
+			wantCode: objectsv1.ErrorCode_FAILED_PRECONDITION,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := startObjectRPCFixture(t, TierNode, []objectsv1.StorageCodec{objectsv1.StorageCodec_CODEC_RAW}, MinResponseMessageBytes)
+			defer f.cleanup()
+			ctx := f.authCtx(context.Background())
+
+			payload := bytes.Repeat([]byte("W"), 60000)
+			tid, frame := canonicalBlobFixture(t, payload)
+			f.auth.items[tid] = AuthorizedReadItem{
+				Allowed:             true,
+				LogicalPayloadBytes: uint64(len(payload)),
+				ExpiresUnixMillis:   f.auth.expiresMS,
+			}
+			f.auth.freshnessErr = tc.err
+			f.auth.freshnessOnCall = 2
+			f.store.objects[tid] = func() (StoredObject, error) {
+				return StoredObject{
+					Envelope: makeEnvelope(tid, objectsv1.StorageCodec_CODEC_RAW, frame, frame),
+					Reader:   io.NopCloser(bytes.NewReader(frame)),
+				}, nil
+			}
+
+			reqID := [16]byte{31}
+			wanted := []*objectsv1.WantedObject{{
+				ObjectId:   &objectsv1.TypedObjectId{CanonicalTid: tidBytes(tid)},
+				ObjectKind: objectsv1.ObjectKind_RAW_BLOB,
+				Grant:      f.makeGrant("g-wrap", 10),
+			}}
+			stream, err := f.client.GetObjects(ctx, &objectsv1.GetObjectsRequest{
+				Context:   f.readContext(reqID),
+				Wanted:    wanted,
+				Transport: &objectsv1.RequestContext{ApiVersion: APIVersion, RequestId: append([]byte(nil), reqID[:]...)},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			summary, err := ReceiveObjects(ctx, stream, wanted, MinResponseMessageBytes, MaxStreamBytes)
+			if err != nil {
+				t.Fatalf("ReceiveObjects: %v", err)
+			}
+			if len(summary.Items) != 1 || summary.Items[0].ErrorCode != tc.wantCode {
+				t.Fatalf("%s: got items=%+v wantCode=%v", tc.name, summary.Items, tc.wantCode)
+			}
+		})
+	}
+
+	// 3. Oversized BlobRangePlan (> MaxRangePlanBytes via unknown fields) MUST fail verifyPlan,
+	// and an oversized plan sent over GetObjectRange RPC MUST return FAILED_PRECONDITION.
+	{
+		f := startObjectRPCFixture(t, TierAuthority, []objectsv1.StorageCodec{objectsv1.StorageCodec_CODEC_RAW}, MaxResponseMessageBytes)
+		defer f.cleanup()
+		ctx := f.authCtx(context.Background())
+
+		payload := []byte("oversized-plan-blob")
+		tid, _ := canonicalBlobFixture(t, payload)
+		blobID, err := model.NewBlobID(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const chunkSz uint32 = 8
+		blobRoot, chunkProofs, err := ComputeBlobMerkleRoot(payload, chunkSz)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.auth.items[tid] = AuthorizedReadItem{
+			Allowed:             true,
+			LogicalPayloadBytes: uint64(len(payload)),
+			ExpiresUnixMillis:   f.auth.expiresMS,
+		}
+		pv := f.auth.policyVer
+		plan := &objectsv1.BlobRangePlan{
+			PlanVersion:       RangePlanVersion,
+			BlobTid:           &objectsv1.TypedObjectId{CanonicalTid: tidBytes(tid)},
+			RawPayloadBytes:   uint64(len(payload)),
+			ChunkBytes:        chunkSz,
+			LeafCount:         uint64(len(chunkProofs)),
+			MerkleRoot:        blobRoot[:],
+			IssuedUnixMillis:  uint64(f.now.UnixMilli()),
+			ExpiresUnixMillis: uint64(f.auth.expiresMS),
+			RepositoryId:      &objectsv1.RepositoryId{Value: append([]byte(nil), f.auth.repoID[:]...)},
+			PolicyVersion:     &pv,
+			EffectiveViewId:   append([]byte(nil), f.auth.viewID[:]...),
+			Audience:          append([]byte(nil), f.auth.audience...),
+			AuthorityKeyId:    append([]byte(nil), f.rangeKeyID...),
+		}
+		trBytes, err := RangePlanTranscript(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan.Ed25519Signature = ed25519.Sign(f.rangePriv, trBytes)
+
+		oversizedUnknown := proto.Clone(plan).(*objectsv1.BlobRangePlan)
+		var unk []byte
+		unk = protowire.AppendTag(unk, 99, protowire.BytesType)
+		unk = protowire.AppendBytes(unk, bytes.Repeat([]byte("P"), MaxRangePlanBytes))
+		oversizedUnknown.ProtoReflect().SetUnknown(unk)
+		if proto.Size(oversizedUnknown) <= MaxRangePlanBytes {
+			t.Fatalf("expected oversized plan > %d bytes, got %d", MaxRangePlanBytes, proto.Size(oversizedUnknown))
+		}
+		reqID := [16]byte{32}
+		if err := f.handler.verifyPlan(oversizedUnknown, blobID, f.readContext(reqID), uint64(len(payload)), f.now.UnixMilli()); err == nil {
+			t.Fatal("verifyPlan accepted plan exceeding MaxRangePlanBytes")
+		}
+
+		oversizedRPC := proto.Clone(plan).(*objectsv1.BlobRangePlan)
+		oversizedRPC.AuthorityKeyId = bytes.Repeat([]byte("K"), MaxRangePlanBytes)
+		if proto.Size(oversizedRPC) <= MaxRangePlanBytes {
+			t.Fatalf("expected RPC oversized plan > %d bytes, got %d", MaxRangePlanBytes, proto.Size(oversizedRPC))
+		}
+		off, length := uint64(0), uint64(len(payload))
+		resp, err := f.client.GetObjectRange(ctx, &objectsv1.GetObjectRangeRequest{
+			Context:           f.readContext(reqID),
+			BlobTid:           &objectsv1.TypedObjectId{CanonicalTid: tidBytes(tid)},
+			Plan:              oversizedRPC,
+			ExactObjectGrant:  f.makeGrant("rg-oversize", 6),
+			FirstChunkIndex:   0,
+			ChunkCount:        uint32(len(chunkProofs)),
+			RequestedInterval: &commonv1.PayloadInterval{Offset: &off, Length: &length},
+			Transport:         &objectsv1.RequestContext{ApiVersion: APIVersion, RequestId: append([]byte(nil), reqID[:]...)},
+		})
+		if err != nil || resp.GetError() == nil || resp.GetError().Code != objectsv1.ErrorCode_FAILED_PRECONDITION {
+			t.Fatalf("oversized plan: resp=%+v err=%v", resp, err)
+		}
 	}
 }

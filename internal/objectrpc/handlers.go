@@ -1031,6 +1031,12 @@ func (e *getObjectsEmitter) fitsRemainingWire(encodedBytes uint64) bool {
 }
 
 func (e *getObjectsEmitter) deliverWantedObject(idx uint32, w *objectsv1.WantedObject, tid model.TypedID, item AuthorizedReadItem) (bool, error) {
+	if item.LogicalPayloadBytes > MaxWholeFrameBytes-22 {
+		if err := e.sendErrorTerminal(idx, objectsv1.ErrorCode_FAILED_PRECONDITION, nil); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
 	// Reserve logical payload bytes BEFORE content lookup (C1/objects.proto).
 	res, err := e.handler.ports.Authority.ReserveLogicalBytes(e.ctx, e.lease, item.LogicalPayloadBytes)
 	if err != nil {
@@ -1183,9 +1189,11 @@ func (e *getObjectsEmitter) deliverWantedObject(idx uint32, w *objectsv1.WantedO
 		srcReader.totalRead != stored.Envelope.EncodedBytes || verifier.Verify() != nil {
 		commitOrRelease()
 		code := objectsv1.ErrorCode_CORRUPT_DATA
-		if _, isAuth := copyErr.(AuthorityError); isAuth {
-			code = mapAuthorityItemError(copyErr)
-		} else if status.Code(copyErr) == codes.FailedPrecondition {
+		var ae AuthorityError
+		var grpcErr interface{ GRPCStatus() *status.Status }
+		if errors.As(copyErr, &ae) {
+			code = mapAuthorityItemError(ae)
+		} else if errors.As(copyErr, &grpcErr) && grpcErr.GRPCStatus().Code() == codes.FailedPrecondition {
 			code = objectsv1.ErrorCode_FAILED_PRECONDITION
 		} else if errors.Is(copyErr, authz.ErrAdmissionLimit) {
 			code = objectsv1.ErrorCode_CORRUPT_DATA
@@ -1726,7 +1734,7 @@ func verifyRangeGeometry(plan *objectsv1.BlobRangePlan, first uint64, count uint
 }
 
 func (h *ObjectServiceHandler) verifyPlan(plan *objectsv1.BlobRangePlan, blobID model.BlobID, rc *commonv1.ReadContext, expectedPayload uint64, nowMS int64) error {
-	if plan == nil || plan.PlanVersion != RangePlanVersion || plan.BlobTid == nil ||
+	if plan == nil || proto.Size(plan) > MaxRangePlanBytes || plan.PlanVersion != RangePlanVersion || plan.BlobTid == nil ||
 		!bytes.Equal(plan.BlobTid.CanonicalTid, tidBytes(blobID.TypedID())) ||
 		plan.RawPayloadBytes != expectedPayload || expectedPayload > model.MaxBlobPayload ||
 		plan.ChunkBytes == 0 || plan.ChunkBytes > MaxChunkBytes ||
