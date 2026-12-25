@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"testing"
 
@@ -406,31 +407,36 @@ func TestThreeWayTextNewlineAndRawBytesMatrix(t *testing.T) {
 	budget := ThreeWayTextBudget{4096, 256, 4096, 256}
 	for _, tc := range []struct {
 		name, base, left, right, want string
-		conflict                      bool
+		wantConflict                  *TextConflict
 	}{
-		{"crlf-disjoint", "a\r\nb\r\nc\r\n", "A\r\nb\r\nc\r\n", "a\r\nb\r\nC\r\n", "A\r\nb\r\nC\r\n", false},
-		{"crlf-and-drop-final-eol", "a\r\nb\r\nc\r\n", "A\r\nb\r\nc\r\n", "a\r\nb\r\nc", "A\r\nb\r\nc", false},
-		{"add-final-lf-vs-first-line", "a\nb", "a\nb\n", "A\nb", "A\nb\n", false},
-		{"standalone-cr-not-line-split", "a\rb\nc\n", "a\rB\nc\n", "a\rb\nC\n", "a\rB\nC\n", false},
-		{"standalone-cr-same-line-conflict", "a\rb\n", "A\rb\n", "a\rB\n", "", true},
-		{"raw-nonutf8-disjoint", "\xff\xfe\nmid\n\x80\x81\n", "\xff\xfe!\nmid\n\x80\x81\n", "\xff\xfe\nmid\n\x80\x81?\n", "\xff\xfe!\nmid\n\x80\x81?\n", false},
-		{"raw-nonutf8-byte-change-disjoint", "\xff\xfe\nmid\n\x80\x81\n", "\xfe\xfe\nmid\n\x80\x81\n", "\xff\xfe\nmid\n\x80\x82\n", "\xfe\xfe\nmid\n\x80\x82\n", false},
-		{"eol-append-vs-drop-eol-conflict", "a\nb\n", "a\nb\nc\n", "a\nb", "", true},
-		{"crlf-vs-lf-conflict", "a\nb\n", "a\r\nb\n", "A\nb\n", "", true},
+		{"crlf-disjoint", "a\r\nb\r\nc\r\n", "A\r\nb\r\nc\r\n", "a\r\nb\r\nC\r\n", "A\r\nb\r\nC\r\n", nil},
+		{"crlf-and-drop-final-eol", "a\r\nb\r\nc\r\n", "A\r\nb\r\nc\r\n", "a\r\nb\r\nc", "A\r\nb\r\nc", nil},
+		{"add-final-lf-vs-first-line", "a\nb", "a\nb\n", "A\nb", "A\nb\n", nil},
+		{"standalone-cr-not-line-split", "a\rb\nc\n", "a\rB\nc\n", "a\rb\nC\n", "a\rB\nC\n", nil},
+		{"standalone-cr-same-line-conflict", "a\rb\n", "A\rb\n", "a\rB\n", "", &TextConflict{0, 0}},
+		{"raw-nonutf8-disjoint", "\xff\xfe\nmid\n\x80\x81\n", "\xff\xfe!\nmid\n\x80\x81\n", "\xff\xfe\nmid\n\x80\x81?\n", "\xff\xfe!\nmid\n\x80\x81?\n", nil},
+		{"raw-nonutf8-byte-change-disjoint", "\xff\xfe\nmid\n\x80\x81\n", "\xfe\xfe\nmid\n\x80\x81\n", "\xff\xfe\nmid\n\x80\x82\n", "\xfe\xfe\nmid\n\x80\x82\n", nil},
+		{"eol-append-vs-drop-eol-conflict", "a\nb\n", "a\nb\nc\n", "a\nb", "", &TextConflict{0, 0}},
+		{"crlf-vs-lf-conflict", "a\nb\n", "a\r\nb\n", "A\nb\n", "", &TextConflict{0, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, swap := range []bool{false, true} {
 				left, right := tc.left, tc.right
+				wantC := tc.wantConflict
 				if swap {
 					left, right = right, left
+					if wantC != nil {
+						swapped := TextConflict{Left: wantC.Right, Right: wantC.Left}
+						wantC = &swapped
+					}
 				}
 				got, conflict, err := MergeText(context.Background(), []byte(tc.base), []byte(left), []byte(right), budget)
 				if err != nil {
 					t.Fatalf("swap=%v err=%v", swap, err)
 				}
-				if tc.conflict {
-					if got != nil || conflict == nil {
-						t.Fatalf("swap=%v expected conflict: got=%q conflict=%v", swap, got, conflict)
+				if wantC != nil {
+					if got != nil || conflict == nil || *conflict != *wantC {
+						t.Fatalf("swap=%v expected conflict %v: got=%q conflict=%v", swap, *wantC, got, conflict)
 					}
 					continue
 				}
@@ -443,25 +449,59 @@ func TestThreeWayTextNewlineAndRawBytesMatrix(t *testing.T) {
 }
 
 func TestThreeWayTextCancellationEveryPhase(t *testing.T) {
-	// 1. Small-line/interior-DP + >64 KiB single-line chunk fixture guarantees
-	//    meaningful checkpoints inside diff/LCS and MergeTextHunks (not just split).
+	// 1. Larger interior DP mismatch block (40 lines per side -> 41x41 DP table
+	//    per side) + >64 KiB single-line chunk fixture so removing DP table-fill
+	//    polls drops >150 calls and fails the checkpoint minimum and sweep.
+	var dpBaseBuf, dpLeftBuf, dpRightBuf, dpWantBuf bytes.Buffer
+	dpBaseBuf.WriteString("p\n")
+	dpLeftBuf.WriteString("p\n")
+	dpRightBuf.WriteString("p\n")
+	dpWantBuf.WriteString("p\n")
+	for i := 0; i < 40; i++ {
+		bLine := fmt.Sprintf("base-%02d\n", i)
+		lLine := fmt.Sprintf("left-%02d\n", i)
+		dpBaseBuf.WriteString(bLine)
+		dpLeftBuf.WriteString(lLine)
+		dpRightBuf.WriteString(bLine)
+		dpWantBuf.WriteString(lLine)
+	}
 	longSpan := string(bytes.Repeat([]byte("z"), 70000))
-	dpBase := []byte("p\nx\ny\nz\n" + longSpan + "\ns\n")
-	dpLeft := []byte("p\nX\ny\nz\n" + longSpan + "\ns\n")
-	dpRight := []byte("p\nx\ny\nZ\n" + longSpan + "\ns\n")
-	dpWant := []byte("p\nX\ny\nZ\n" + longSpan + "\ns\n")
-	dpBudget := ThreeWayTextBudget{Bytes: 256 << 10, Lines: 64, Cells: 1024, Hunks: 16}
+	dpBaseBuf.WriteString(longSpan + "\n")
+	dpLeftBuf.WriteString(longSpan + "\n")
+	dpRightBuf.WriteString(longSpan + "\n")
+	dpWantBuf.WriteString(longSpan + "\n")
+	for i := 0; i < 40; i++ {
+		bLine := fmt.Sprintf("tail-base-%02d\n", i)
+		rLine := fmt.Sprintf("tail-right-%02d\n", i)
+		dpBaseBuf.WriteString(bLine)
+		dpLeftBuf.WriteString(bLine)
+		dpRightBuf.WriteString(rLine)
+		dpWantBuf.WriteString(rLine)
+	}
+	dpBaseBuf.WriteString("s\n")
+	dpLeftBuf.WriteString("s\n")
+	dpRightBuf.WriteString("s\n")
+	dpWantBuf.WriteString("s\n")
+
+	dpBase, dpLeft, dpRight, dpWant := dpBaseBuf.Bytes(), dpLeftBuf.Bytes(), dpRightBuf.Bytes(), dpWantBuf.Bytes()
+	dpBudget := ThreeWayTextBudget{Bytes: 512 << 10, Lines: 512, Cells: 16384, Hunks: 32}
 
 	dpProbe := &textCancelContext{Context: context.Background(), cancel: func() {}}
 	dpGot, dpConflict, err := MergeText(dpProbe, dpBase, dpLeft, dpRight, dpBudget)
 	if err != nil || dpConflict != nil || !bytes.Equal(dpGot, dpWant) {
 		t.Fatalf("dp probe failed: err=%v conflict=%v", err, dpConflict)
 	}
-	// 18 split lines (3*6) + prefix/suffix/DP/backtrack + MergeTextHunks chunks (>= 40 checkpoints).
-	if dpProbe.calls < 40 {
-		t.Fatalf("expected >=40 checkpoints across split/diff/LCS/merge chunks, got %d", dpProbe.calls)
+	// 3*83 = 249 split calls + >= 160 DP table polls + backtrack + MergeTextHunks chunks.
+	// Without DP table-fill polls, total calls are < 350.
+	const dpMinCalls = 420
+	if dpProbe.calls < dpMinCalls {
+		t.Fatalf("expected >=%d checkpoints across split/DP-fill/backtrack/merge chunks, got %d", dpMinCalls, dpProbe.calls)
 	}
+	// Sweep all post-split checkpoints (250..dpProbe.calls) plus entry checkpoints.
 	for point := 1; point <= dpProbe.calls; point++ {
+		if point > 10 && point <= 249 {
+			continue
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		c := &textCancelContext{Context: ctx, cancel: cancel, cancelAt: point}
 		got, gotConflict, err := MergeText(c, dpBase, dpLeft, dpRight, dpBudget)
@@ -471,7 +511,7 @@ func TestThreeWayTextCancellationEveryPhase(t *testing.T) {
 		}
 	}
 
-	// 2. Multi-line fixture sweeping every post-split checkpoint (diff/LCS/merge).
+	// 2. Multi-line fixture sweeping post-split checkpoints (diff/LCS/merge).
 	var baseBuf, leftBuf, rightBuf bytes.Buffer
 	for i := 0; i < 600; i++ {
 		line := fmt.Sprintf("line-%04d-0123456789abcdef0123456789abcdef0123456789abcdef\n", i)
@@ -502,7 +542,6 @@ func TestThreeWayTextCancellationEveryPhase(t *testing.T) {
 	if probe.calls <= splitCalls+50 {
 		t.Fatalf("expected substantial post-split checkpoints (>%d), got %d", splitCalls+50, probe.calls)
 	}
-	// Sweep all post-split checkpoints in diff/LCS/MergeTextHunks.
 	for point := splitCalls + 1; point <= probe.calls; point++ {
 		if point < probe.calls-30 && (point-splitCalls)%29 != 0 {
 			continue
@@ -543,25 +582,38 @@ func TestCanonicalTextMergeMidDecodeCancellationAndIndependence(t *testing.T) {
 	ids, frames := canonicalMergeInputs(t, inputs)
 	budget := ThreeWayTextBudget{Bytes: 256 << 10, Lines: 4096, Cells: 4000000, Hunks: 64}
 
-	// Prove DecodeBlob itself honors ctx before subsequent frames or MergeText are reached:
-	// corrupt frame[1] fails decoding unless ctx cancels mid-DecodeBlob on frame[0],
-	// and corrupt frame[2] fails decoding unless ctx cancels mid-DecodeBlob on frame[1].
+	// Measure exact DecodeBlob ctx.Err() polls on frames[0] and frames[1] directly.
+	var decodeCalls [2]int
+	for side := 0; side < 2; side++ {
+		dProbe := &textCancelContext{Context: context.Background(), cancel: func() {}}
+		if _, err := model.DecodeBlob(dProbe, bytes.NewReader(frames[side]), ids[side], io.Discard, budget.Bytes); err != nil {
+			t.Fatalf("DecodeBlob probe side %d failed: %v", side, err)
+		}
+		if dProbe.calls < 4 {
+			t.Fatalf("expected >=4 DecodeBlob polls on >40 KiB side %d, got %d", side, dProbe.calls)
+		}
+		decodeCalls[side] = dProbe.calls
+	}
+
+	// Prove DecodeBlob honors ctx across EVERY header and payload chunk poll
+	// on frame[0] (when frame[1] is corrupt) and frame[1] (when frame[2] is corrupt).
 	for _, corruptSide := range []int{1, 2} {
 		badFrames := frames
-		badFrames[corruptSide] = []byte{0} // invalid canonical frame
-		// Uncanceled must fail with corrupt-frame error, never nil.
+		badFrames[corruptSide] = []byte{0}
 		if got, c, err := MergeCanonicalText(context.Background(), ids, badFrames, budget); err == nil || errors.Is(err, context.Canceled) || got != nil || c != nil {
 			t.Fatalf("corrupt side %d: unexpected err=%v got=%v c=%v", corruptSide, err, got, c)
 		}
-		// Each >40 KiB frame takes 2 DecodeBlob chunk polls (plus 1 entry poll before DecodeBlob).
-		// Canceling at entry+1..corruptSide*2 must abort inside DecodeBlob before reaching badFrames[corruptSide].
-		for point := 1; point <= 1+corruptSide*2; point++ {
+		limit := 1 + decodeCalls[0]
+		if corruptSide == 2 {
+			limit += decodeCalls[1]
+		}
+		for point := 1; point <= limit; point++ {
 			ctx, cancel := context.WithCancel(context.Background())
 			c := &textCancelContext{Context: ctx, cancel: cancel, cancelAt: point}
 			got, gotConflict, err := MergeCanonicalText(c, ids, badFrames, budget)
 			cancel()
 			if !errors.Is(err, context.Canceled) || got != nil || gotConflict != nil {
-				t.Fatalf("corruptSide=%d checkpoint=%d: expected context.Canceled before reaching corrupt frame, got err=%v", corruptSide, point, err)
+				t.Fatalf("corruptSide=%d checkpoint=%d/%d: expected context.Canceled before reaching corrupt frame, got err=%v", corruptSide, point, limit, err)
 			}
 		}
 	}
