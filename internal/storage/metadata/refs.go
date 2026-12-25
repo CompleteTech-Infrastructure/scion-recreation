@@ -148,9 +148,9 @@ func RefCASRequestDigest(ctx context.Context, s Scope, r RefCAS) ([32]byte, erro
 	return i.digest, nil
 }
 
-// NewRefCASIntent validates r and requires Mutation.RequestDigest to match the
+// VerifyRefCASIntent validates r and requires Mutation.RequestDigest to match the
 // recomputed canonical intent digest.
-func NewRefCASIntent(ctx context.Context, s Scope, r RefCAS) (RefCASIntent, error) {
+func VerifyRefCASIntent(ctx context.Context, s Scope, r RefCAS) (RefCASIntent, error) {
 	i, err := refCASIntent(ctx, s, r)
 	if err != nil {
 		return RefCASIntent{}, err

@@ -118,7 +118,7 @@ func (p *memoryRefPort) CASRef(ctx context.Context, s metadata.Scope, r metadata
 	commit := func() (metadata.RefValue, error) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if _, err := metadata.NewRefCASIntent(ctx, s, r); err != nil {
+		if _, err := metadata.VerifyRefCASIntent(ctx, s, r); err != nil {
 			return metadata.RefValue{}, err
 		}
 		mKey := casMutationKey{repo: s.Repository, principal: s.Principal, key: r.Mutation.Key}
@@ -339,25 +339,25 @@ func TestRefCASIntentDigestOracleBoundsAndOwnership(t *testing.T) {
 		}
 	}
 
-	// Mismatched asserted digest must fail closed in NewRefCASIntent and PrepareRefCAS.
-	if intent, err := metadata.NewRefCASIntent(ctx, s, req); err != metadata.ErrInvalidArgument || intent != (metadata.RefCASIntent{}) {
-		t.Fatalf("NewRefCASIntent accepted forged digest: %+v, %v", intent, err)
+	// Mismatched asserted digest must fail closed in VerifyRefCASIntent and PrepareRefCAS.
+	if intent, err := metadata.VerifyRefCASIntent(ctx, s, req); err != metadata.ErrInvalidArgument || intent != (metadata.RefCASIntent{}) {
+		t.Fatalf("VerifyRefCASIntent accepted forged digest: %+v, %v", intent, err)
 	}
 	if prepared, err := metadata.PrepareRefCAS(ctx, s, req); err != metadata.ErrInvalidArgument || prepared != (metadata.RefCAS{}) {
 		t.Fatalf("PrepareRefCAS accepted forged digest: %+v, %v", prepared, err)
 	}
 
-	// Zero RequestDigest is populated by PrepareRefCAS; exact match succeeds in NewRefCASIntent.
+	// Zero RequestDigest is populated by PrepareRefCAS; exact match succeeds in VerifyRefCASIntent.
 	req.Mutation.RequestDigest = [32]byte{}
 	prepared, err := metadata.PrepareRefCAS(ctx, s, req)
 	if err != nil || prepared.Mutation.RequestDigest != want {
 		t.Fatalf("PrepareRefCAS = (%+v, %v)", prepared, err)
 	}
-	intent, err := metadata.NewRefCASIntent(ctx, s, prepared)
+	intent, err := metadata.VerifyRefCASIntent(ctx, s, prepared)
 	if err != nil || intent.Validate() != nil || intent.Digest() != want ||
 		intent.Repository() != s.Repository || intent.Name() != req.Name ||
 		intent.MutationKey() != req.Mutation.Key || intent.Target() != req.Target {
-		t.Fatalf("NewRefCASIntent = (%+v, %v)", intent, err)
+		t.Fatalf("VerifyRefCASIntent = (%+v, %v)", intent, err)
 	}
 	if (metadata.RefCASIntent{}).Validate() == nil {
 		t.Fatal("zero RefCASIntent accepted")
@@ -382,7 +382,7 @@ func TestRefCASIntentDigestOracleBoundsAndOwnership(t *testing.T) {
 	if unsafe.StringData(ownedReq.Mutation.Key) == unsafe.StringData(largeKey) {
 		t.Error("PrepareRefCAS mutation key retains caller backing")
 	}
-	ownedIntent, err := metadata.NewRefCASIntent(ctx, s, ownedReq)
+	ownedIntent, err := metadata.VerifyRefCASIntent(ctx, s, ownedReq)
 	if err != nil {
 		t.Fatal(err)
 	}
