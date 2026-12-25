@@ -32,7 +32,7 @@ func setupPostgresAuthorizerFixture(t *testing.T, maxOps int) *postgresAuthorize
 
 	p := f.policy(adminCreds, writerCreds)
 	p.Repository.Roles = []authz.RepositoryRole{
-		{Name: "admin", Allow: []authz.RepositoryCapability{authz.RepositoryAdmin, authz.RepositoryMetadataRead, authz.RepositoryRead, authz.RepositoryWrite}},
+		{Name: "admin", Allow: []authz.RepositoryCapability{authz.RepositoryAdmin, authz.RepositoryMetadataRead, authz.RepositoryRead, authz.RepositoryWrite, authz.RepositoryHistoryRead}},
 		{Name: "writer", Allow: []authz.RepositoryCapability{authz.RepositoryMetadataRead, authz.RepositoryRead, authz.RepositoryWrite}},
 		{Name: "reader", Allow: []authz.RepositoryCapability{authz.RepositoryMetadataRead, authz.RepositoryRead}},
 	}
@@ -191,6 +191,34 @@ func TestPostgresAuthorizerValidationAndLegacyBoundaries(t *testing.T) {
 			t.Fatalf("legacy Recheck(%q) succeeded: %v", forbidden, err)
 		}
 	}
+	if err := fix.auth.Authorize(writerCtx, scope, "metadata-read"); err != nil {
+		t.Fatalf("legacy Authorize(metadata-read): %v", err)
+	}
+	if err := fix.auth.Recheck(writerCtx, tx, scope, "metadata-read"); err != nil {
+		t.Fatalf("legacy Recheck(metadata-read): %v", err)
+	}
+	// Writer lacks RepositoryHistoryRead (default-deny), whereas admin has it.
+	if err := fix.auth.Authorize(writerCtx, scope, "history-read"); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("legacy Authorize(history-read) bypassed default deny: %v", err)
+	}
+	if err := fix.auth.Recheck(writerCtx, tx, scope, "history-read"); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("legacy Recheck(history-read) bypassed default deny: %v", err)
+	}
+	adminCreds := fix.mgmt.credentials("admin", 1)
+	adminCtx, err := fix.store.Authenticate(context.Background(), adminCreds.Identity, adminCreds.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminScope, err := fix.store.MetadataScope(adminCtx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fix.auth.Authorize(adminCtx, adminScope, "history-read"); err != nil {
+		t.Fatalf("admin legacy Authorize(history-read): %v", err)
+	}
+	if err := fix.auth.Recheck(adminCtx, tx, adminScope, "history-read"); err != nil {
+		t.Fatalf("admin legacy Recheck(history-read): %v", err)
+	}
 	if err := fix.auth.Authorize(writerCtx, scope, "read"); err != nil {
 		t.Fatalf("legacy Authorize(read): %v", err)
 	}
@@ -202,6 +230,42 @@ func TestPostgresAuthorizerValidationAndLegacyBoundaries(t *testing.T) {
 	}
 	if err := tx.Rollback(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+
+	// Cancellation/deadline rejection across all 6 authorization entrypoints.
+	canceledCtx, cancelFn := context.WithCancel(writerCtx)
+	cancelFn()
+	txCancel := guardTx(t, fix.mgmt, pgx.TxOptions{})
+	defer txCancel.Rollback(context.Background())
+	if err := fix.auth.Authorize(canceledCtx, scope, "read"); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("canceled Authorize: %v", err)
+	}
+	if err := fix.auth.AuthorizeIntent(canceledCtx, scope, statusIntent); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("canceled AuthorizeIntent: %v", err)
+	}
+	if err := fix.auth.Recheck(canceledCtx, txCancel, scope, "read"); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("canceled Recheck: %v", err)
+	}
+	if err := fix.auth.RecheckIntent(canceledCtx, txCancel, scope, statusIntent); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("canceled RecheckIntent: %v", err)
+	}
+	if err := fix.auth.RecheckIntent(writerCtx, txCancel, scope, statusIntent); err != nil {
+		t.Fatal(err)
+	}
+	expiredCtx, expireFn := context.WithDeadline(writerCtx, time.Now().Add(-time.Millisecond))
+	defer expireFn()
+	if err := fix.auth.RequirePath(expiredCtx, txCancel, scope, statusIntent, authz.PathSelector{Path: []byte("a/file")}, authz.PathRead); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("expired RequirePath: %v", err)
+	}
+	txCancel2 := guardTx(t, fix.mgmt, pgx.TxOptions{})
+	defer txCancel2.Rollback(context.Background())
+	subCtx, subCancel := context.WithCancel(writerCtx)
+	if err := fix.auth.RecheckIntent(subCtx, txCancel2, scope, statusIntent); err != nil {
+		t.Fatal(err)
+	}
+	subCancel()
+	if err := fix.auth.FinalizeIntent(subCtx, txCancel2, scope, statusIntent); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("canceled FinalizeIntent: %v", err)
 	}
 
 	// Closed Store/PostgresAuthorizer fails closed.
@@ -276,6 +340,71 @@ func TestPostgresAuthorizerIntentPathsAndCapabilities(t *testing.T) {
 	if err := fix.auth.RequirePath(writerCtx, tx, writerScope, pubIntent, authz.PathSelector{Path: []byte(`a\b`)}, authz.PathRead); err != nil {
 		t.Fatalf("writer RequirePath literal backslash allowed: %v", err)
 	}
+	// Raw-byte isolation, default-deny, hidden-vs-missing consistency, and self-escalation denial.
+	for _, tc := range []struct {
+		name string
+		path []byte
+	}{
+		{"a_sibling", []byte("a-sibling")},
+		{"nfd_not_nfc", []byte{0x65, 0xcc, 0x81}},
+		{"hidden_private", []byte("a/private/secret")},
+		{"unregistered_absent", []byte("unregistered/absent")},
+	} {
+		txIso := guardTx(t, fix.mgmt, pgx.TxOptions{})
+		if err := fix.auth.RecheckIntent(writerCtx, txIso, writerScope, pubIntent); err != nil {
+			t.Fatal(err)
+		}
+		if err := fix.auth.RequirePath(writerCtx, txIso, writerScope, pubIntent, authz.PathSelector{Path: tc.path}, authz.PathRead); !errors.Is(err, metadata.ErrPermissionDenied) {
+			t.Fatalf("%s: got %v, want ErrPermissionDenied", tc.name, err)
+		}
+		fix.auth.ReleaseIntent(txIso)
+		_ = txIso.Rollback(context.Background())
+	}
+	// Non-admin writer cannot escalate itself via CompareAndSwapPolicy.
+	expected, next := fixtureHead(t, fix.mgmt, fix.policy), nextFixturePolicy(t, fix.policy)
+	if _, err := fix.admin.CompareAndSwapPolicy(context.Background(), fix.writer, expected, next, fixtureRequest(9)); err == nil {
+		t.Fatal("writer self-escalated policy via CompareAndSwapPolicy")
+	}
+
+	// Mismatch on RecheckIntent, RequirePath, or mixing legacy Recheck MUST
+	// poison the active guard so subsequent FinalizeIntent fails sticky.
+	t.Run("mismatch_poisons_active_guard", func(t *testing.T) {
+		txMis1 := guardTx(t, fix.mgmt, pgx.TxOptions{})
+		defer txMis1.Rollback(context.Background())
+		if err := fix.auth.RecheckIntent(writerCtx, txMis1, writerScope, pubIntent); err != nil {
+			t.Fatal(err)
+		}
+		if err := fix.auth.RecheckIntent(readerCtx, txMis1, writerScope, pubIntent); !errors.Is(err, metadata.ErrPermissionDenied) {
+			t.Fatalf("mismatched RecheckIntent: %v", err)
+		}
+		if err := fix.auth.FinalizeIntent(writerCtx, txMis1, writerScope, pubIntent); !errors.Is(err, metadata.ErrPermissionDenied) {
+			t.Fatalf("mismatched RecheckIntent did not poison guard: %v", err)
+		}
+
+		txMis2 := guardTx(t, fix.mgmt, pgx.TxOptions{})
+		defer txMis2.Rollback(context.Background())
+		if err := fix.auth.RecheckIntent(writerCtx, txMis2, writerScope, pubIntent); err != nil {
+			t.Fatal(err)
+		}
+		if err := fix.auth.RequirePath(writerCtx, txMis2, writerScope, statusIntent, authz.PathSelector{Path: []byte("a/file")}, authz.PathRead); !errors.Is(err, metadata.ErrPermissionDenied) {
+			t.Fatalf("mismatched RequirePath: %v", err)
+		}
+		if err := fix.auth.FinalizeIntent(writerCtx, txMis2, writerScope, pubIntent); !errors.Is(err, metadata.ErrPermissionDenied) {
+			t.Fatalf("mismatched RequirePath did not poison guard: %v", err)
+		}
+
+		txMis3 := guardTx(t, fix.mgmt, pgx.TxOptions{})
+		defer txMis3.Rollback(context.Background())
+		if err := fix.auth.RecheckIntent(writerCtx, txMis3, writerScope, pubIntent); err != nil {
+			t.Fatal(err)
+		}
+		if err := fix.auth.Recheck(writerCtx, txMis3, writerScope, "read"); !errors.Is(err, metadata.ErrPermissionDenied) {
+			t.Fatalf("mixed legacy Recheck: %v", err)
+		}
+		if err := fix.auth.FinalizeIntent(writerCtx, txMis3, writerScope, pubIntent); !errors.Is(err, metadata.ErrPermissionDenied) {
+			t.Fatalf("mixed legacy Recheck did not poison guard: %v", err)
+		}
+	})
 	// Sticky denial check after explicit deny precedence (a/private denies a/private/docs/x).
 	txDeny := guardTx(t, fix.mgmt, pgx.TxOptions{})
 	if err := fix.auth.RecheckIntent(writerCtx, txDeny, writerScope, pubIntent); err != nil {
@@ -524,12 +653,35 @@ func TestPostgresAuthorizerPrunesEndedTxsAndBacksOpenPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1) Repeated RecheckIntent + Rollback without calling FinalizeIntent never leaks slots.
+	// 1a) Repeated RecheckIntent + Rollback reusing one connection never leaks slots.
+	reuseConn, err := pgx.Connect(context.Background(), fix.mgmt.dsn(fix.mgmt.roles.Serving))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reuseConn.Close(context.Background())
+	for i := 0; i < 12; i++ {
+		tx, err := reuseConn.Begin(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fix.auth.RecheckIntent(readerCtx, tx, scope, intent); err != nil {
+			_ = tx.Rollback(context.Background())
+			t.Fatalf("reuseConn iteration %d RecheckIntent: %v", i, err)
+		}
+		if err := tx.Rollback(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1b) Repeated RecheckIntent + Rollback with per-tx context cancellation never leaks slots.
 	for i := 0; i < 12; i++ {
 		tx := guardTx(t, fix.mgmt, pgx.TxOptions{})
-		if err := fix.auth.RecheckIntent(readerCtx, tx, scope, intent); err != nil {
-			t.Fatalf("iteration %d RecheckIntent: %v", i, err)
+		txCtx, txCancel := context.WithCancel(readerCtx)
+		if err := fix.auth.RecheckIntent(txCtx, tx, scope, intent); err != nil {
+			txCancel()
+			t.Fatalf("per-tx ctx iteration %d RecheckIntent: %v", i, err)
 		}
+		txCancel()
 		if err := tx.Rollback(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -544,7 +696,7 @@ func TestPostgresAuthorizerPrunesEndedTxsAndBacksOpenPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pgStore.Close()
-	ownerStore, err := metadata.OpenPostgres(context.Background(), fix.mgmt.dsn("complete"), fix.auth, preflight)
+	ownerStore, err := metadata.OpenPostgres(context.Background(), fix.mgmt.dsn(fix.mgmt.admin.Config().User), fix.auth, preflight)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,6 +739,128 @@ func TestPostgresAuthorizerPrunesEndedTxsAndBacksOpenPostgres(t *testing.T) {
 		}
 		if err := tx.Commit(context.Background()); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestPostgresAuthorizerConcurrentRaceNoDataRace(t *testing.T) {
+	fix := setupPostgresAuthorizerFixture(t, 12)
+	writerCtx, err := fix.store.Authenticate(context.Background(), fix.writer.Identity, fix.writer.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := fix.store.MetadataScope(writerCtx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusIntent, err := metadata.NewPublicationStatusIntent(writerCtx, scope, "race-status")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hammer legacy Recheck + Commit/Rollback, RecheckIntent + RequirePath +
+	// FinalizeIntent + Commit/Rollback, and Authorize/AuthorizeIntent concurrently
+	// on the same *PostgresAuthorizer under -race.
+	var wg sync.WaitGroup
+	errs := make(chan error, 12)
+	for g := 0; g < 2; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := pgx.Connect(context.Background(), fix.mgmt.dsn(fix.mgmt.roles.Serving))
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer c.Close(context.Background())
+			for i := 0; i < 6; i++ {
+				tx, err := c.Begin(context.Background())
+				if err != nil {
+					errs <- err
+					return
+				}
+				if err := fix.auth.Recheck(writerCtx, tx, scope, "read"); err != nil {
+					_ = tx.Rollback(context.Background())
+					errs <- err
+					return
+				}
+				var one int
+				if err := tx.QueryRow(context.Background(), `SELECT 1`).Scan(&one); err != nil {
+					_ = tx.Rollback(context.Background())
+					errs <- err
+					return
+				}
+				if i%2 == 0 {
+					if err := tx.Commit(context.Background()); err != nil {
+						errs <- err
+						return
+					}
+				} else if err := tx.Rollback(context.Background()); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	for g := 0; g < 2; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := pgx.Connect(context.Background(), fix.mgmt.dsn(fix.mgmt.roles.Serving))
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer c.Close(context.Background())
+			for i := 0; i < 6; i++ {
+				tx, err := c.Begin(context.Background())
+				if err != nil {
+					errs <- err
+					return
+				}
+				if err := fix.auth.RecheckIntent(writerCtx, tx, scope, statusIntent); err != nil {
+					_ = tx.Rollback(context.Background())
+					errs <- err
+					return
+				}
+				if err := fix.auth.RequirePath(writerCtx, tx, scope, statusIntent, authz.PathSelector{Path: []byte("a/file")}, authz.PathRead); err != nil {
+					_ = tx.Rollback(context.Background())
+					errs <- err
+					return
+				}
+				if err := fix.auth.FinalizeIntent(writerCtx, tx, scope, statusIntent); err != nil {
+					_ = tx.Rollback(context.Background())
+					errs <- err
+					return
+				}
+				if err := tx.Commit(context.Background()); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	for g := 0; g < 2; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				if err := fix.auth.Authorize(writerCtx, scope, "metadata-read"); err != nil {
+					errs <- err
+					return
+				}
+				if err := fix.auth.AuthorizeIntent(writerCtx, scope, statusIntent); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		if e != nil {
+			t.Fatal("concurrent authorizer race:", e)
 		}
 	}
 }

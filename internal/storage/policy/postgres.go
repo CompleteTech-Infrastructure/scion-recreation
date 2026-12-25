@@ -30,11 +30,10 @@ type PostgresAuthorizer struct {
 }
 
 type authorizerGuard struct {
-	guard  *CurrentGuard
-	ctx    context.Context
-	scope  metadata.Scope
-	intent metadata.OperationIntent
-	op     string
+	guard    *CurrentGuard
+	ctx      context.Context
+	conn     *pgx.Conn
+	deadline time.Time
 }
 
 // NewPostgresAuthorizer constructs a live policy-backed metadata authorizer.
@@ -68,7 +67,10 @@ func (a *PostgresAuthorizer) Close() error {
 	return nil
 }
 
-func (a *PostgresAuthorizer) pruneGuards() {
+// pruneGuards removes expired, canceled, closed, or same-connection-superseded
+// intent guards using only goroutine-safe fields (never inspecting another
+// goroutine's live pgx.Tx or pgConn state).
+func (a *PostgresAuthorizer) pruneGuards(currentTx pgx.Tx, currentConn *pgx.Conn) {
 	if a == nil {
 		return
 	}
@@ -76,7 +78,8 @@ func (a *PostgresAuthorizer) pruneGuards() {
 	a.mu.Lock()
 	var stale []*CurrentGuard
 	for tx, entry := range a.guards {
-		if a.closed.Load() || !currentRealTx(tx) || !now.Before(entry.guard.deadline) {
+		sameConnSuperseded := currentConn != nil && entry.conn == currentConn && tx != currentTx
+		if a.closed.Load() || !now.Before(entry.deadline) || entry.ctx.Err() != nil || sameConnSuperseded {
 			stale = append(stale, entry.guard)
 			delete(a.guards, tx)
 		}
@@ -114,7 +117,7 @@ func (a *PostgresAuthorizer) authorize(ctx context.Context, scope metadata.Scope
 	if a == nil || a.store == nil || a.closed.Load() {
 		return metadata.ErrPermissionDenied
 	}
-	a.pruneGuards()
+	a.pruneGuards(nil, nil)
 	want, err := a.store.MetadataScope(ctx, scope.PolicyVersion)
 	if err != nil || scope != want {
 		return metadata.ErrPermissionDenied
@@ -140,6 +143,9 @@ func (a *PostgresAuthorizer) authorize(ctx context.Context, scope metadata.Scope
 		if err != nil {
 			return metadata.ErrCorruptData
 		}
+		if _, err = authz.NewPathPolicy(p.Paths, g.repository); err != nil {
+			return metadata.ErrCorruptData
+		}
 		if err = g.requireRepository(minimum); err != nil {
 			return err
 		}
@@ -148,43 +154,6 @@ func (a *PostgresAuthorizer) authorize(ctx context.Context, scope metadata.Scope
 		}
 		return nil
 	})
-}
-
-func (a *PostgresAuthorizer) recheckEntry(ctx context.Context, tx pgx.Tx, scope metadata.Scope, intent metadata.OperationIntent, op string, minimum authz.RepositoryCapability) error {
-	if a == nil || a.store == nil || a.closed.Load() || !currentRealTx(tx) {
-		return metadata.ErrPermissionDenied
-	}
-	a.pruneGuards()
-	a.mu.Lock()
-	existing := a.guards[tx]
-	a.mu.Unlock()
-	if existing != nil {
-		if existing.op != op || existing.ctx != ctx || existing.scope != scope || existing.intent != intent {
-			return metadata.ErrPermissionDenied
-		}
-		return existing.guard.RequireRepository(ctx, tx, scope, intent, minimum)
-	}
-	var (
-		g   *CurrentGuard
-		err error
-	)
-	if op != "" {
-		g, err = a.store.recheckLegacyRead(ctx, tx, scope, minimum)
-	} else {
-		g, err = a.store.RecheckCurrent(ctx, tx, scope, intent)
-	}
-	if err != nil {
-		return err
-	}
-	a.mu.Lock()
-	if a.closed.Load() || a.guards[tx] != nil {
-		a.mu.Unlock()
-		_ = g.Close()
-		return metadata.ErrPermissionDenied
-	}
-	a.guards[tx] = &authorizerGuard{guard: g, ctx: ctx, scope: scope, intent: intent, op: op}
-	a.mu.Unlock()
-	return nil
 }
 
 // Authorize checks current PostgreSQL policy and enrollment for read-only
@@ -198,14 +167,33 @@ func (a *PostgresAuthorizer) Authorize(ctx context.Context, scope metadata.Scope
 	return a.authorize(ctx, scope, minimum)
 }
 
-// Recheck acquires and holds shared HEAD -> credential -> session fences in tx
-// for read-only legacy operations. Mutations must use RecheckIntent.
+// Recheck acquires shared HEAD -> credential -> session fences in tx for
+// read-only legacy operations, leaving PostgreSQL row locks and anchored
+// timeouts in force through commit/rollback and releasing the Go slot
+// immediately. Mixing onto an active intent guard poisons that guard.
 func (a *PostgresAuthorizer) Recheck(ctx context.Context, tx pgx.Tx, scope metadata.Scope, op string) error {
+	if a == nil || a.store == nil || a.closed.Load() || !currentRealTx(tx) {
+		return metadata.ErrPermissionDenied
+	}
+	conn := tx.Conn()
+	a.pruneGuards(tx, conn)
+	a.mu.Lock()
+	existing := a.guards[tx]
+	a.mu.Unlock()
+	if existing != nil {
+		// Poison the active intent guard before failing closed.
+		_ = existing.guard.RequireRepository(ctx, tx, scope, metadata.OperationIntent{}, authz.RepositoryMetadataRead)
+		return metadata.ErrPermissionDenied
+	}
 	minimum, ok := capabilityForOp(op)
 	if !ok {
 		return metadata.ErrPermissionDenied
 	}
-	return a.recheckEntry(ctx, tx, scope, metadata.OperationIntent{}, op, minimum)
+	g, err := a.store.recheckLegacyRead(ctx, tx, scope, minimum)
+	if g != nil {
+		_ = g.Close()
+	}
+	return err
 }
 
 // AuthorizeIntent verifies authentication, scope, intent validity and current
@@ -219,27 +207,58 @@ func (a *PostgresAuthorizer) AuthorizeIntent(ctx context.Context, scope metadata
 }
 
 // RecheckIntent acquires and retains shared policy/credential/session fences on
-// tx bound to the exact context, scope and OperationIntent until FinalizeIntent
-// or transaction termination.
+// tx bound to the exact context, scope and OperationIntent until FinalizeIntent,
+// ReleaseIntent, context cancellation/expiry, or connection reuse.
 func (a *PostgresAuthorizer) RecheckIntent(ctx context.Context, tx pgx.Tx, scope metadata.Scope, intent metadata.OperationIntent) error {
+	if a == nil || a.store == nil || a.closed.Load() || !currentRealTx(tx) {
+		return metadata.ErrPermissionDenied
+	}
+	conn := tx.Conn()
+	a.pruneGuards(tx, conn)
+	a.mu.Lock()
+	existing := a.guards[tx]
+	a.mu.Unlock()
 	minimum, ok := capabilityForIntent(intent)
+	if existing != nil {
+		if !ok || intent.Repository() != scope.Repository {
+			_ = existing.guard.RequireRepository(ctx, tx, scope, intent, authz.RepositoryMetadataRead)
+			return metadata.ErrPermissionDenied
+		}
+		return existing.guard.RequireRepository(ctx, tx, scope, intent, minimum)
+	}
 	if !ok || intent.Repository() != scope.Repository {
 		return metadata.ErrPermissionDenied
 	}
-	return a.recheckEntry(ctx, tx, scope, intent, "", minimum)
+	g, err := a.store.RecheckCurrent(ctx, tx, scope, intent)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	if a.closed.Load() || a.guards[tx] != nil {
+		a.mu.Unlock()
+		_ = g.Close()
+		return metadata.ErrPermissionDenied
+	}
+	a.guards[tx] = &authorizerGuard{guard: g, ctx: ctx, conn: g.conn, deadline: g.deadline}
+	a.mu.Unlock()
+	return nil
 }
 
 // RequirePath enforces path traversal/read/write policy under the active fenced
 // transaction guard established by RecheckIntent.
 func (a *PostgresAuthorizer) RequirePath(ctx context.Context, tx pgx.Tx, scope metadata.Scope, intent metadata.OperationIntent, selection authz.PathSelector, action authz.PathAction) error {
-	if a == nil || a.store == nil || a.closed.Load() || !currentRealTx(tx) || intent.Validate() != nil || intent.Repository() != scope.Repository {
+	if a == nil || a.store == nil || a.closed.Load() || !currentRealTx(tx) {
 		return metadata.ErrPermissionDenied
 	}
-	a.pruneGuards()
+	a.pruneGuards(tx, tx.Conn())
 	a.mu.Lock()
 	entry := a.guards[tx]
 	a.mu.Unlock()
-	if entry == nil || entry.op != "" || entry.ctx != ctx || entry.scope != scope || entry.intent != intent {
+	if entry == nil {
+		return metadata.ErrPermissionDenied
+	}
+	if intent.Validate() != nil || intent.Repository() != scope.Repository {
+		_ = entry.guard.RequirePath(ctx, tx, scope, intent, selection, action)
 		return metadata.ErrPermissionDenied
 	}
 	return entry.guard.RequirePath(ctx, tx, scope, intent, selection, action)
@@ -251,7 +270,7 @@ func (a *PostgresAuthorizer) FinalizeIntent(ctx context.Context, tx pgx.Tx, scop
 	if a == nil || a.store == nil || a.closed.Load() || !currentRealTx(tx) || intent.Validate() != nil || intent.Repository() != scope.Repository {
 		return metadata.ErrPermissionDenied
 	}
-	a.pruneGuards()
+	a.pruneGuards(tx, tx.Conn())
 	a.mu.Lock()
 	entry := a.guards[tx]
 	if entry != nil {
@@ -262,8 +281,22 @@ func (a *PostgresAuthorizer) FinalizeIntent(ctx context.Context, tx pgx.Tx, scop
 		return metadata.ErrPermissionDenied
 	}
 	defer func() { _ = entry.guard.Close() }()
-	if entry.op != "" || entry.ctx != ctx || entry.scope != scope || entry.intent != intent {
-		return metadata.ErrPermissionDenied
-	}
 	return entry.guard.Finalize(ctx, tx, scope, intent)
+}
+
+// ReleaseIntent explicitly closes and releases the tracked guard for tx on
+// caller rollback or cleanup paths that do not call FinalizeIntent.
+func (a *PostgresAuthorizer) ReleaseIntent(tx pgx.Tx) {
+	if a == nil || !currentRealTx(tx) {
+		return
+	}
+	a.mu.Lock()
+	entry := a.guards[tx]
+	if entry != nil {
+		delete(a.guards, tx)
+	}
+	a.mu.Unlock()
+	if entry != nil {
+		_ = entry.guard.Close()
+	}
 }
