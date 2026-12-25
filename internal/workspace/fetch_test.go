@@ -918,3 +918,95 @@ func TestFetchWantedTreeAuthzPruningCorruptionBoundsAndEdgeCases(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFetchWantedTreeCodecBoundsBudgetContractAndPrefixFree(t *testing.T) {
+	ctx := context.Background()
+
+	// 1a. Reject GZIP expansion ratio slightly over 64:1 (ceils instead of floor bypass).
+	largeID, largeFrame := makeCanonicalBlob(t, bytes.Repeat([]byte{'A'}, 4096))
+	largeGZ := makeGzipBytes(t, largeFrame)
+	if uint64(len(largeFrame)) <= uint64(len(largeGZ))*objectrpc.MaxExpansionRatio {
+		t.Fatalf("expected >64:1 gzip fixture, frame=%d gz=%d", len(largeFrame), len(largeGZ))
+	}
+	largeDigest := sha256.Sum256(largeFrame)
+	largeRawTID, _ := largeID.TypedID().MarshalBinary()
+	fx := buildPersistedTreeFixture(t, map[string][]byte{"a.bin": bytes.Repeat([]byte{'A'}, 4096)})
+	selAll, _ := CompileSparseSelection(1, true, nil)
+
+	overRatioStore := &countingObjectStore{objects: map[model.TypedID]func() (objectrpc.StoredObject, error){
+		largeID.TypedID(): func() (objectrpc.StoredObject, error) {
+			return objectrpc.StoredObject{
+				Envelope: &objectsv1.ObjectEnvelope{
+					EnvelopeVersion:   objectrpc.EnvelopeVersion,
+					Codec:             objectsv1.StorageCodec_CODEC_GZIP,
+					ObjectKind:        objectsv1.ObjectKind_RAW_BLOB,
+					ObjectId:          &objectsv1.TypedObjectId{CanonicalTid: largeRawTID},
+					LogicalFrameBytes: uint64(len(largeFrame)),
+					LogicalSha256:     largeDigest[:],
+					EncodedBytes:      uint64(len(largeGZ)),
+				},
+				Reader: io.NopCloser(bytes.NewReader(largeGZ)),
+			}, nil
+		},
+	}}
+	if _, err := FetchWantedTree(ctx, fx.root, selAll, WantedTreeConfig{Trees: fx.staging, Objects: overRatioStore, Budget: DefaultWantedTreeBudget()}); !errors.Is(err, ErrFetchCorrupt) {
+		t.Fatalf("over-64:1 gzip ratio = %v, want ErrFetchCorrupt", err)
+	}
+
+	// 1b. Reject trailing garbage bytes appended after a valid gzip member.
+	smallID, smallFrame := makeCanonicalBlob(t, []byte("small-payload"))
+	smallDigest := sha256.Sum256(smallFrame)
+	smallRawTID, _ := smallID.TypedID().MarshalBinary()
+	smallWithTrail := append(makeGzipBytes(t, smallFrame), []byte("TRAILING-GARBAGE")...)
+	fxSmall := buildPersistedTreeFixture(t, map[string][]byte{"small.txt": []byte("small-payload")})
+	trailStore := &countingObjectStore{objects: map[model.TypedID]func() (objectrpc.StoredObject, error){
+		smallID.TypedID(): func() (objectrpc.StoredObject, error) {
+			return objectrpc.StoredObject{
+				Envelope: &objectsv1.ObjectEnvelope{
+					EnvelopeVersion:   objectrpc.EnvelopeVersion,
+					Codec:             objectsv1.StorageCodec_CODEC_GZIP,
+					ObjectKind:        objectsv1.ObjectKind_RAW_BLOB,
+					ObjectId:          &objectsv1.TypedObjectId{CanonicalTid: smallRawTID},
+					LogicalFrameBytes: uint64(len(smallFrame)),
+					LogicalSha256:     smallDigest[:],
+					EncodedBytes:      uint64(len(smallWithTrail)),
+				},
+				Reader: io.NopCloser(bytes.NewReader(smallWithTrail)),
+			}, nil
+		},
+	}}
+	if _, err := FetchWantedTree(ctx, fxSmall.root, selAll, WantedTreeConfig{Trees: fxSmall.staging, Objects: trailStore, Budget: DefaultWantedTreeBudget()}); !errors.Is(err, ErrFetchCorrupt) {
+		t.Fatalf("trailing gzip bytes = %v, want ErrFetchCorrupt", err)
+	}
+
+	// 2. Valid cached/fetched blob > budget.MaxObjectBytes returns ErrFetchBudget (not ErrFetchCorrupt).
+	if err := verifyCanonicalBlobFrame(ctx, smallID, smallFrame, uint64(len(smallFrame)-1)); !errors.Is(err, ErrFetchBudget) {
+		t.Fatalf("verifyCanonicalBlobFrame over maxBytes = %v, want ErrFetchBudget", err)
+	}
+	memStore, err := cache.OpenStore("", cache.Options{MaxMemoryBytes: 1 << 20, MaxObjectBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = memStore.Close() }()
+	blobCache, _ := NewCacheStoreBlobAdapter(memStore)
+	if err := blobCache.PutBlobFrame(ctx, smallID, smallFrame); err != nil {
+		t.Fatal(err)
+	}
+	tightObjBudget := DefaultWantedTreeBudget()
+	tightObjBudget.MaxObjectBytes = uint64(len(smallFrame) - 1)
+	if _, err := FetchWantedTree(ctx, fxSmall.root, selAll, WantedTreeConfig{Trees: fxSmall.staging, BlobCache: blobCache, Budget: tightObjBudget}); !errors.Is(err, ErrFetchBudget) {
+		t.Fatalf("cached blob over MaxObjectBytes = %v, want ErrFetchBudget", err)
+	}
+
+	// 3. Non-adjacent ancestor conflict ("a", "a-", "a/b") fails prefix-freedom check.
+	mkOp := func(raw string) model.Operation {
+		op, err := model.NewOperation(testPath(t, []byte(raw)), model.SetRegular, &smallID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return op
+	}
+	if err := validateSortedEntriesPrefixFree(ctx, []model.Operation{mkOp("a"), mkOp("a-"), mkOp("a/b")}); !errors.Is(err, ErrFetchCorrupt) {
+		t.Fatalf("non-adjacent ancestor conflict = %v, want ErrFetchCorrupt", err)
+	}
+}

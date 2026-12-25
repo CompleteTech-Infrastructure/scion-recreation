@@ -332,10 +332,11 @@ func FetchWantedTree(ctx context.Context, root derived.TreePageID, selection *Sp
 		return res, nil
 	}
 
-	entries, uniqueBlobs, err := traverseWantedTree(ctx, root, selection, cfg, budget, &res.Counters)
+	entries, err := traverseWantedTree(ctx, root, selection, cfg, budget, &res.Counters)
 	if err != nil {
 		return WantedTreeResult{Counters: res.Counters}, err
 	}
+	uniqueBlobs := collectUniqueBlobs(entries)
 	res.Counters.SelectedFiles = uint64(len(entries))
 	res.Counters.BlobsUnique = uint64(len(uniqueBlobs))
 
@@ -408,19 +409,17 @@ type fetchTreeWork struct {
 	appendEdge, exit        bool
 }
 
-func traverseWantedTree(ctx context.Context, root derived.TreePageID, selection *SparseSelection, cfg WantedTreeConfig, budget WantedTreeBudget, counters *WantedTreeCounters) ([]model.Operation, []model.BlobID, error) {
+func traverseWantedTree(ctx context.Context, root derived.TreePageID, selection *SparseSelection, cfg WantedTreeConfig, budget WantedTreeBudget, counters *WantedTreeCounters) ([]model.Operation, error) {
 	stack := []fetchTreeWork{{id: root}}
 	active := make(map[derived.TreePageID]bool)
 	seenPaths := make(map[string]struct{})
-	seenBlobs := make(map[model.BlobID]struct{})
 	var entries []model.Operation
-	var uniqueBlobs []model.BlobID
 	var path []byte
 	var totalTreeBytes uint64
 
 	for len(stack) > 0 {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		w := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -429,26 +428,26 @@ func traverseWantedTree(ctx context.Context, root derived.TreePageID, selection 
 			continue
 		}
 		if counters.TreePagesVisited == budget.TreePages {
-			return nil, nil, ErrFetchBudget
+			return nil, ErrFetchBudget
 		}
 		counters.TreePagesVisited++
 		if active[w.id] {
-			return nil, nil, errors.Join(ErrFetchCorrupt, derived.ErrTreePage)
+			return nil, errors.Join(ErrFetchCorrupt, derived.ErrTreePage)
 		}
 		if w.base > len(path) {
-			return nil, nil, errors.Join(ErrFetchCorrupt, derived.ErrTreePage)
+			return nil, errors.Join(ErrFetchCorrupt, derived.ErrTreePage)
 		}
 		path = path[:w.base]
 		if w.appendEdge {
 			if uint64(len(path)+1) > model.MaxPathBytes {
-				return nil, nil, errors.Join(ErrFetchCorrupt, derived.ErrTreePage)
+				return nil, errors.Join(ErrFetchCorrupt, derived.ErrTreePage)
 			}
 			path = append(path, w.edge)
 		}
 
 		frame, fromCache, err := loadTreePageFrame(ctx, w.id, cfg, budget.TreeBytes-totalTreeBytes)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		totalTreeBytes += uint64(len(frame))
 		if fromCache {
@@ -461,29 +460,29 @@ func traverseWantedTree(ctx context.Context, root derived.TreePageID, selection 
 
 		page, err := derived.DecodeTreePageAt(frame, w.id, path[:w.dirEnd], path[w.compStart:])
 		if err != nil {
-			return nil, nil, errors.Join(ErrFetchCorrupt, err)
+			return nil, errors.Join(ErrFetchCorrupt, err)
 		}
 		if !fromCache && cfg.TreeCache != nil {
 			if err := cfg.TreeCache.PutTreePage(ctx, w.id, frame); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 		}
 
 		if uint64(len(path)+len(page.Label)) > model.MaxPathBytes {
-			return nil, nil, errors.Join(ErrFetchCorrupt, derived.ErrTreePage)
+			return nil, errors.Join(ErrFetchCorrupt, derived.ErrTreePage)
 		}
 		active[w.id] = true
 		stack = append(stack, fetchTreeWork{id: w.id, exit: true})
 		path = append(path, page.Label...)
 
-		if err := handleTreePageTerminal(ctx, page, path, selection, cfg, budget, counters, &entries, &uniqueBlobs, seenPaths, seenBlobs); err != nil {
-			return nil, nil, err
+		if err := handleTreePageTerminal(ctx, page, path, selection, cfg, budget, &entries, seenPaths); err != nil {
+			return nil, err
 		}
 
 		for i := len(page.Children) - 1; i >= 0; i-- {
 			child := page.Children[i]
 			if err := ctx.Err(); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			var compPrefix []byte
 			compPrefix = append(compPrefix, path[w.compStart:]...)
@@ -493,7 +492,7 @@ func traverseWantedTree(ctx context.Context, root derived.TreePageID, selection 
 				continue
 			}
 			if len(stack) >= budget.MaxDepth {
-				return nil, nil, ErrFetchBudget
+				return nil, ErrFetchBudget
 			}
 			stack = append(stack, fetchTreeWork{
 				id:         child.ID,
@@ -508,16 +507,16 @@ func traverseWantedTree(ctx context.Context, root derived.TreePageID, selection 
 
 		if page.Tag == 4 {
 			if err := maybeQueueDirectorySubtree(ctx, page, path, w.components, selection, cfg, budget, counters, &stack); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 		}
 	}
 
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path().Compare(entries[j].Path()) < 0 })
 	if err := validateSortedEntriesPrefixFree(ctx, entries); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return entries, uniqueBlobs, nil
+	return entries, nil
 }
 
 func loadTreePageFrame(ctx context.Context, id derived.TreePageID, cfg WantedTreeConfig, remainingBytes uint64) ([]byte, bool, error) {
@@ -559,11 +558,8 @@ func handleTreePageTerminal(
 	selection *SparseSelection,
 	cfg WantedTreeConfig,
 	budget WantedTreeBudget,
-	counters *WantedTreeCounters,
 	entries *[]model.Operation,
-	uniqueBlobs *[]model.BlobID,
 	seenPaths map[string]struct{},
-	seenBlobs map[model.BlobID]struct{},
 ) error {
 	if page.Tag < 1 || page.Tag > 3 {
 		return nil
@@ -598,14 +594,26 @@ func handleTreePageTerminal(
 		return errors.Join(ErrFetchCorrupt, err)
 	}
 	*entries = append(*entries, op)
-	if _, exists := seenBlobs[page.Blob]; !exists {
-		if uint64(len(*uniqueBlobs)) >= budget.Blobs {
-			return ErrFetchBudget
-		}
-		seenBlobs[page.Blob] = struct{}{}
-		*uniqueBlobs = append(*uniqueBlobs, page.Blob)
-	}
 	return nil
+}
+
+func collectUniqueBlobs(entries []model.Operation) []model.BlobID {
+	if len(entries) == 0 {
+		return nil
+	}
+	seen := make(map[model.BlobID]struct{}, len(entries))
+	unique := make([]model.BlobID, 0, len(entries))
+	for _, op := range entries {
+		id, ok := op.Target()
+		if !ok {
+			continue
+		}
+		if _, exists := seen[id]; !exists {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	return unique
 }
 
 func maybeQueueDirectorySubtree(
@@ -659,18 +667,24 @@ func maybeQueueDirectorySubtree(
 }
 
 func validateSortedEntriesPrefixFree(ctx context.Context, entries []model.Operation) error {
-	for i := 1; i < len(entries); i++ {
+	seen := make(map[string]struct{}, len(entries))
+	for i, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		prev := entries[i-1].Path().Bytes()
-		cur := entries[i].Path().Bytes()
-		if bytes.Equal(prev, cur) {
+		cur := entry.Path().Bytes()
+		if i > 0 && bytes.Compare(entries[i-1].Path().Bytes(), cur) >= 0 {
 			return errors.Join(ErrFetchCorrupt, derived.ErrTreePage)
 		}
-		if len(cur) > len(prev) && bytes.HasPrefix(cur, prev) && cur[len(prev)] == '/' {
-			return errors.Join(ErrFetchCorrupt, derived.ErrTreePage)
+		raw := string(cur)
+		for j := 0; j < len(raw); j++ {
+			if raw[j] == '/' {
+				if _, ancestor := seen[raw[:j]]; ancestor {
+					return errors.Join(ErrFetchCorrupt, derived.ErrTreePage)
+				}
+			}
 		}
+		seen[raw] = struct{}{}
 	}
 	return nil
 }
@@ -915,18 +929,22 @@ func readAndVerifyStoredObject(ctx context.Context, id model.BlobID, stored obje
 		if env.EncodedBytes > objectrpc.MaxWholeEncodedBytes {
 			return nil, ErrFetchCorrupt
 		}
-		if env.LogicalFrameBytes/objectrpc.MaxExpansionRatio > env.EncodedBytes &&
-			env.LogicalFrameBytes > env.EncodedBytes*objectrpc.MaxExpansionRatio {
+		minEncoded := env.LogicalFrameBytes / objectrpc.MaxExpansionRatio
+		if env.LogicalFrameBytes%objectrpc.MaxExpansionRatio != 0 {
+			minEncoded++
+		}
+		if env.EncodedBytes < minEncoded {
 			return nil, ErrFetchCorrupt
 		}
-		gz, err := gzip.NewReader(bytes.NewReader(encoded))
+		br := bytes.NewReader(encoded)
+		gz, err := gzip.NewReader(br)
 		if err != nil {
 			return nil, ErrFetchCorrupt
 		}
 		gz.Multistream(false)
 		decoded, decErr := io.ReadAll(io.LimitReader(gz, int64(env.LogicalFrameBytes)+1))
 		closeErr := gz.Close()
-		if decErr != nil || closeErr != nil || uint64(len(decoded)) != env.LogicalFrameBytes {
+		if decErr != nil || closeErr != nil || uint64(len(decoded)) != env.LogicalFrameBytes || br.Len() != 0 {
 			return nil, ErrFetchCorrupt
 		}
 		frame = decoded
@@ -941,8 +959,11 @@ func readAndVerifyStoredObject(ctx context.Context, id model.BlobID, stored obje
 }
 
 func verifyCanonicalBlobFrame(ctx context.Context, id model.BlobID, frame []byte, maxBytes uint64) error {
-	if len(frame) < 22 || uint64(len(frame)) > maxBytes {
+	if len(frame) < 22 || uint64(len(frame)) > objectrpc.MaxWholeFrameBytes {
 		return ErrFetchCorrupt
+	}
+	if uint64(len(frame)) > maxBytes {
+		return ErrFetchBudget
 	}
 	if sha256.Sum256(frame) != id.TypedID().Digest() {
 		return ErrFetchCorrupt
