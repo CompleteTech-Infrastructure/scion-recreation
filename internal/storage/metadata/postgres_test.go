@@ -9,9 +9,12 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"canopy.local/canopy/internal/model"
 )
 
 type pgTrust struct {
@@ -375,4 +378,503 @@ func TestPostgresOperationalSchemaDriftReal(t *testing.T) {
 			}
 		})
 	}
+}
+
+type pgIntentTrust struct {
+	mu           sync.Mutex
+	denyAuthz    bool
+	denyRecheck  bool
+	denyFinalize bool
+	failTransfer bool
+	lastOp       string
+	lastIntent   OperationIntent
+	transferred  int
+	released     int
+	releaseCalls int
+	preflights   int
+}
+
+func (a *pgIntentTrust) Authorize(context.Context, Scope, string) error {
+	return ErrPermissionDenied
+}
+func (a *pgIntentTrust) Recheck(context.Context, pgx.Tx, Scope, string) error {
+	return ErrPermissionDenied
+}
+func (a *pgIntentTrust) AuthorizeIntent(ctx context.Context, s Scope, i OperationIntent) error {
+	if i.Validate() != nil || i.Repository() != s.Repository {
+		return ErrPermissionDenied
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.denyAuthz {
+		return ErrPermissionDenied
+	}
+	a.lastOp = "authorize"
+	a.lastIntent = i
+	return nil
+}
+func (a *pgIntentTrust) RecheckIntent(ctx context.Context, tx pgx.Tx, s Scope, i OperationIntent) error {
+	if i.Validate() != nil || i.Repository() != s.Repository {
+		return ErrPermissionDenied
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.denyRecheck {
+		return ErrPermissionDenied
+	}
+	a.lastOp = "recheck"
+	a.lastIntent = i
+	return nil
+}
+func (a *pgIntentTrust) FinalizeIntent(ctx context.Context, tx pgx.Tx, s Scope, i OperationIntent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if i.Validate() != nil || i.Repository() != s.Repository {
+		return ErrPermissionDenied
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.denyFinalize {
+		return ErrPermissionDenied
+	}
+	a.lastOp = "finalize"
+	a.lastIntent = i
+	return nil
+}
+func (a *pgIntentTrust) Publication(ctx context.Context, s Scope, r PublishRequest) (PostgresRetention, error) {
+	a.mu.Lock()
+	a.preflights++
+	a.mu.Unlock()
+	return &pgTestRetention{owner: a}, nil
+}
+func (a *pgIntentTrust) Derived(context.Context, Scope, DerivedWrite) (PostgresRetention, error) {
+	return nil, ErrFailedPrecondition
+}
+
+type pgTestRetention struct {
+	owner       *pgIntentTrust
+	transferred bool
+	released    bool
+}
+
+func (r *pgTestRetention) Transfer(ctx context.Context, tx pgx.Tx) error {
+	r.owner.mu.Lock()
+	defer r.owner.mu.Unlock()
+	if r.owner.failTransfer {
+		return ErrUnavailable
+	}
+	if r.released {
+		return ErrFailedPrecondition
+	}
+	r.transferred = true
+	r.owner.transferred++
+	return nil
+}
+func (r *pgTestRetention) Release(ctx context.Context) error {
+	r.owner.mu.Lock()
+	defer r.owner.mu.Unlock()
+	r.owner.releaseCalls++
+	if !r.transferred && !r.released {
+		r.released = true
+		r.owner.released++
+	}
+	return nil
+}
+
+func postgresPublishFixture(t *testing.T) (*Postgres, *pgx.Conn, *pgIntentTrust) {
+	t.Helper()
+	dsn := os.Getenv("SCION_POSTGRES_TEST_DSN")
+	if dsn == "" {
+		t.Skip("requires real isolated PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	admin, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal("admin connection failed")
+	}
+	name := fmt.Sprintf("scion_meta_pub_%d", time.Now().UnixNano())
+	if _, err = admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()); err != nil {
+		closePostgres(admin)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if _, e := admin.Exec(cleanup, "DROP DATABASE "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)"); e != nil {
+			t.Error(e)
+		}
+		closePostgres(admin)
+	})
+	trust := &pgIntentTrust{}
+	p, err := OpenPostgres(ctx, dsn, trust, trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.config.Database = name
+	t.Cleanup(func() { p.Close() })
+	c, err := p.connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closePostgres(c) })
+	if err = p.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.InitializePublicationSupportSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return p, c, trust
+}
+
+func buildPublishReq(t *testing.T, s Scope, key string, event EventID, msg []byte, parents ...model.ChangesetID) PublishRequest {
+	t.Helper()
+	cs, err := model.NewChangeset(model.ChangesetInput{RepoID: s.Repository, Message: msg, Parents: parents})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := model.HashChangeset(context.Background(), cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := PublishRequest{Mutation: Mutation{Key: key}, ID: id, Changeset: cs, Event: event}
+	digest, err := PublicationRequestDigest(context.Background(), s, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Mutation.RequestDigest = digest
+	return req
+}
+
+func TestPostgresPublishReplayContentReuseAndParentsReal(t *testing.T) {
+	p, c, trust := postgresPublishFixture(t)
+	ctx := context.Background()
+	s := Scope{Repository: [16]byte{0x01, 0xff}, Principal: "principal-a", Session: "sess-a"}
+
+	// Require PostgresIntentAuthorization; never fall back to PostgresAuthorization.
+	legacyP := &Postgres{config: p.config.Copy(), auth: &pgTrust{}, preflight: trust, slots: make(chan struct{}, 4)}
+	rootReq := buildPublishReq(t, s, "k-root", "evt-root", []byte("root"))
+	if _, err := legacyP.Publish(ctx, s, rootReq); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("legacy PostgresAuthorization allowed Publish: %v", err)
+	}
+
+	// Missing parent must fail ErrFailedPrecondition with zero partial writes and release retention.
+	missingParentReq := buildPublishReq(t, s, "k-orphan", "evt-orphan", []byte("orphan"), rootReq.ID)
+	if _, err := p.Publish(ctx, s, missingParentReq); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("missing parent Publish: got %v, want ErrFailedPrecondition", err)
+	}
+	var pubCount, mutCount, outboxCount int
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM scion_metadata.publications`).Scan(&pubCount); err != nil || pubCount != 0 {
+		t.Fatalf("partial publications after missing parent: %d %v", pubCount, err)
+	}
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM scion_metadata_support.outbox`).Scan(&outboxCount); err != nil || outboxCount != 0 {
+		t.Fatalf("partial outbox after missing parent: %d %v", outboxCount, err)
+	}
+	if _, err := p.GetPublicationStatus(ctx, s, "k-orphan"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("failed publish fabricated status: %v", err)
+	}
+
+	// Publish root cleanly: inserts publications, mutations, outbox, and transfers retention.
+	pubRoot, err := p.Publish(ctx, s, rootReq)
+	if err != nil {
+		t.Fatal("root Publish:", err)
+	}
+	if pubRoot.Repository != s.Repository || pubRoot.Changeset != rootReq.ID || pubRoot.Event != rootReq.Event || pubRoot.ID == "" {
+		t.Fatalf("unexpected Publication: %+v", pubRoot)
+	}
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM scion_metadata_support.outbox WHERE repository=$1 AND event=$2 AND changeset=$3 AND NOT acked`, s.Repository[:], []byte(pubRoot.Event), mustMarshalID(t, pubRoot.Changeset)).Scan(&outboxCount); err != nil || outboxCount != 1 {
+		t.Fatalf("outbox row missing: %d %v", outboxCount, err)
+	}
+
+	// Exact replay returns original Publication without transferring a 2nd retention.
+	xferBefore := trust.transferred
+	replayPub, err := p.Publish(ctx, s, rootReq)
+	if err != nil || replayPub != pubRoot {
+		t.Fatalf("exact replay mismatch: got %+v err=%v want %+v", replayPub, err, pubRoot)
+	}
+	if trust.transferred != xferBefore {
+		t.Fatalf("replay transferred redundant retention: %d -> %d", xferBefore, trust.transferred)
+	}
+
+	// Same key with DIFFERENT intent conflicts BEFORE content reuse (even if content already exists).
+	diffIntentSameKey := rootReq
+	diffIntentSameKey.Event = "evt-different"
+	diffIntentSameKey.Mutation.RequestDigest, err = PublicationRequestDigest(ctx, s, diffIntentSameKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Publish(ctx, s, diffIntentSameKey); !errors.Is(err, ErrConflict) {
+		t.Fatalf("same key / different intent: got %v, want ErrConflict", err)
+	}
+
+	// Fresh key with SAME content returns original publication/event WITHOUT binding proposed event.
+	freshKeySameContent := rootReq
+	freshKeySameContent.Mutation.Key = "k-root-2"
+	freshKeySameContent.Event = "evt-unused-later"
+	freshKeySameContent.Mutation.RequestDigest, err = PublicationRequestDigest(ctx, s, freshKeySameContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reusedPub, err := p.Publish(ctx, s, freshKeySameContent)
+	if err != nil || reusedPub != pubRoot {
+		t.Fatalf("content reuse mismatch: got %+v err=%v want %+v", reusedPub, err, pubRoot)
+	}
+
+	// Child publication with parent=rootReq.ID (and using "evt-unused-later" proving it wasn't bound).
+	childReq := buildPublishReq(t, s, "k-child", "evt-unused-later", []byte("child"), rootReq.ID, rootReq.ID)
+	pubChild, err := p.Publish(ctx, s, childReq)
+	if err != nil || pubChild.Event != "evt-unused-later" {
+		t.Fatalf("child Publish with freed event failed: %+v %v", pubChild, err)
+	}
+
+	// Event collision with different publication fails ErrConflict with zero partial writes.
+	evtCollisionReq := buildPublishReq(t, s, "k-evt-col", "evt-root", []byte("other-content"))
+	if _, err := p.Publish(ctx, s, evtCollisionReq); !errors.Is(err, ErrConflict) {
+		t.Fatalf("event collision: got %v, want ErrConflict", err)
+	}
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM scion_metadata.mutations WHERE mutation=$1`, []byte("k-evt-col")).Scan(&mutCount); err != nil || mutCount != 0 {
+		t.Fatalf("event collision left mutation row: %d %v", mutCount, err)
+	}
+
+	// Same EventID in a DIFFERENT repository is independent and succeeds.
+	otherRepoScope := Scope{Repository: [16]byte{0x02}, Principal: "principal-a", Session: "sess-a"}
+	otherRepoReq := buildPublishReq(t, otherRepoScope, "k-root", "evt-root", []byte("other-repo-root"))
+	if _, err := p.Publish(ctx, otherRepoScope, otherRepoReq); err != nil {
+		t.Fatalf("cross-repo same event failed: %v", err)
+	}
+
+	// GetPublication & GetPublicationStatus return exact committed tuples, scoped by principal.
+	gotPub, err := p.GetPublication(ctx, s, rootReq.ID)
+	if err != nil || gotPub != pubRoot {
+		t.Fatalf("GetPublication: got %+v err=%v", gotPub, err)
+	}
+	gotStatus, err := p.GetPublicationStatus(ctx, s, "k-root-2")
+	if err != nil || gotStatus.State != WriteCommitted || gotStatus.Result != pubRoot {
+		t.Fatalf("GetPublicationStatus: got %+v err=%v", gotStatus, err)
+	}
+	otherPrincipalScope := Scope{Repository: s.Repository, Principal: "principal-b", Session: "sess-b"}
+	if _, err := p.GetPublicationStatus(ctx, otherPrincipalScope, "k-root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("principal-b saw principal-a mutation key: %v", err)
+	}
+
+	// Revocation before FinalizeIntent hides whether GetPublication exists.
+	trust.denyFinalize = true
+	if _, err := p.GetPublication(ctx, s, rootReq.ID); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("revoked FinalizeIntent on existing pub: %v", err)
+	}
+	missingID := buildPublishReq(t, s, "k-missing", "evt-missing", []byte("missing")).ID
+	if _, err := p.GetPublication(ctx, s, missingID); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("revoked FinalizeIntent on missing pub leaked NotFound: %v", err)
+	}
+	trust.denyFinalize = false
+	if _, err := p.GetPublication(ctx, s, missingID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing GetPublication: %v", err)
+	}
+
+	// Uniform validation / cancellation checks across Publish, GetPublication, GetPublicationStatus.
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	emptyPrincipal := Scope{Repository: s.Repository}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"Publish/nil-ctx", func() error { _, e := p.Publish(nil, s, rootReq); return e }(), ErrInvalidArgument},
+		{"GetPublication/nil-ctx", func() error { _, e := p.GetPublication(nil, s, rootReq.ID); return e }(), ErrInvalidArgument},
+		{"GetPublicationStatus/nil-ctx", func() error { _, e := p.GetPublicationStatus(nil, s, "k-root"); return e }(), ErrInvalidArgument},
+		{"Publish/canceled", func() error { _, e := p.Publish(canceledCtx, s, rootReq); return e }(), context.Canceled},
+		{"GetPublication/canceled", func() error { _, e := p.GetPublication(canceledCtx, s, rootReq.ID); return e }(), context.Canceled},
+		{"GetPublicationStatus/canceled", func() error { _, e := p.GetPublicationStatus(canceledCtx, s, "k-root"); return e }(), context.Canceled},
+		{"Publish/empty-principal", func() error { _, e := p.Publish(ctx, emptyPrincipal, rootReq); return e }(), ErrPermissionDenied},
+		{"GetPublication/empty-principal", func() error { _, e := p.GetPublication(ctx, emptyPrincipal, rootReq.ID); return e }(), ErrPermissionDenied},
+		{"GetPublicationStatus/empty-principal", func() error { _, e := p.GetPublicationStatus(ctx, emptyPrincipal, "k-root"); return e }(), ErrPermissionDenied},
+	} {
+		if !errors.Is(tc.err, tc.want) {
+			t.Fatalf("%s: got %v, want %v", tc.name, tc.err, tc.want)
+		}
+	}
+}
+
+func TestPostgresPublishConcurrencyRollbackAndUnknownCommitReal(t *testing.T) {
+	p, c, trust := postgresPublishFixture(t)
+	ctx := context.Background()
+	s := Scope{Repository: [16]byte{0x09}, Principal: "principal-c", Session: "sess-c"}
+
+	// 1) Concurrent duplicate content under distinct keys: both return same winner, 1 pub, 1 outbox, 2 mutations.
+	reqA := buildPublishReq(t, s, "conc-k1", "conc-e1", []byte("concurrent-same"))
+	reqB := buildPublishReq(t, s, "conc-k2", "conc-e2", []byte("concurrent-same"))
+	var wg sync.WaitGroup
+	wg.Add(2)
+	pubs := make([]Publication, 2)
+	errs := make([]error, 2)
+	go func() { defer wg.Done(); pubs[0], errs[0] = p.Publish(ctx, s, reqA) }()
+	go func() { defer wg.Done(); pubs[1], errs[1] = p.Publish(ctx, s, reqB) }()
+	wg.Wait()
+	if errs[0] != nil || errs[1] != nil || pubs[0] != pubs[1] || pubs[0].ID == "" {
+		t.Fatalf("concurrent duplicate content mismatch: pubs=%+v errs=%v", pubs, errs)
+	}
+	var pubCount, mutCount, outboxCount int
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM scion_metadata.publications WHERE repository=$1`, s.Repository[:]).Scan(&pubCount); err != nil || pubCount != 1 {
+		t.Fatalf("expected 1 publication, got %d %v", pubCount, err)
+	}
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM scion_metadata_support.outbox WHERE repository=$1`, s.Repository[:]).Scan(&outboxCount); err != nil || outboxCount != 1 {
+		t.Fatalf("expected 1 outbox, got %d %v", outboxCount, err)
+	}
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM scion_metadata.mutations WHERE repository=$1`, s.Repository[:]).Scan(&mutCount); err != nil || mutCount != 2 {
+		t.Fatalf("expected 2 mutations, got %d %v", mutCount, err)
+	}
+
+	// 2) Concurrent distinct content colliding on same EventID: exactly 1 succeeds, 1 ErrConflict.
+	evA := buildPublishReq(t, s, "evcol-k1", "shared-ev", []byte("content-1"))
+	evB := buildPublishReq(t, s, "evcol-k2", "shared-ev", []byte("content-2"))
+	wg.Add(2)
+	errs = make([]error, 2)
+	go func() { defer wg.Done(); _, errs[0] = p.Publish(ctx, s, evA) }()
+	go func() { defer wg.Done(); _, errs[1] = p.Publish(ctx, s, evB) }()
+	wg.Wait()
+	if !((errs[0] == nil && errors.Is(errs[1], ErrConflict)) || (errs[1] == nil && errors.Is(errs[0], ErrConflict))) {
+		t.Fatalf("expected 1 success + 1 ErrConflict on concurrent event collision, got %v", errs)
+	}
+
+	// 3) Transfer failure rolls back all 3 tables cleanly and releases retention.
+	trust.failTransfer = true
+	relBefore := trust.released
+	failReq := buildPublishReq(t, s, "fail-xfer", "evt-fail-xfer", []byte("rollback-me"))
+	if _, err := p.Publish(ctx, s, failReq); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("transfer failure: got %v, want ErrUnavailable", err)
+	}
+	trust.failTransfer = false
+	if trust.released <= relBefore {
+		t.Fatalf("failed transfer did not release retention: %d -> %d", relBefore, trust.released)
+	}
+	if _, err := p.GetPublicationStatus(ctx, s, "fail-xfer"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("rolled-back publish leaked status: %v", err)
+	}
+
+	// 4) FinalizeIntent failure after Transfer rolls back and invokes Release.
+	relCallsBefore := trust.releaseCalls
+	trust.denyFinalize = true
+	finFailReq := buildPublishReq(t, s, "fail-fin", "evt-fail-fin", []byte("finalize-fail"))
+	if _, err := p.Publish(ctx, s, finFailReq); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("finalize failure: got %v, want ErrPermissionDenied", err)
+	}
+	trust.denyFinalize = false
+	if trust.releaseCalls <= relCallsBefore {
+		t.Fatalf("finalize failure did not release retention: %d -> %d", relCallsBefore, trust.releaseCalls)
+	}
+	if _, err := p.GetPublicationStatus(ctx, s, "fail-fin"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("finalize-failed publish leaked status: %v", err)
+	}
+
+	// 5) Missing support schema fails ErrFailedPrecondition and releases retention; drifted support schema fails closed.
+	if _, err := c.Exec(ctx, `DROP SCHEMA scion_metadata_support CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	relCallsBefore = trust.releaseCalls
+	noSuppReq := buildPublishReq(t, s, "no-supp", "evt-no-supp", []byte("no-support"))
+	if _, err := p.Publish(ctx, s, noSuppReq); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("Publish without support schema: got %v, want ErrFailedPrecondition", err)
+	}
+	if trust.releaseCalls <= relCallsBefore {
+		t.Fatalf("missing support schema did not release retention: %d -> %d", relCallsBefore, trust.releaseCalls)
+	}
+	if err := p.InitializePublicationSupportSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(ctx, `UPDATE scion_metadata_support.schema_version SET version=2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.InitializePublicationSupportSchema(ctx); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("drifted support schema accepted: %v", err)
+	}
+	if _, err := p.Publish(ctx, s, noSuppReq); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("Publish on drifted support schema: got %v, want ErrFailedPrecondition", err)
+	}
+	if _, err := c.Exec(ctx, `UPDATE scion_metadata_support.schema_version SET version=1`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6) Corrupt mutations result row (out-of-band INSERT passing CHECKs) causes GetPublicationStatus to fail ErrCorruptData.
+	var emptyDigest [32]byte
+	if _, err := c.Exec(ctx, `INSERT INTO scion_metadata.mutations(repository, principal, operation, mutation, digest, result) VALUES($1,$2,1,$3,$4,$5)`, s.Repository[:], []byte(s.Principal), []byte("corrupt-k"), emptyDigest[:], []byte("corrupt-result")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.GetPublicationStatus(ctx, s, "corrupt-k"); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("corrupt mutations result: got %v, want ErrCorruptData", err)
+	}
+
+	// 7) Ambiguous commit returns ErrOutcomeUnknown and does NOT blindly release transferred retention.
+	pBlackhole, err := OpenPostgres(ctx, os.Getenv("SCION_POSTGRES_TEST_DSN"), trust, trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pBlackhole.config.Database = p.config.Database
+	defer pBlackhole.Close()
+	var drop atomic.Bool
+	pBlackhole.config.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		server, err := (&net.Dialer{}).DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		client, proxy := net.Pipe()
+		go func() {
+			defer server.Close()
+			defer proxy.Close()
+			buf := make([]byte, 32768)
+			for {
+				n, e := proxy.Read(buf)
+				if n > 0 {
+					if bytes.Contains(bytes.ToLower(buf[:n]), []byte("commit")) {
+						drop.Store(true)
+					}
+					if _, we := server.Write(buf[:n]); we != nil {
+						return
+					}
+					if drop.Load() {
+						return
+					}
+				}
+				if e != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			buf := make([]byte, 32768)
+			for {
+				n, e := server.Read(buf)
+				if n > 0 && !drop.Load() {
+					if _, we := proxy.Write(buf[:n]); we != nil {
+						return
+					}
+				}
+				if e != nil {
+					return
+				}
+			}
+		}()
+		return client, nil
+	}
+	ambigReq := buildPublishReq(t, s, "ambig-k", "evt-ambig", []byte("ambig-payload"))
+	relBefore = trust.released
+	relCallsBefore = trust.releaseCalls
+	ambigCtx, ambigCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer ambigCancel()
+	if _, err := pBlackhole.Publish(ambigCtx, s, ambigReq); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("expected ErrOutcomeUnknown on dropped COMMIT, got %v", err)
+	}
+	if trust.released != relBefore || trust.releaseCalls != relCallsBefore {
+		t.Fatalf("ambiguous commit released transferred retention: released=%d->%d calls=%d->%d", relBefore, trust.released, relCallsBefore, trust.releaseCalls)
+	}
+}
+
+func mustMarshalID(t *testing.T, id model.ChangesetID) []byte {
+	t.Helper()
+	b, err := id.TypedID().MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

@@ -1,15 +1,21 @@
 package metadata
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"reflect"
 	"sync/atomic"
 	"time"
+
+	"canopy.local/canopy/internal/model"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // PostgresAuthorization is supplied by the trusted service composition, never
@@ -238,6 +244,505 @@ func (p *Postgres) InitializeSchema(ctx context.Context) error {
 	}
 	return nil
 }
+
+func checkPostgresContext(ctx context.Context, p *Postgres) error {
+	if ctx == nil {
+		return ErrInvalidArgument
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p == nil {
+		return ErrFailedPrecondition
+	}
+	if p.closed.Load() {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func validatePrincipalScope(ctx context.Context, p *Postgres, s Scope) error {
+	if err := checkPostgresContext(ctx, p); err != nil {
+		return err
+	}
+	if len(s.Principal) == 0 || len(s.Principal) > 1024 {
+		return ErrPermissionDenied
+	}
+	return nil
+}
+
+func (p *Postgres) runPostgresTx(ctx context.Context, beforeTx func() error, fn func(pgx.Tx) error) error {
+	select {
+	case p.slots <- struct{}{}:
+		defer func() { <-p.slots }()
+	default:
+		return ErrResourceExhausted
+	}
+	if beforeTx != nil {
+		if err := beforeTx(); err != nil {
+			return err
+		}
+	}
+	c, err := p.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer closePostgres(c)
+	tx, err := c.Begin(ctx)
+	if err != nil {
+		return postgresError(ctx)
+	}
+	defer rollbackPostgres(tx)
+	if err = fn(tx); err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return errors.Join(ErrOutcomeUnknown, postgresError(ctx))
+	}
+	return nil
+}
+
+// InitializePublicationSupportSchema installs the additive v1 support schema
+// (scion_metadata_support) holding durable outbox delivery state without altering
+// the pinned scion_metadata v1 catalog fingerprint.
+func (p *Postgres) InitializePublicationSupportSchema(ctx context.Context) error {
+	if err := checkPostgresContext(ctx, p); err != nil {
+		return err
+	}
+	return p.runPostgresTx(ctx, nil, func(tx pgx.Tx) error {
+		var exists bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_catalog.pg_namespace WHERE nspname='scion_metadata_support')").Scan(&exists); err != nil {
+			return postgresError(ctx)
+		}
+		if !exists {
+			if _, err := tx.Exec(ctx, supportDDL); err != nil {
+				return postgresError(ctx)
+			}
+			if _, err := tx.Exec(ctx, "INSERT INTO scion_metadata_support.schema_version VALUES(true,1,$1)", supportDDL); err != nil {
+				return postgresError(ctx)
+			}
+		}
+		return verifySupportSchema(ctx, tx)
+	})
+}
+
+func verifySupportSchema(ctx context.Context, tx pgx.Tx) error {
+	var version int
+	var definition string
+	if err := tx.QueryRow(ctx, "SELECT version, definition FROM scion_metadata_support.schema_version WHERE singleton").Scan(&version, &definition); err != nil {
+		return postgresSchemaError(ctx, err)
+	}
+	if version != 1 || definition != supportDDL {
+		return ErrFailedPrecondition
+	}
+	var ok bool
+	if err := tx.QueryRow(ctx, `SELECT
+ (SELECT count(*) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='scion_metadata_support' AND c.relname='outbox' AND c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped)=5
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite r JOIN pg_catalog.pg_class c ON c.oid=r.ev_class JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='scion_metadata_support')
+ AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class c ON c.oid=i.inhrelid OR c.oid=i.inhparent JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='scion_metadata_support')`).Scan(&ok); err != nil {
+		return postgresSchemaError(ctx, err)
+	}
+	if !ok {
+		return ErrFailedPrecondition
+	}
+	return nil
+}
+
+func (p *Postgres) withAuthorizedIntentTx(ctx context.Context, s Scope, intent OperationIntent, requireSupport bool, beforeTx func() error, fn func(pgx.Tx) error) error {
+	if err := checkPostgresContext(ctx, p); err != nil {
+		return err
+	}
+	intentAuth, ok := p.auth.(PostgresIntentAuthorization)
+	if !ok || nilDependency(intentAuth) {
+		return ErrFailedPrecondition
+	}
+	return p.runPostgresTx(ctx, func() error {
+		if err := intentAuth.AuthorizeIntent(ctx, s, intent); err != nil {
+			return err
+		}
+		if beforeTx != nil {
+			return beforeTx()
+		}
+		return nil
+	}, func(tx pgx.Tx) error {
+		if err := intentAuth.RecheckIntent(ctx, tx, s, intent); err != nil {
+			return err
+		}
+		if _, err := VerifyPostgresDatabase(ctx, tx); err != nil {
+			return err
+		}
+		if requireSupport {
+			if err := verifySupportSchema(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return intentAuth.FinalizeIntent(ctx, tx, s, intent)
+	})
+}
+
+func newPublicationID() (PublicationID, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", ErrUnavailable
+	}
+	return PublicationID("pub-" + hex.EncodeToString(raw[:])), nil
+}
+
+func encodePublicationResult(pub Publication) ([]byte, error) {
+	rawID, err := pub.Changeset.TypedID().MarshalBinary()
+	if err != nil || len(rawID) != 35 || len(pub.ID) == 0 || len(pub.ID) > 128 || len(pub.Event) == 0 || len(pub.Event) > 128 {
+		return nil, ErrInvalidArgument
+	}
+	b := make([]byte, 0, 1+16+35+2+len(pub.ID)+2+len(pub.Event))
+	b = append(b, 1)
+	b = append(b, pub.Repository[:]...)
+	b = append(b, rawID...)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(pub.ID)))
+	b = append(b, pub.ID...)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(pub.Event)))
+	b = append(b, pub.Event...)
+	return b, nil
+}
+
+func decodePublicationResult(repo [16]byte, raw []byte) (Publication, error) {
+	if len(raw) < 1+16+35+2+1+2+1 || raw[0] != 1 {
+		return Publication{}, ErrCorruptData
+	}
+	var gotRepo [16]byte
+	copy(gotRepo[:], raw[1:17])
+	if gotRepo != repo {
+		return Publication{}, ErrCorruptData
+	}
+	csID, err := model.ParseChangesetID(raw[17:52])
+	if err != nil {
+		return Publication{}, ErrCorruptData
+	}
+	off := 52
+	pubLen := int(binary.BigEndian.Uint16(raw[off : off+2]))
+	off += 2
+	if pubLen < 1 || pubLen > 128 || len(raw) < off+pubLen+2 {
+		return Publication{}, ErrCorruptData
+	}
+	pubID := PublicationID(string(raw[off : off+pubLen]))
+	off += pubLen
+	evtLen := int(binary.BigEndian.Uint16(raw[off : off+2]))
+	off += 2
+	if evtLen < 1 || evtLen > 128 || len(raw) != off+evtLen {
+		return Publication{}, ErrCorruptData
+	}
+	return Publication{
+		Repository: gotRepo,
+		Changeset:  csID,
+		ID:         pubID,
+		Event:      EventID(string(raw[off : off+evtLen])),
+	}, nil
+}
+
+func publicationFromRow(repo [16]byte, id model.ChangesetID, pubBytes, evtBytes []byte) (Publication, error) {
+	if len(pubBytes) < 1 || len(pubBytes) > 128 || len(evtBytes) < 1 || len(evtBytes) > 128 || id.Validate() != nil {
+		return Publication{}, ErrCorruptData
+	}
+	return Publication{
+		Repository: repo,
+		Changeset:  id,
+		ID:         PublicationID(string(pubBytes)),
+		Event:      EventID(string(evtBytes)),
+	}, nil
+}
+
+func verifyPublishedParents(ctx context.Context, tx pgx.Tx, repo [16]byte, parents []model.ChangesetID) error {
+	if len(parents) == 0 {
+		return nil
+	}
+	seen := make(map[model.ChangesetID]struct{}, len(parents))
+	rawParents := make([][]byte, 0, len(parents))
+	for _, parent := range parents {
+		if _, dup := seen[parent]; dup {
+			continue
+		}
+		seen[parent] = struct{}{}
+		raw, err := parent.TypedID().MarshalBinary()
+		if err != nil {
+			return ErrInvalidArgument
+		}
+		rawParents = append(rawParents, raw)
+	}
+	var count int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM scion_metadata.publications WHERE repository=$1 AND changeset = ANY($2::bytea[])`, repo[:], rawParents).Scan(&count); err != nil {
+		return postgresSchemaError(ctx, err)
+	}
+	if count != len(rawParents) {
+		return ErrFailedPrecondition
+	}
+	return nil
+}
+
+func lookupMutationPublication(ctx context.Context, tx pgx.Tx, s Scope, operation int16, key string, expectedDigest [32]byte) (Publication, bool, error) {
+	var digest, result []byte
+	err := tx.QueryRow(ctx, `SELECT digest, result FROM scion_metadata.mutations WHERE repository=$1 AND principal=$2 AND operation=$3 AND mutation=$4`, s.Repository[:], []byte(s.Principal), operation, []byte(key)).Scan(&digest, &result)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Publication{}, false, nil
+	}
+	if err != nil {
+		return Publication{}, false, postgresSchemaError(ctx, err)
+	}
+	if len(digest) != 32 {
+		return Publication{}, false, ErrCorruptData
+	}
+	pub, err := decodePublicationResult(s.Repository, result)
+	if err != nil {
+		return Publication{}, false, err
+	}
+	if !bytes.Equal(digest, expectedDigest[:]) {
+		return Publication{}, false, ErrConflict
+	}
+	return pub, true, nil
+}
+
+func recordMutationPublication(ctx context.Context, tx pgx.Tx, s Scope, key string, intentDigest [32]byte, pub Publication) (Publication, error) {
+	encoded, err := encodePublicationResult(pub)
+	if err != nil {
+		return Publication{}, err
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO scion_metadata.mutations(repository, principal, operation, mutation, digest, result) VALUES($1,$2,1,$3,$4,$5) ON CONFLICT DO NOTHING`, s.Repository[:], []byte(s.Principal), []byte(key), intentDigest[:], encoded)
+	if err != nil {
+		return Publication{}, postgresSchemaError(ctx, err)
+	}
+	if tag.RowsAffected() == 1 {
+		return pub, nil
+	}
+	existing, found, err := lookupMutationPublication(ctx, tx, s, 1, key, intentDigest)
+	if err != nil {
+		return Publication{}, err
+	}
+	if !found {
+		return Publication{}, ErrUnavailable
+	}
+	return existing, nil
+}
+
+func scanPublicationByChangeset(ctx context.Context, tx pgx.Tx, repo [16]byte, id model.ChangesetID, rawID []byte) (Publication, bool, error) {
+	var pubBytes, evtBytes []byte
+	err := tx.QueryRow(ctx, `SELECT publication, event FROM scion_metadata.publications WHERE repository=$1 AND changeset=$2`, repo[:], rawID).Scan(&pubBytes, &evtBytes)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Publication{}, false, nil
+	}
+	if err != nil {
+		return Publication{}, false, postgresSchemaError(ctx, err)
+	}
+	pub, err := publicationFromRow(repo, id, pubBytes, evtBytes)
+	if err != nil {
+		return Publication{}, false, err
+	}
+	return pub, true, nil
+}
+
+func adoptExistingPublication(ctx context.Context, tx pgx.Tx, s Scope, r PublishRequest, rawID []byte, digest [32]byte) (Publication, bool, error) {
+	existingPub, found, err := scanPublicationByChangeset(ctx, tx, s.Repository, r.ID, rawID)
+	if err != nil || !found {
+		return Publication{}, false, err
+	}
+	recorded, err := recordMutationPublication(ctx, tx, s, r.Mutation.Key, digest, existingPub)
+	if err != nil {
+		return Publication{}, false, err
+	}
+	return recorded, true, nil
+}
+
+// Publish verifies canonical intent, authorization, durable preflight and
+// same-repository parents, then atomically commits publication, scoped mutation
+// and outbox state under transferred retention.
+func (p *Postgres) Publish(ctx context.Context, s Scope, r PublishRequest) (Publication, error) {
+	if err := validatePrincipalScope(ctx, p, s); err != nil {
+		return Publication{}, err
+	}
+	intent, err := NewPublicationIntent(ctx, s, r)
+	if err != nil {
+		return Publication{}, err
+	}
+	var ret PostgresRetention
+	var committed, ambiguous bool
+	defer func() {
+		if !nilDependency(ret) && !committed && !ambiguous {
+			relCtx, stop := context.WithTimeout(context.Background(), time.Second)
+			defer stop()
+			_ = ret.Release(relCtx)
+		}
+	}()
+	var out Publication
+	err = p.withAuthorizedIntentTx(ctx, s, intent, true, func() error {
+		var e error
+		ret, e = p.preflight.Publication(ctx, s, r)
+		if e != nil {
+			return e
+		}
+		if nilDependency(ret) {
+			return ErrFailedPrecondition
+		}
+		return nil
+	}, func(tx pgx.Tx) error {
+		digest := intent.Digest()
+		if existing, found, e := lookupMutationPublication(ctx, tx, s, 1, r.Mutation.Key, digest); e != nil {
+			return e
+		} else if found {
+			out = existing
+			return nil
+		}
+		rawID, e := r.ID.TypedID().MarshalBinary()
+		if e != nil {
+			return ErrInvalidArgument
+		}
+		if existing, found, e := adoptExistingPublication(ctx, tx, s, r, rawID, digest); e != nil || found {
+			out = existing
+			return e
+		}
+		if e = verifyPublishedParents(ctx, tx, s.Repository, r.Changeset.Snapshot().Parents); e != nil {
+			return e
+		}
+		pubID, e := newPublicationID()
+		if e != nil {
+			return e
+		}
+		tag, e := tx.Exec(ctx, `INSERT INTO scion_metadata.publications(repository, changeset, publication, event) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, s.Repository[:], rawID, []byte(pubID), []byte(r.Event))
+		if e != nil {
+			return postgresSchemaError(ctx, e)
+		}
+		if tag.RowsAffected() == 0 {
+			if existing, found, e := adoptExistingPublication(ctx, tx, s, r, rawID, digest); e != nil {
+				return e
+			} else if found {
+				out = existing
+				return nil
+			}
+			return ErrConflict
+		}
+		candidate := Publication{Repository: s.Repository, Changeset: r.ID, ID: pubID, Event: r.Event}
+		recorded, e := recordMutationPublication(ctx, tx, s, r.Mutation.Key, digest, candidate)
+		if e != nil {
+			return e
+		}
+		if _, e = tx.Exec(ctx, `INSERT INTO scion_metadata_support.outbox(repository, event, changeset, publication, acked) VALUES($1,$2,$3,$4,false)`, s.Repository[:], []byte(r.Event), rawID, []byte(pubID)); e != nil {
+			return postgresSchemaError(ctx, e)
+		}
+		if e = ret.Transfer(ctx, tx); e != nil {
+			return e
+		}
+		out = recorded
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrOutcomeUnknown) {
+			ambiguous = true
+		}
+		return Publication{}, err
+	}
+	committed = true
+	return out, nil
+}
+
+// GetPublication returns the immutable Publication tuple for id after checking
+// typed lookup authorization and rechecking fences before returning.
+func (p *Postgres) GetPublication(ctx context.Context, s Scope, id model.ChangesetID) (Publication, error) {
+	if err := validatePrincipalScope(ctx, p, s); err != nil {
+		return Publication{}, err
+	}
+	intent, err := NewPublicationLookupIntent(ctx, s, id)
+	if err != nil {
+		return Publication{}, err
+	}
+	rawID, err := id.TypedID().MarshalBinary()
+	if err != nil {
+		return Publication{}, ErrInvalidArgument
+	}
+	var out Publication
+	var notFound bool
+	err = p.withAuthorizedIntentTx(ctx, s, intent, false, nil, func(tx pgx.Tx) error {
+		pub, found, e := scanPublicationByChangeset(ctx, tx, s.Repository, id, rawID)
+		if e != nil {
+			return e
+		}
+		if !found {
+			notFound = true
+			return nil
+		}
+		out = pub
+		return nil
+	})
+	if err != nil {
+		return Publication{}, err
+	}
+	if notFound {
+		return Publication{}, ErrNotFound
+	}
+	return out, nil
+}
+
+// GetPublicationStatus returns the committed status for the authenticated
+// principal's mutation key, never fabricating success or rollback.
+func (p *Postgres) GetPublicationStatus(ctx context.Context, s Scope, key string) (PublicationStatus, error) {
+	if err := validatePrincipalScope(ctx, p, s); err != nil {
+		return PublicationStatus{}, err
+	}
+	intent, err := NewPublicationStatusIntent(ctx, s, key)
+	if err != nil {
+		return PublicationStatus{}, err
+	}
+	var out PublicationStatus
+	var notFound bool
+	err = p.withAuthorizedIntentTx(ctx, s, intent, false, nil, func(tx pgx.Tx) error {
+		var digest, result []byte
+		e := tx.QueryRow(ctx, `SELECT digest, result FROM scion_metadata.mutations WHERE repository=$1 AND principal=$2 AND operation=1 AND mutation=$3`, s.Repository[:], []byte(s.Principal), []byte(key)).Scan(&digest, &result)
+		if errors.Is(e, pgx.ErrNoRows) {
+			notFound = true
+			return nil
+		}
+		if e != nil {
+			return postgresSchemaError(ctx, e)
+		}
+		if len(digest) != 32 {
+			return ErrCorruptData
+		}
+		pub, e := decodePublicationResult(s.Repository, result)
+		if e != nil {
+			return e
+		}
+		rawID, e := pub.Changeset.TypedID().MarshalBinary()
+		if e != nil {
+			return ErrCorruptData
+		}
+		storedPub, found, e := scanPublicationByChangeset(ctx, tx, s.Repository, pub.Changeset, rawID)
+		if e != nil {
+			return e
+		}
+		if !found || storedPub != pub {
+			return ErrCorruptData
+		}
+		out = PublicationStatus{State: WriteCommitted, Result: pub}
+		return nil
+	})
+	if err != nil {
+		return PublicationStatus{}, err
+	}
+	if notFound {
+		return PublicationStatus{}, ErrNotFound
+	}
+	return out, nil
+}
+
+const supportDDL = `CREATE SCHEMA scion_metadata_support;
+CREATE TABLE scion_metadata_support.schema_version (
+ singleton boolean PRIMARY KEY CHECK(singleton), version integer NOT NULL, definition text NOT NULL);
+CREATE TABLE scion_metadata_support.outbox (
+ repository bytea NOT NULL CHECK(octet_length(repository)=16),
+ event bytea NOT NULL CHECK(octet_length(event) BETWEEN 1 AND 128),
+ changeset bytea NOT NULL CHECK(octet_length(changeset)=35 AND substring(changeset from 1 for 3)=decode('000102','hex')),
+ publication bytea NOT NULL CHECK(octet_length(publication) BETWEEN 1 AND 128),
+ acked boolean NOT NULL DEFAULT false,
+ PRIMARY KEY(repository, event));
+CREATE INDEX outbox_pending_idx ON scion_metadata_support.outbox (repository, acked, event);`
 
 // bytea preserves arbitrary non-UTF8/NUL bytes and avoids collation folding.
 // Canonical changeset IDs remain 35 bytes; no TREE page is a canonical kind.
