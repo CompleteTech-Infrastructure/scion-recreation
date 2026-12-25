@@ -68,9 +68,10 @@ type txDeadlineKey struct {
 }
 
 type txDeadline struct {
-	budgetMS  int64
-	deadline  time.Time
-	setTxTOMS int64
+	budgetMS   int64
+	deadline   time.Time
+	setTxTOMS  int64
+	activeRefs int
 }
 
 const maxTrackedTxDeadlines = 64
@@ -83,7 +84,7 @@ func (s *Store) hasTxDeadline(conn *pgx.Conn, xid string) (txDeadline, bool) {
 	s.txMu.Lock()
 	defer s.txMu.Unlock()
 	for k, v := range s.txDeadlines {
-		if !now.Before(v.deadline) {
+		if v.activeRefs == 0 && !now.Before(v.deadline) {
 			delete(s.txDeadlines, k)
 		}
 	}
@@ -102,7 +103,7 @@ func (s *Store) anchorTxDeadline(conn *pgx.Conn, xid string, budgetMS int64, dea
 		s.txDeadlines = make(map[txDeadlineKey]txDeadline)
 	}
 	for k, v := range s.txDeadlines {
-		if !now.Before(v.deadline) {
+		if v.activeRefs == 0 && !now.Before(v.deadline) {
 			delete(s.txDeadlines, k)
 		}
 	}
@@ -117,21 +118,44 @@ func (s *Store) anchorTxDeadline(conn *pgx.Conn, xid string, budgetMS int64, dea
 		if cur.setTxTOMS > 0 && cur.setTxTOMS < setTxTOMS {
 			setTxTOMS = cur.setTxTOMS
 		}
-	} else if len(s.txDeadlines) >= maxTrackedTxDeadlines {
+		s.txDeadlines[key] = txDeadline{budgetMS: budgetMS, deadline: deadline, setTxTOMS: setTxTOMS, activeRefs: cur.activeRefs + 1}
+		return budgetMS, deadline
+	}
+	if len(s.txDeadlines) >= maxTrackedTxDeadlines {
 		var oldestKey txDeadlineKey
 		var oldest time.Time
-		first := true
+		found := false
 		for k, v := range s.txDeadlines {
-			if first || v.deadline.Before(oldest) {
-				oldestKey, oldest, first = k, v.deadline, false
+			if v.activeRefs == 0 && (!found || v.deadline.Before(oldest)) {
+				oldestKey, oldest, found = k, v.deadline, true
 			}
 		}
-		if !first {
+		if found {
 			delete(s.txDeadlines, oldestKey)
 		}
 	}
-	s.txDeadlines[key] = txDeadline{budgetMS: budgetMS, deadline: deadline, setTxTOMS: setTxTOMS}
+	s.txDeadlines[key] = txDeadline{budgetMS: budgetMS, deadline: deadline, setTxTOMS: setTxTOMS, activeRefs: 1}
 	return budgetMS, deadline
+}
+
+func (s *Store) releaseTxDeadline(conn *pgx.Conn, xid string) {
+	if s == nil || conn == nil || xid == "" {
+		return
+	}
+	now := time.Now()
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
+	key := txDeadlineKey{conn: conn, xid: xid}
+	if cur, ok := s.txDeadlines[key]; ok {
+		if cur.activeRefs > 0 {
+			cur.activeRefs--
+		}
+		if cur.activeRefs == 0 && !now.Before(cur.deadline) {
+			delete(s.txDeadlines, key)
+		} else {
+			s.txDeadlines[key] = cur
+		}
+	}
 }
 
 // CurrentGuard is an opaque, noncopyable, bounded current-policy component. It
@@ -144,12 +168,14 @@ type CurrentGuard struct {
 	ctx, work            context.Context
 	cancel               context.CancelFunc
 	tx                   pgx.Tx
+	conn                 *pgx.Conn
 	scope                metadata.Scope
 	intent               metadata.OperationIntent
 	actor                authenticated
 	xid                  string
 	budgetMS             int64
 	deadline             time.Time
+	anchored             bool
 	policyDigest         [32]byte
 	repository           *authz.RepositoryPolicyEngine
 	paths                *authz.PathPolicyEngine
@@ -175,7 +201,7 @@ func (s *Store) RecheckCurrent(ctx context.Context, tx pgx.Tx, scope metadata.Sc
 		return nil, metadata.ErrResourceExhausted
 	}
 	work, cancel := context.WithTimeout(ctx, transactionBudget)
-	g := &CurrentGuard{owner: s, ctx: ctx, work: work, cancel: cancel, tx: tx, scope: scope, intent: intent, actor: a}
+	g := &CurrentGuard{owner: s, ctx: ctx, work: work, cancel: cancel, tx: tx, conn: tx.Conn(), scope: scope, intent: intent, actor: a}
 	g.self = g
 	ok := false
 	defer func() {
@@ -229,8 +255,17 @@ func (s *Store) RecheckCurrent(ctx context.Context, tx pgx.Tx, scope metadata.Sc
 			}
 		} else {
 			// A parent transaction with an already-assigned unanchored XID could be
-			// inside a bare SAVEPOINT while reusing parent row locks; force subxid
-			// detection before mutating any GUCs or trusting locks.
+			// inside a bare SAVEPOINT while reusing parent row locks. Verify TEMP
+			// privilege and probe-table availability BEFORE running DDL so missing
+			// privilege or collisions return ErrFailedPrecondition cleanly without
+			// aborting (25P02) the caller's transaction, then force subxid detection.
+			var hasTemp, probeCollision bool
+			if err = tx.QueryRow(work, `SELECT pg_catalog.has_database_privilege(current_user, pg_catalog.current_database(), 'TEMP'), pg_catalog.to_regclass('pg_temp._scion_guard_root_probe') IS NOT NULL`).Scan(&hasTemp, &probeCollision); err != nil {
+				return nil, failure(work)
+			}
+			if !hasTemp || probeCollision {
+				return nil, metadata.ErrFailedPrecondition
+			}
 			var probeBatch pgx.Batch
 			probeBatch.Queue(`CREATE TEMP TABLE pg_temp._scion_guard_root_probe(n pg_catalog.int4) ON COMMIT DROP`)
 			probeBatch.Queue(`DROP TABLE pg_temp._scion_guard_root_probe`)
@@ -295,13 +330,6 @@ FROM rearm`, g.budgetMS).Scan(&remainingMS, new(string), new(string), new(string
 	if err = g.verifyTransaction(); err != nil {
 		return nil, err
 	}
-	anchoredBudget, anchoredDeadline := s.anchorTxDeadline(tx.Conn(), g.xid, g.budgetMS, g.deadline, remainingMS)
-	if anchoredBudget < g.budgetMS || anchoredDeadline.Before(g.deadline) {
-		g.budgetMS = anchoredBudget
-		g.deadline = anchoredDeadline
-		g.cancel()
-		g.work, g.cancel = context.WithDeadline(ctx, anchoredDeadline)
-	}
 	p, digest, err := loadHead(g.work, tx, a.session.Claims())
 	if err != nil {
 		return nil, err
@@ -335,6 +363,14 @@ FROM rearm`, g.budgetMS).Scan(&remainingMS, new(string), new(string), new(string
 	if _, err = s.guardAuthentication(ctx); err != nil || !s.safeTime(g.work, c) {
 		return nil, metadata.ErrPermissionDenied
 	}
+	anchoredBudget, anchoredDeadline := s.anchorTxDeadline(g.conn, g.xid, g.budgetMS, g.deadline, remainingMS)
+	if anchoredBudget < g.budgetMS || anchoredDeadline.Before(g.deadline) {
+		g.budgetMS = anchoredBudget
+		g.deadline = anchoredDeadline
+		g.cancel()
+		g.work, g.cancel = context.WithDeadline(ctx, anchoredDeadline)
+	}
+	g.anchored = true
 	ok = true
 	return g, nil
 }
@@ -677,6 +713,9 @@ func (g *CurrentGuard) Close() error {
 	if !g.closed {
 		g.closed = true
 		g.cancel()
+		if g.anchored {
+			g.owner.releaseTxDeadline(g.conn, g.xid)
+		}
 		<-g.owner.slots
 	}
 	return nil

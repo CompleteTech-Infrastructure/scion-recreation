@@ -791,6 +791,149 @@ func TestCurrentGuardPreLockedParentWithSavepoint(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+
+	t.Run("rejected_savepoint_does_not_anchor_prelocked_bypass", func(t *testing.T) {
+		tx := guardTx(t, f, pgx.TxOptions{})
+		if _, err := tx.Exec(context.Background(), `SAVEPOINT s1`); err != nil {
+			t.Fatal(err)
+		}
+		if g, err := s.RecheckCurrent(ctx, tx, scope, intent); err == nil {
+			g.Close()
+			t.Fatal("savepoint before admission succeeded")
+		}
+		if _, err := tx.Exec(context.Background(), `ROLLBACK TO SAVEPOINT s1`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(context.Background(), `RELEASE SAVEPOINT s1`); err != nil {
+			t.Fatal(err)
+		}
+		prelockRows(t, tx)
+		if _, err := tx.Exec(context.Background(), `SAVEPOINT s2`); err != nil {
+			t.Fatal(err)
+		}
+		if g, err := s.RecheckCurrent(ctx, tx, scope, intent); !errors.Is(err, metadata.ErrFailedPrecondition) {
+			if g != nil {
+				g.Close()
+			}
+			t.Fatalf("expected ErrFailedPrecondition after prior rejected savepoint, got %v", err)
+		}
+	})
+
+	t.Run("probe_table_collision_no_poison", func(t *testing.T) {
+		tx := guardTx(t, f, pgx.TxOptions{})
+		if _, err := tx.Exec(context.Background(), `CREATE TEMP TABLE pg_temp._scion_guard_root_probe(n int) ON COMMIT DROP`); err != nil {
+			t.Fatal(err)
+		}
+		if g, err := s.RecheckCurrent(ctx, tx, scope, intent); !errors.Is(err, metadata.ErrFailedPrecondition) {
+			if g != nil {
+				g.Close()
+			}
+			t.Fatalf("expected ErrFailedPrecondition on probe table collision, got %v", err)
+		}
+		var n int
+		if err := tx.QueryRow(context.Background(), `SELECT 1`).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("pre-DDL collision poisoned caller transaction: n=%d err=%v", n, err)
+		}
+	})
+}
+
+func TestCurrentGuardAnchoredDeadlineSurvivesManyShortTxs(t *testing.T) {
+	f, s, ctx, scope, intent := guardFixture(t)
+	open10sConn := func(t *testing.T) *pgx.Conn {
+		t.Helper()
+		cfg, err := pgx.ParseConfig(f.dsn(f.roles.Serving))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.RuntimeParams["statement_timeout"] = "5000"
+		cfg.RuntimeParams["lock_timeout"] = "1000"
+		cfg.RuntimeParams["idle_in_transaction_session_timeout"] = "5000"
+		cfg.RuntimeParams["transaction_timeout"] = "10000"
+		cfg.RuntimeParams["search_path"] = "pg_catalog"
+		conn, err := pgx.ConnectConfig(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close(context.Background()) })
+		return conn
+	}
+
+	conn0 := open10sConn(t)
+	beginAt := time.Now()
+	tx0, err := conn0.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx0.Rollback(context.Background())
+
+	for i := 0; i < 5; i++ {
+		var n int
+		if err := tx0.QueryRow(context.Background(), `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.42)) s`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g0, err := s.RecheckCurrent(ctx, tx0, scope, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g0.Close()
+
+	// Complete >64 (70) short guarded transactions while tx0 stays active.
+	loopConn := open10sConn(t)
+	for i := 0; i < 70; i++ {
+		txi, err := loopConn.Begin(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		gi, err := s.RecheckCurrent(ctx, txi, scope, intent)
+		if err != nil {
+			_ = txi.Rollback(context.Background())
+			t.Fatalf("short tx %d failed: %v", i, err)
+		}
+		if err := gi.Close(); err != nil {
+			_ = txi.Rollback(context.Background())
+			t.Fatal(err)
+		}
+		if err := txi.Rollback(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Open a bare savepoint on tx0 and re-admit: tx0's entry must still be
+	// anchored (never evicted by the 70 completed txs), skipping probeBatch and
+	// preserving the original BEGIN + 5s budget without double-subtracting age.
+	if _, err := tx0.Exec(context.Background(), `SAVEPOINT nested_after_70`); err != nil {
+		t.Fatal(err)
+	}
+	g0b, err := s.RecheckCurrent(ctx, tx0, scope, intent)
+	if err != nil {
+		t.Fatalf("tx0 lost anchored deadline after 70 short txs: %v", err)
+	}
+	defer g0b.Close()
+
+	var n int
+	for time.Since(beginAt) < 4350*time.Millisecond {
+		if err := tx0.QueryRow(context.Background(), `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.3)) s`).Scan(&n); err != nil {
+			t.Fatalf("tx0 died prematurely at %v: %v", time.Since(beginAt), err)
+		}
+	}
+	waitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var termErr error
+	for time.Since(beginAt) < 6000*time.Millisecond {
+		if e := tx0.QueryRow(waitCtx, `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.15)) s`).Scan(&n); e != nil {
+			termErr = e
+			break
+		}
+	}
+	elapsed := time.Since(beginAt)
+	if termErr == nil || elapsed > 5200*time.Millisecond {
+		t.Fatalf("expected termination <= 5.2s, elapsed=%v err=%v", elapsed, termErr)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(termErr, &pgErr) || pgErr.Code != "25P04" {
+		t.Fatalf("expected SQLSTATE 25P04, got: %v", termErr)
+	}
 }
 
 func TestCurrentGuardRejectsStaleTxAfterUnchainedCommitOrRollback(t *testing.T) {

@@ -107,7 +107,7 @@ func open(ctx context.Context, c OpenConfig, role string) (*Store, error) {
 	}
 	cfg.Tracer = nil
 	cfg.ConnectTimeout = time.Second
-	for k, v := range map[string]string{"statement_timeout": "2000", "lock_timeout": "1000", "idle_in_transaction_session_timeout": "5000", "transaction_timeout": "5000", "search_path": "pg_catalog,pg_temp", "synchronous_commit": "on"} {
+	for k, v := range map[string]string{"statement_timeout": "2000", "lock_timeout": "1000", "idle_in_transaction_session_timeout": "4999", "transaction_timeout": "5000", "search_path": "pg_catalog,pg_temp", "synchronous_commit": "on"} {
 		cfg.RuntimeParams[k] = v
 	}
 	s := &Store{config: cfg, binding: c.Binding, roles: c.Roles, role: role, now: c.Trust.Now, clockError: c.Trust.ClockError, slots: make(chan struct{}, n), txDeadlines: make(map[txDeadlineKey]txDeadline)}
@@ -208,7 +208,7 @@ func (s *Store) runTx(ctx context.Context, fn func(context.Context, pgx.Tx) erro
 	if err != nil {
 		return failure(ctx)
 	}
-	if sessionUser != s.role || currentUser != s.role || statement != "2s" || lock != "1s" || idle != "5s" || total != "5s" {
+	if sessionUser != s.role || currentUser != s.role || statement != "2s" || lock != "1s" || idle != "4999ms" || total != "5s" {
 		return metadata.ErrFailedPrecondition
 	}
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
