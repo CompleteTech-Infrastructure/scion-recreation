@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 	"syscall"
 
 	"canopy.local/canopy/internal/derived"
@@ -262,8 +263,14 @@ type LocalDiffBudget struct {
 	Text   query.TextDiffBudget
 }
 
+type renameKey struct {
+	symlink bool
+	blob    model.BlobID
+}
+
 // InferRenameCandidates deterministically pairs deleted and added entries with
-// identical canonical BlobIDs in raw-byte path order.
+// identical canonical BlobIDs in raw-byte path order, never pairing symlinks
+// with regular/executable files.
 func InferRenameCandidates(ctx context.Context, deltas []query.FileDelta) ([]RenameCandidate, error) {
 	if ctx == nil {
 		return nil, ErrStatusInput
@@ -271,8 +278,12 @@ func InferRenameCandidates(ctx context.Context, deltas []query.FileDelta) ([]Ren
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	deleted := make(map[model.BlobID][]query.FileDelta)
-	for _, d := range deltas {
+	ordered := append([]query.FileDelta(nil), deltas...)
+	sort.Slice(ordered, func(i, j int) bool {
+		return ordered[i].Path.Compare(ordered[j].Path) < 0
+	})
+	deleted := make(map[renameKey][]query.FileDelta)
+	for _, d := range ordered {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -281,11 +292,12 @@ func InferRenameCandidates(ctx context.Context, deltas []query.FileDelta) ([]Ren
 			if !ok {
 				return nil, ErrStatusInput
 			}
-			deleted[id] = append(deleted[id], d)
+			k := renameKey{symlink: d.Before.Tag() == model.SetSymlink, blob: id}
+			deleted[k] = append(deleted[k], d)
 		}
 	}
 	var renames []RenameCandidate
-	for _, d := range deltas {
+	for _, d := range ordered {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -296,15 +308,16 @@ func InferRenameCandidates(ctx context.Context, deltas []query.FileDelta) ([]Ren
 		if !ok {
 			return nil, ErrStatusInput
 		}
-		sources := deleted[id]
+		k := renameKey{symlink: d.After.Tag() == model.SetSymlink, blob: id}
+		sources := deleted[k]
 		if len(sources) == 0 {
 			continue
 		}
 		src := sources[0]
 		if len(sources) == 1 {
-			delete(deleted, id)
+			delete(deleted, k)
 		} else {
-			deleted[id] = sources[1:]
+			deleted[k] = sources[1:]
 		}
 		renames = append(renames, RenameCandidate{
 			From:        src.Path,
@@ -352,14 +365,21 @@ func CompareStatusAndDiff(ctx context.Context, binding Manifest, baseSource mode
 			obsPayloads[row.Path] = row.Payload
 		}
 	}
+	remaining := budget.Text
 	verifiedBase := make(map[model.BlobID][]byte)
-	lookupBasePayload := func(id model.BlobID) ([]byte, error) {
+	lookupBasePayload := func(id model.BlobID, extraBytes uint64) ([]byte, error) {
 		if b, ok := verifiedBase[id]; ok {
+			if uint64(len(b)) > remaining.InputBytes || extraBytes > remaining.InputBytes-uint64(len(b)) {
+				return nil, query.ErrDiffLimit
+			}
 			return b, nil
 		}
 		b, ok := basePayloads[id]
 		if !ok {
 			return nil, storage.ErrNotFound
+		}
+		if uint64(len(b)) > remaining.InputBytes || extraBytes > remaining.InputBytes-uint64(len(b)) {
+			return nil, query.ErrDiffLimit
 		}
 		gotID, err := model.HashBlob(ctx, uint64(len(b)), bytes.NewReader(b))
 		if err != nil {
@@ -372,7 +392,6 @@ func CompareStatusAndDiff(ctx context.Context, binding Manifest, baseSource mode
 		return b, nil
 	}
 
-	remaining := budget.Text
 	var diffs []LocalFileDiff
 	for _, d := range deltas {
 		if err := ctx.Err(); err != nil {
@@ -387,7 +406,7 @@ func CompareStatusAndDiff(ctx context.Context, binding Manifest, baseSource mode
 				diffs = append(diffs, LocalFileDiff{Delta: d, Binary: true, ContentChanged: true})
 				continue
 			}
-			oldBytes, err := lookupBasePayload(oldID)
+			oldBytes, err := lookupBasePayload(oldID, 0)
 			if err != nil {
 				return zero, err
 			}
@@ -440,11 +459,12 @@ func CompareStatusAndDiff(ctx context.Context, binding Manifest, baseSource mode
 			continue
 		}
 		oldID, _ := d.Before.Target()
-		oldBytes, err := lookupBasePayload(oldID)
+		newBytes := obsPayloads[d.Path]
+		oldBytes, err := lookupBasePayload(oldID, uint64(len(newBytes)))
 		if err != nil {
 			return zero, err
 		}
-		td, binaryFile, err := diffLocalBytes(ctx, oldBytes, obsPayloads[d.Path], &remaining)
+		td, binaryFile, err := diffLocalBytes(ctx, oldBytes, newBytes, &remaining)
 		if err != nil {
 			return zero, err
 		}
@@ -462,49 +482,80 @@ func CompareStatusAndDiff(ctx context.Context, binding Manifest, baseSource mode
 	return StatusReport{Deltas: deltas, Renames: renames, LocalDiffs: diffs}, nil
 }
 
+func countDiffLines(b []byte) uint64 {
+	if len(b) == 0 {
+		return 0
+	}
+	n := uint64(bytes.Count(b, []byte{'\n'}))
+	if b[len(b)-1] != '\n' {
+		n++
+	}
+	return n
+}
+
 func diffLocalBytes(ctx context.Context, oldBytes, newBytes []byte, remaining *query.TextDiffBudget) (*query.TextDiff, bool, error) {
+	if uint64(len(oldBytes)) > remaining.InputBytes || uint64(len(newBytes)) > remaining.InputBytes-uint64(len(oldBytes)) {
+		return nil, false, query.ErrDiffLimit
+	}
 	need := uint64(len(oldBytes)) + uint64(len(newBytes))
-	if need > remaining.InputBytes {
-		return nil, false, query.ErrDiffLimit
-	}
-	if remaining.InputBytes == 0 || remaining.OutputBytes == 0 {
-		return nil, false, query.ErrDiffLimit
-	}
-	td, err := query.DiffText(ctx, oldBytes, newBytes, *remaining)
-	if errors.Is(err, query.ErrDiffBinary) {
+	// Classify NUL-bearing payloads before text line/output budget checks so
+	// large/multi-line binary payloads or exhausted text OutputBytes still report Binary.
+	if bytes.IndexByte(oldBytes, 0) >= 0 || bytes.IndexByte(newBytes, 0) >= 0 {
 		remaining.InputBytes -= need
 		return nil, true, nil
 	}
+	needLines := countDiffLines(oldBytes) + countDiffLines(newBytes)
+	if remaining.InputBytes == 0 || remaining.OutputBytes == 0 || remaining.Lines == 0 || needLines > remaining.Lines {
+		return nil, false, query.ErrDiffLimit
+	}
+	callBudget := *remaining
+	if callBudget.Context > callBudget.Lines {
+		callBudget.Context = callBudget.Lines
+	}
+	td, err := query.DiffText(ctx, oldBytes, newBytes, callBudget)
 	if err != nil {
 		return nil, false, err
 	}
 	remaining.InputBytes -= need
 	remaining.OutputBytes -= uint64(len(td.Hunk))
+	remaining.Lines -= needLines
 	copyTD := td
 	return &copyTD, false, nil
 }
 
 // ReadObservedFiles safely reads selected regular files and symlinks from root
-// for the supplied WatchEntry inventory without following symlinks. Unselected
-// and directory entries are ignored.
-func ReadObservedFiles(ctx context.Context, root string, binding Manifest, entries []WatchEntry, maxBytes uint64) ([]ObservedFile, error) {
-	if ctx == nil || root == "" || maxBytes == 0 || maxBytes > 64<<20 {
+// for the supplied WatchEntry inventory without following any intermediate or
+// terminal symlinks, bounded by budget. Unselected and directory entries are ignored.
+func ReadObservedFiles(ctx context.Context, root string, binding Manifest, entries []WatchEntry, budget StatusBudget) ([]ObservedFile, error) {
+	if ctx == nil || root == "" {
 		return nil, ErrStatusInput
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if budget.Entries == 0 || budget.Entries > 8192 || budget.PathBytes == 0 || budget.PathBytes > 64<<20 || budget.PayloadBytes == 0 || budget.PayloadBytes > 64<<20 || budget.Changes == 0 || budget.Changes > budget.Entries {
+		return nil, ErrStatusLimit
+	}
+	if uint64(len(entries)) > 8192*4 {
+		return nil, ErrStatusLimit
+	}
 	selection, err := CompileSparseSelection(binding.SparseVersion, binding.SparseAll, binding.Sparse)
 	if err != nil {
 		return nil, err
 	}
+	rootFD, err := syscall.Open(root, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = syscall.Close(rootFD) }()
+
 	r, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
 
-	var used uint64
+	var usedEntries, usedPathBytes, usedPayload uint64
 	var out []ObservedFile
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
@@ -516,75 +567,158 @@ func ReadObservedFiles(ctx context.Context, root string, binding Manifest, entri
 		if entry.Mode.IsDir() || !selection.Selects(entry.Path) {
 			continue
 		}
-		rel := string(entry.Path.Bytes())
-		info, err := r.Lstat(rel)
+		usedEntries++
+		if usedEntries > budget.Entries {
+			return nil, ErrStatusLimit
+		}
+		plen := uint64(len(entry.Path.Bytes()))
+		if plen > budget.PathBytes-usedPathBytes {
+			return nil, ErrStatusLimit
+		}
+		usedPathBytes += plen
+
+		obs, include, err := readObservedEntryNoFollow(ctx, r, rootFD, entry.Path, budget.PayloadBytes-usedPayload)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
 			return nil, err
 		}
-		if info.Mode().IsDir() {
+		if !include {
 			continue
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := r.Readlink(rel)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					continue
-				}
-				return nil, err
-			}
-			n := uint64(len(target))
-			if n > maxBytes-used {
-				return nil, ErrStatusLimit
-			}
-			used += n
-			out = append(out, ObservedFile{Path: entry.Path, Tag: model.SetSymlink, Payload: []byte(target)})
-			continue
-		}
-		if !info.Mode().IsRegular() {
-			return nil, ErrStatusInput
-		}
-		f, err := r.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return nil, err
-		}
-		data, tag, readErr := func() ([]byte, model.OperationTag, error) {
-			defer f.Close()
-			fstat, err := f.Stat()
-			if err != nil {
-				return nil, 0, err
-			}
-			if !fstat.Mode().IsRegular() || !os.SameFile(info, fstat) {
-				return nil, 0, ErrStatusInput
-			}
-			rem := maxBytes - used
-			b, err := io.ReadAll(io.LimitReader(f, int64(rem)+1))
-			if err != nil {
-				return nil, 0, err
-			}
-			if uint64(len(b)) > rem {
-				return nil, 0, ErrStatusLimit
-			}
-			t := model.SetRegular
-			if fstat.Mode().Perm()&0111 != 0 {
-				t = model.SetExecutable
-			}
-			return b, t, nil
-		}()
-		if readErr != nil {
-			return nil, readErr
-		}
-		used += uint64(len(data))
-		out = append(out, ObservedFile{Path: entry.Path, Tag: tag, Payload: data})
+		usedPayload += uint64(len(obs.Payload))
+		out = append(out, obs)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path.Compare(out[j].Path) < 0 })
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+func readObservedEntryNoFollow(ctx context.Context, r *os.Root, rootFD int, path model.Path, remPayload uint64) (ObservedFile, bool, error) {
+	parts := strings.Split(string(path.Bytes()), "/")
+	curFD := rootFD
+	for i := 0; i < len(parts)-1; i++ {
+		nextFD, err := syscall.Openat(curFD, parts[i], syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if curFD != rootFD {
+			_ = syscall.Close(curFD)
+		}
+		if err != nil {
+			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+				return ObservedFile{}, false, ErrStatusInput
+			}
+			return ObservedFile{}, false, err
+		}
+		curFD = nextFD
+	}
+	defer func() {
+		if curFD != rootFD {
+			_ = syscall.Close(curFD)
+		}
+	}()
+
+	leaf := parts[len(parts)-1]
+	fd, err := syscall.Openat(curFD, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			target, rerr := readPinnedSymlink(r, curFD, parts[:len(parts)-1], leaf)
+			if rerr != nil {
+				return ObservedFile{}, false, rerr
+			}
+			if uint64(len(target)) > remPayload {
+				return ObservedFile{}, false, ErrStatusLimit
+			}
+			return ObservedFile{Path: path, Tag: model.SetSymlink, Payload: []byte(target)}, true, nil
+		}
+		return ObservedFile{}, false, err
+	}
+	f := os.NewFile(uintptr(fd), leaf)
+	defer f.Close()
+
+	fstat, err := f.Stat()
+	if err != nil {
+		return ObservedFile{}, false, err
+	}
+	if fstat.Mode().IsDir() {
+		return ObservedFile{}, false, nil
+	}
+	if !fstat.Mode().IsRegular() {
+		return ObservedFile{}, false, ErrStatusInput
+	}
+	data, err := readFileBounded(ctx, f, remPayload)
+	if err != nil {
+		return ObservedFile{}, false, err
+	}
+	tag := model.SetRegular
+	if fstat.Mode().Perm()&0111 != 0 {
+		tag = model.SetExecutable
+	}
+	return ObservedFile{Path: path, Tag: tag, Payload: data}, true, nil
+}
+
+func readPinnedSymlink(r *os.Root, parentFD int, parentParts []string, leaf string) (string, error) {
+	var parentSt syscall.Stat_t
+	if err := syscall.Fstat(parentFD, &parentSt); err != nil {
+		return "", err
+	}
+	cur := r
+	var opened []*os.Root
+	defer func() {
+		for i := len(opened) - 1; i >= 0; i-- {
+			_ = opened[i].Close()
+		}
+	}()
+	for _, seg := range parentParts {
+		info, err := cur.Lstat(seg)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", ErrStatusInput
+		}
+		next, err := cur.OpenRoot(seg)
+		if err != nil {
+			return "", err
+		}
+		opened = append(opened, next)
+		cur = next
+	}
+	pInfo, err := cur.Lstat(".")
+	if err != nil {
+		return "", err
+	}
+	st, ok := pInfo.Sys().(*syscall.Stat_t)
+	if !ok || st.Dev != parentSt.Dev || st.Ino != parentSt.Ino {
+		return "", ErrStatusInput
+	}
+	lInfo, err := cur.Lstat(leaf)
+	if err != nil {
+		return "", err
+	}
+	if lInfo.Mode()&os.ModeSymlink == 0 {
+		return "", ErrStatusInput
+	}
+	return cur.Readlink(leaf)
+}
+
+func readFileBounded(ctx context.Context, f *os.File, maxBytes uint64) ([]byte, error) {
+	var out []byte
+	buf := make([]byte, 32<<10)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := f.Read(buf)
+		if n > 0 {
+			if uint64(n) > maxBytes-uint64(len(out)) {
+				return nil, ErrStatusLimit
+			}
+			out = append(out, buf[:n]...)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return out, nil
+			}
+			return nil, err
+		}
+	}
 }

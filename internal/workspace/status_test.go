@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"canopy.local/canopy/internal/derived"
 	"canopy.local/canopy/internal/model"
@@ -471,7 +472,7 @@ func TestLocalDiffErrorAndBudgetPaths(t *testing.T) {
 }
 
 func TestWorkspaceWatchReadObservedAndLocalDiffEndToEnd(t *testing.T) {
-	w, root, _ := watchFixture(t, nil)
+	root, meta := t.TempDir(), privateMetadataDir(t)
 	ctx := context.Background()
 	source := testChangeset(t, "watch-e2e-base")
 	binding := Manifest{
@@ -480,6 +481,15 @@ func TestWorkspaceWatchReadObservedAndLocalDiffEndToEnd(t *testing.T) {
 		Sparse:        []model.Path{testPath(t, []byte("project"))},
 		State:         Uncertain,
 	}
+	if err := Save(meta, binding); err != nil {
+		t.Fatal(err)
+	}
+	limits := WatchLimits{Candidates: 4, CandidateBytes: 128, Queue: 8, Entries: 64, Bytes: 8192, Depth: 4, Descriptors: 4, Attempts: 12, Duration: time.Second}
+	w, err := OpenWatch(root, meta, limits, &injectedBarrier{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
 
 	if err := os.MkdirAll(filepath.Join(root, "project"), 0755); err != nil {
 		t.Fatal(err)
@@ -492,17 +502,24 @@ func TestWorkspaceWatchReadObservedAndLocalDiffEndToEnd(t *testing.T) {
 		statusFile(t, "ignored/skip.txt", model.SetRegular, []byte("base ignored\n")),
 		statusFile(t, "project/bin.dat", model.SetRegular, []byte{'x', 0, 'y'}),
 		statusFile(t, "project/delete.txt", model.SetRegular, []byte("delete me\n")),
+		statusFile(t, "project/link", model.SetSymlink, []byte("old-target")),
 		statusFile(t, "project/mode.sh", model.SetRegular, []byte("echo ok\n")),
 		statusFile(t, "project/oldname.txt", model.SetRegular, []byte("rename me\n")),
 	}
 	for _, bf := range baseFiles {
 		full := filepath.Join(root, string(bf.Path.Bytes()))
+		if bf.Tag == model.SetSymlink {
+			if err := os.Symlink(string(bf.Payload), full); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		if err := os.WriteFile(full, bf.Payload, 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// Mutate workspace: outside-sparse edit + watch loss + mode-only + binary + delete + rename.
+	// Mutate workspace: outside-sparse edit + watch loss + mode-only + binary + delete + rename + symlink edit.
 	watchFile(t, filepath.Join(root, "ignored", "skip.txt"), "changed ignored\n")
 	if err := w.Observe([]WatchEvent{
 		{Kind: WatchLoss},
@@ -523,9 +540,15 @@ func TestWorkspaceWatchReadObservedAndLocalDiffEndToEnd(t *testing.T) {
 	if err := os.Rename(filepath.Join(root, "project", "oldname.txt"), filepath.Join(root, "project", "newname.txt")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Remove(filepath.Join(root, "project", "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("new-target", filepath.Join(root, "project", "link")); err != nil {
+		t.Fatal(err)
+	}
 
 	scan := watchScan(t, w)
-	observed, err := ReadObservedFiles(ctx, root, binding, scan.Entries, 1<<20)
+	observed, err := ReadObservedFiles(ctx, root, binding, scan.Entries, statusBudget())
 	if err != nil {
 		t.Fatalf("ReadObservedFiles: %v", err)
 	}
@@ -561,5 +584,157 @@ func TestWorkspaceWatchReadObservedAndLocalDiffEndToEnd(t *testing.T) {
 	}
 	if d := byPath["project/newname.txt"]; d.RenameFrom == nil || string(d.RenameFrom.Bytes()) != "project/oldname.txt" || d.ContentChanged {
 		t.Fatalf("newname.txt=%+v", d)
+	}
+	if d := byPath["project/link"]; !d.Binary || !d.ContentChanged || d.Text != nil {
+		t.Fatalf("link=%+v", d)
+	}
+}
+
+func TestLocalDiffCrossKindRenameAndLineNulAndBudgets(t *testing.T) {
+	ctx := context.Background()
+	source := testChangeset(t, "cross-kind-and-budgets")
+	binding := Manifest{Base: source, SparseVersion: 1, SparseAll: true, State: Uncertain}
+
+	// 1. Cross-kind regular <-> symlink with identical canonical BlobID bytes
+	// must NOT pair as renames or mark regular destinations Binary.
+	same := []byte("shared-target-body\n")
+	baseRegOnly := []ObservedFile{statusFile(t, "a-reg.txt", model.SetRegular, same)}
+	obsSymOnly := []ObservedFile{statusFile(t, "b-sym", model.SetSymlink, same)}
+	if rep, err := CompareStatusAndDiff(ctx, binding, source, statusBase(t, baseRegOnly), statusPayloads(t, baseRegOnly), obsSymOnly, localDiffBudget()); err != nil || len(rep.Renames) != 0 {
+		t.Fatalf("expected 0 reg->sym renames, got rep=%+v err=%v", rep, err)
+	}
+	baseSymOnly := []ObservedFile{statusFile(t, "a-sym", model.SetSymlink, same)}
+	obsRegOnly := []ObservedFile{statusFile(t, "b-reg.txt", model.SetRegular, same)}
+	reportCross, err := CompareStatusAndDiff(ctx, binding, source, statusBase(t, baseSymOnly), statusPayloads(t, baseSymOnly), obsRegOnly, localDiffBudget())
+	if err != nil {
+		t.Fatalf("cross-kind CompareStatusAndDiff: %v", err)
+	}
+	if len(reportCross.Renames) != 0 {
+		t.Fatalf("expected 0 sym->reg renames, got %+v", reportCross.Renames)
+	}
+	for _, ld := range reportCross.LocalDiffs {
+		if string(ld.Delta.Path.Bytes()) == "b-reg.txt" && (ld.Binary || ld.RenameFrom != nil || !ld.ContentChanged || ld.Text == nil) {
+			t.Fatalf("b-reg.txt misclassified: %+v", ld)
+		}
+	}
+
+	// 2. Binary detection must see NUL even when Lines=1 trips before the NUL byte.
+	obsNul := []ObservedFile{statusFile(t, "nul.dat", model.SetRegular, []byte("x\ny\n\x00"))}
+	tightLines := localDiffBudget()
+	tightLines.Text.Lines = 1
+	tightLines.Text.Context = 1
+	repNul, err := CompareStatusAndDiff(ctx, binding, source, nil, nil, obsNul, tightLines)
+	if err != nil || len(repNul.LocalDiffs) != 1 || !repNul.LocalDiffs[0].Binary || repNul.LocalDiffs[0].Text != nil {
+		t.Fatalf("NUL with Lines=1 failed: rep=%+v err=%v", repNul, err)
+	}
+
+	// 3. Exact OutputBytes exhaustion on file 1 still allows subsequent binary file 2.
+	bFirst := []ObservedFile{statusFile(t, "1-text.txt", model.SetRegular, []byte("a\n"))}
+	obsFirst := []ObservedFile{
+		statusFile(t, "1-text.txt", model.SetRegular, []byte("b\n")),
+		statusFile(t, "2-bin.dat", model.SetRegular, []byte{0x01, 0x00, 0x02}),
+	}
+	repMeasure, err := CompareStatusAndDiff(ctx, binding, source, statusBase(t, bFirst), statusPayloads(t, bFirst), obsFirst[:1], localDiffBudget())
+	if err != nil || len(repMeasure.LocalDiffs) != 1 || repMeasure.LocalDiffs[0].Text == nil {
+		t.Fatalf("measure diff: %+v err=%v", repMeasure, err)
+	}
+	exactOutBudget := localDiffBudget()
+	exactOutBudget.Text.OutputBytes = uint64(len(repMeasure.LocalDiffs[0].Text.Hunk))
+	repExactOut, err := CompareStatusAndDiff(ctx, binding, source, statusBase(t, bFirst), statusPayloads(t, bFirst), obsFirst, exactOutBudget)
+	if err != nil || len(repExactOut.LocalDiffs) != 2 || !repExactOut.LocalDiffs[1].Binary {
+		t.Fatalf("binary after exact OutputBytes exhaustion failed: rep=%+v err=%v", repExactOut, err)
+	}
+
+	// 4. Cumulative Lines budget decrements across multiple text files.
+	twoBase := []ObservedFile{
+		statusFile(t, "f1.txt", model.SetRegular, []byte("a1\n")),
+		statusFile(t, "f2.txt", model.SetRegular, []byte("b1\n")),
+	}
+	twoObs := []ObservedFile{
+		statusFile(t, "f1.txt", model.SetRegular, []byte("a2\n")),
+		statusFile(t, "f2.txt", model.SetRegular, []byte("b2\n")),
+	}
+	cumLines := localDiffBudget()
+	cumLines.Text.Lines = 3
+	cumLines.Text.Context = 1
+	if _, err := CompareStatusAndDiff(ctx, binding, source, statusBase(t, twoBase), statusPayloads(t, twoBase), twoObs, cumLines); !errors.Is(err, query.ErrDiffLimit) {
+		t.Fatalf("expected cumulative Lines ErrDiffLimit (3 < 4), got %v", err)
+	}
+	cumLines.Text.Lines = 4
+	if _, err := CompareStatusAndDiff(ctx, binding, source, statusBase(t, twoBase), statusPayloads(t, twoBase), twoObs, cumLines); err != nil {
+		t.Fatalf("expected exact cumulative Lines=4 pass, got %v", err)
+	}
+
+	// 5. Unpaired deletion larger than remaining InputBytes fails with ErrDiffLimit
+	// before hashing the deleted base payload.
+	bigDelBase := []ObservedFile{statusFile(t, "big.txt", model.SetRegular, bytes.Repeat([]byte("z"), 1024))}
+	smallInBudget := localDiffBudget()
+	smallInBudget.Text.InputBytes = 1
+	if _, err := CompareStatusAndDiff(ctx, binding, source, statusBase(t, bigDelBase), statusPayloads(t, bigDelBase), nil, smallInBudget); !errors.Is(err, query.ErrDiffLimit) {
+		t.Fatalf("expected ErrDiffLimit for oversized deletion, got %v", err)
+	}
+}
+
+func TestReadObservedFilesNoFollowMissingAndBounds(t *testing.T) {
+	ctx := context.Background()
+	source := testChangeset(t, "read-observed-safety")
+	binding := Manifest{
+		Base:          source,
+		SparseVersion: 1,
+		Sparse:        []model.Path{testPath(t, []byte("project"))},
+		State:         Uncertain,
+	}
+
+	// 1. Intermediate in-root symlink directory must be rejected (ErrStatusInput).
+	rootSym := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(rootSym, "outside"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootSym, "outside", "secret.txt"), []byte("secret"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("outside", filepath.Join(rootSym, "outside", "nested-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("outside", filepath.Join(rootSym, "project")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadObservedFiles(ctx, rootSym, binding, []WatchEntry{{Path: testPath(t, []byte("project/secret.txt"))}}, statusBudget()); !errors.Is(err, ErrStatusInput) {
+		t.Fatalf("intermediate in-root symlink dir regular read err=%v, want ErrStatusInput", err)
+	}
+	if _, err := ReadObservedFiles(ctx, rootSym, binding, []WatchEntry{{Path: testPath(t, []byte("project/nested-link"))}}, statusBudget()); !errors.Is(err, ErrStatusInput) {
+		t.Fatalf("intermediate in-root symlink dir symlink read err=%v, want ErrStatusInput", err)
+	}
+
+	// 2. Vanished / concurrently renamed entry must NOT be skipped silently.
+	rootMissing := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(rootMissing, "project"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadObservedFiles(ctx, rootMissing, binding, []WatchEntry{{Path: testPath(t, []byte("project/renamed-away.txt"))}}, statusBudget()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing scanned entry err=%v, want os.ErrNotExist", err)
+	}
+
+	// 3. Entry count and PathBytes bounds reject excessive 0-byte selected files.
+	rootBounds := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(rootBounds, "project"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if err := os.WriteFile(filepath.Join(rootBounds, "project", name), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries := []WatchEntry{
+		{Path: testPath(t, []byte("project/a"))},
+		{Path: testPath(t, []byte("project/b"))},
+	}
+	tightEntries := StatusBudget{Entries: 1, PathBytes: 1024, PayloadBytes: 1024, Changes: 1}
+	if _, err := ReadObservedFiles(ctx, rootBounds, binding, entries, tightEntries); !errors.Is(err, ErrStatusLimit) {
+		t.Fatalf("expected ErrStatusLimit on entry cap, got %v", err)
+	}
+	tightPathBytes := StatusBudget{Entries: 10, PathBytes: 10, PayloadBytes: 1024, Changes: 10}
+	if _, err := ReadObservedFiles(ctx, rootBounds, binding, entries, tightPathBytes); !errors.Is(err, ErrStatusLimit) {
+		t.Fatalf("expected ErrStatusLimit on path bytes cap, got %v", err)
 	}
 }
