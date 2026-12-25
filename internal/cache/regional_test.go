@@ -278,14 +278,12 @@ func TestRegionalCacheCoalescingAndWaiterCancellation(t *testing.T) {
 	defer store.Close()
 
 	entered := make(chan struct{})
+	var enteredOnce sync.Once
 	release := make(chan struct{})
 	up := &fakeUpstreamStore{
 		objects: map[model.TypedID]func(context.Context, []objectsv1.StorageCodec) (objectrpc.StoredObject, error){
 			id.TypedID(): func(fetchCtx context.Context, _ []objectsv1.StorageCodec) (objectrpc.StoredObject, error) {
-				select {
-				case entered <- struct{}{}:
-				default:
-				}
+				enteredOnce.Do(func() { close(entered) })
 				select {
 				case <-release:
 				case <-fetchCtx.Done():
@@ -918,13 +916,11 @@ func TestRegionalCacheCoalescedMissesRaceWithClose(t *testing.T) {
 		}
 		id, frame := makeCanonicalBlob(t, []byte(fmt.Sprintf("close-race-%d", iter)))
 		entered := make(chan struct{})
+		var enteredOnce sync.Once
 		up := &fakeUpstreamStore{
 			objects: map[model.TypedID]func(context.Context, []objectsv1.StorageCodec) (objectrpc.StoredObject, error){
 				id.TypedID(): func(fetchCtx context.Context, _ []objectsv1.StorageCodec) (objectrpc.StoredObject, error) {
-					select {
-					case entered <- struct{}{}:
-					default:
-					}
+					enteredOnce.Do(func() { close(entered) })
 					select {
 					case <-fetchCtx.Done():
 						return objectrpc.StoredObject{}, fetchCtx.Err()
