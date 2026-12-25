@@ -1,7 +1,6 @@
 package changesets
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -181,8 +180,10 @@ func (a *IncrementalPatchApplier) applyIncrementalDelta(ctx context.Context, sco
 	}
 
 	claims := spec.Session.Claims()
-	if claims.Principal.Subject != "" && claims.Repository != scope.Repository {
-		return zero, failure(metadata.ErrPermissionDenied)
+	if claims.Principal.Subject != "" {
+		if claims.Repository != scope.Repository || scope.Principal != formatPrincipalScopeID(claims.Principal) {
+			return zero, failure(metadata.ErrPermissionDenied)
+		}
 	}
 
 	parents := make([]model.ChangesetID, len(spec.Parents))
@@ -253,15 +254,6 @@ func (a *IncrementalPatchApplier) applyIncrementalDelta(ctx context.Context, sco
 		}
 	}
 
-	if spec.ExpectedBaseGeneration > 0 {
-		if nilPort(a.ports.BaseGeneration) {
-			return zero, failure(metadata.ErrFailedPrecondition)
-		}
-		if err := a.ports.BaseGeneration.VerifyBaseGeneration(ctx, scope, parents[0], spec.ExpectedBaseGeneration); err != nil {
-			return zero, portFailure(ctx, err)
-		}
-	}
-
 	// Resolve all parent TREE v1 derived identities cleanly without any tree checkout.
 	parentDeriveds := make([]metadata.DerivedResult, len(parents))
 	for i, pid := range parents {
@@ -284,7 +276,8 @@ func (a *IncrementalPatchApplier) applyIncrementalDelta(ctx context.Context, sco
 		return zero, failure(metadata.ErrCorruptData, err)
 	}
 
-	// Check existing idempotency status before staging new pages or calling PublishDetached.
+	// Check existing idempotency status BEFORE ExpectedBaseGeneration and tree writes
+	// so post-commit retries after base-generation drift or PutDerived failure converge.
 	status, stErr := a.ports.Metadata.GetPublicationStatus(ctx, scope, spec.MutationKey)
 	if stErr != nil && !errors.Is(stErr, metadata.ErrNotFound) {
 		return zero, portFailure(ctx, stErr)
@@ -307,6 +300,15 @@ func (a *IncrementalPatchApplier) applyIncrementalDelta(ctx context.Context, sco
 		}
 	}
 
+	if spec.ExpectedBaseGeneration > 0 {
+		if nilPort(a.ports.BaseGeneration) {
+			return zero, failure(metadata.ErrFailedPrecondition)
+		}
+		if err := a.ports.BaseGeneration.VerifyBaseGeneration(ctx, scope, parents[0], spec.ExpectedBaseGeneration); err != nil {
+			return zero, portFailure(ctx, err)
+		}
+	}
+
 	// Incrementally mutate ONLY the touched path(s) on top of parent 0's persistent tree
 	// root without touching unrelated sibling directory pages or blobs.
 	newRoot, usage, err := derived.ApplyStoredTreeChangeset(ctx, scope, baseRoot, a.ports.Trees, a.ports.TreeBlobs, owned.Snapshot(), a.cfg.TreeBudget)
@@ -314,11 +316,15 @@ func (a *IncrementalPatchApplier) applyIncrementalDelta(ctx context.Context, sco
 		return zero, patchMapTreeError(ctx, err)
 	}
 
-	expGen := spec.ExpectedBaseGeneration
+	var expBaseGen *uint64
+	if spec.ExpectedBaseGeneration > 0 {
+		v := spec.ExpectedBaseGeneration
+		expBaseGen = &v
+	}
 	pubRes, err := a.ports.Publisher.PublishDetached(ctx, scope, PublishDetachedRequest{
 		MutationKey:           spec.MutationKey,
 		ExpectedPolicyVersion: spec.ExpectedPolicyVersion,
-		ExpectedBaseGen:       &expGen,
+		ExpectedBaseGen:       expBaseGen,
 		Input:                 owned.Snapshot(),
 		ID:                    targetID,
 		Changeset:             owned,
@@ -364,6 +370,9 @@ func (a *IncrementalPatchApplier) ensureDerivedRecorded(
 	}
 	existing, err := a.ports.Metadata.GetDerived(ctx, scope, wantID)
 	if err == nil {
+		if existing.Identity != wantID || existing.Value.Validate() != nil {
+			return zero, failure(metadata.ErrCorruptData)
+		}
 		newRoot, pErr := derived.ParseTreePageID(existing.Value.Bytes())
 		if pErr != nil {
 			return zero, failure(metadata.ErrCorruptData, pErr)
@@ -438,10 +447,8 @@ func (a *IncrementalPatchApplier) recordTreeDerived(
 func patchDeterministicAuthor(session authz.VerifiedSession, scope metadata.Scope) (model.Metadata, error) {
 	claims := session.Claims()
 	var ident string
-	var ts int64
 	if claims.Principal.Subject != "" {
 		ident = fmt.Sprintf("%s:%s", claims.Principal.Issuer, claims.Principal.Subject)
-		ts = claims.NotBeforeUnix
 	} else {
 		ident = scope.Principal
 	}
@@ -449,7 +456,9 @@ func patchDeterministicAuthor(session authz.VerifiedSession, scope metadata.Scop
 		sum := sha256.Sum256([]byte(ident))
 		ident = "principal:" + hex.EncodeToString(sum[:])
 	}
-	m, err := model.NewMetadata([]byte(ident), ts, 0)
+	// Timestamp stays 0 so retries with renewed sessions produce the exact same
+	// canonical changeset and ChangesetID.
+	m, err := model.NewMetadata([]byte(ident), 0, 0)
 	if err != nil {
 		return model.Metadata{}, failure(metadata.ErrInvalidArgument, err)
 	}
@@ -493,6 +502,9 @@ func patchMapTreeError(ctx context.Context, err error) error {
 	if errors.Is(err, derived.ErrTreePage) || errors.Is(err, metadata.ErrCorruptData) {
 		return failure(metadata.ErrCorruptData, err)
 	}
+	if errors.Is(err, metadata.ErrConflict) {
+		return failure(metadata.ErrConflict, err)
+	}
 	if errors.Is(err, metadata.ErrResourceExhausted) {
 		return failure(metadata.ErrResourceExhausted, err)
 	}
@@ -503,7 +515,4 @@ func patchMapTreeError(ctx context.Context, err error) error {
 	return storagePortFailure(ctx, err)
 }
 
-var (
-	_ PathEditsApplier = (*IncrementalPatchApplier)(nil)
-	_                  = bytes.Equal
-)
+var _ PathEditsApplier = (*IncrementalPatchApplier)(nil)

@@ -324,29 +324,30 @@ func (a *patchRPCAuthAdapter) ResolveProjectionRead(ctx context.Context, session
 }
 
 type patchFixture struct {
-	ctx        context.Context
-	repo       [16]byte
-	now        time.Time
-	blobs      *blob.Filesystem
-	verifier   *countingBlobVerifier
-	objs       *objects.Changesets
-	staging    *treepages.Staging
-	mutStore   *treepages.MutationStore
-	treeCount  *countingTreeStore
-	meta       *patchTestMetadata
-	authzWrap  *patchRPCAuthAdapter
-	applier    *IncrementalPatchApplier
-	service    *ChangesetServiceHandler
-	gate       *transport.AdmissionGate
-	addr       string
-	verifierS  *authz.SessionVerifier
-	aliceCred  *authz.IdentityCredential
-	aliceProof *authz.SessionProof
-	aliceSess  authz.VerifiedSession
-	scope      metadata.Scope
-	policyVer  uint64
-	budget     Budget
-	treeBudget derived.StoredTreeChangesetBudget
+	ctx          context.Context
+	repo         [16]byte
+	now          time.Time
+	blobs        *blob.Filesystem
+	verifier     *countingBlobVerifier
+	objs         *objects.Changesets
+	staging      *treepages.Staging
+	mutStore     *treepages.MutationStore
+	treeCount    *countingTreeStore
+	meta         *patchTestMetadata
+	authzWrap    *patchRPCAuthAdapter
+	applier      *IncrementalPatchApplier
+	service      *ChangesetServiceHandler
+	gate         *transport.AdmissionGate
+	addr         string
+	verifierS    *authz.SessionVerifier
+	aliceCred    *authz.IdentityCredential
+	aliceProof   *authz.SessionProof
+	aliceSess    authz.VerifiedSession
+	aliceSessKey ed25519.PrivateKey
+	scope        metadata.Scope
+	policyVer    uint64
+	budget       Budget
+	treeBudget   derived.StoredTreeChangesetBudget
 }
 
 func newPatchFixture(t *testing.T) *patchFixture {
@@ -617,25 +618,26 @@ func newPatchFixture(t *testing.T) *patchFixture {
 	})
 
 	return &patchFixture{
-		ctx:        ctx,
-		repo:       repo,
-		now:        now,
-		blobs:      bs,
-		verifier:   verifier,
-		objs:       objs,
-		staging:    staging,
-		mutStore:   mutStore,
-		treeCount:  treeCount,
-		meta:       meta,
-		authzWrap:  wrappedRPCAuth,
-		applier:    applier,
-		service:    svc,
-		gate:       gate,
-		addr:       lis.Addr().String(),
-		verifierS:  sv,
-		aliceCred:  cred,
-		aliceProof: proof,
-		aliceSess:  vSess,
+		ctx:          ctx,
+		repo:         repo,
+		now:          now,
+		blobs:        bs,
+		verifier:     verifier,
+		objs:         objs,
+		staging:      staging,
+		mutStore:     mutStore,
+		treeCount:    treeCount,
+		meta:         meta,
+		authzWrap:    wrappedRPCAuth,
+		applier:      applier,
+		service:      svc,
+		gate:         gate,
+		addr:         lis.Addr().String(),
+		verifierS:    sv,
+		aliceCred:    cred,
+		aliceProof:   proof,
+		aliceSess:    vSess,
+		aliceSessKey: sessKey,
 		scope: metadata.Scope{
 			Repository:    repo,
 			Principal:     formatPrincipalScopeID(alice),
@@ -1000,6 +1002,10 @@ func TestIncrementalPatchRecoverySafetyBoundsAndConcurrency(t *testing.T) {
 	op2, _ := model.NewOperation(p2, model.SetRegular, &b2)
 
 	t.Run("idempotent replay finishes incomplete PutDerived and rejects conflicting replay", func(t *testing.T) {
+		f.meta.mu.Lock()
+		f.meta.baseGen[baseCS] = 5
+		f.meta.mu.Unlock()
+
 		var failOnce atomic.Bool
 		failOnce.Store(true)
 		f.meta.mu.Lock()
@@ -1012,17 +1018,41 @@ func TestIncrementalPatchRecoverySafetyBoundsAndConcurrency(t *testing.T) {
 		f.meta.mu.Unlock()
 
 		req := PathEditsRequest{
-			MutationKey:           "replay-putderived",
-			BaseChangeset:         baseCS,
-			ExpectedPolicyVersion: f.policyVer,
-			Operations:            []model.Operation{op2},
-			Session:               f.aliceSess,
+			MutationKey:            "replay-putderived",
+			BaseChangeset:          baseCS,
+			ExpectedPolicyVersion:  f.policyVer,
+			ExpectedBaseGeneration: 5,
+			Operations:             []model.Operation{op2},
+			Session:                f.aliceSess,
 		}
 		if _, err := f.applier.ApplyIncrementalPatch(f.ctx, f.scope, req); !errors.Is(err, metadata.ErrOutcomeUnknown) {
 			t.Fatalf("expected ErrOutcomeUnknown on PutDerived failure, got %v", err)
 		}
 
-		// Replay recovers from WriteCommitted status cleanly and completes PutDerived!
+		// Simulate base generation advancing AND client refreshing its session before retry.
+		f.meta.mu.Lock()
+		f.meta.baseGen[baseCS] = 6
+		f.meta.mu.Unlock()
+
+		refreshedClaims := f.aliceSess.Claims()
+		refreshedClaims.NotBeforeUnix += 60
+		refreshedClaims.ExpiresAtUnix += 60
+		tr, err := authz.SessionTranscript(refreshedClaims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refreshedProof := &authz.SessionProof{
+			Version:   1,
+			Claims:    refreshedClaims,
+			Signature: ed25519.Sign(f.aliceSessKey, tr),
+		}
+		refreshedSess, err := f.verifierS.VerifySession(f.ctx, f.aliceCred, refreshedProof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Session = refreshedSess
+
+		// Replay recovers cleanly from WriteCommitted despite renewed session and drifted base generation!
 		res, err := f.applier.ApplyIncrementalPatch(f.ctx, f.scope, req)
 		if err != nil {
 			t.Fatalf("replay ApplyIncrementalPatch failed: %v", err)
@@ -1106,6 +1136,32 @@ func TestIncrementalPatchRecoverySafetyBoundsAndConcurrency(t *testing.T) {
 		})
 		if !errors.Is(err, metadata.ErrConflict) {
 			t.Fatalf("expected ErrConflict for generation mismatch, got %v", err)
+		}
+
+		// Scope/session principal mismatch rejected fail-closed.
+		badScope := f.scope
+		badScope.Principal = "forged-other-principal"
+		if _, err := f.applier.ApplyIncrementalPatch(f.ctx, badScope, PathEditsRequest{
+			MutationKey:           "bad-scope-principal",
+			BaseChangeset:         baseCS,
+			ExpectedPolicyVersion: f.policyVer,
+			Operations:            []model.Operation{op2},
+			Session:               f.aliceSess,
+		}); !errors.Is(err, metadata.ErrPermissionDenied) {
+			t.Fatalf("expected ErrPermissionDenied on session/scope principal mismatch, got %v", err)
+		}
+
+		// File vs directory prefix conflict ("x" while "x/1.txt" exists) fails with ErrConflict.
+		pDirConflict, _ := model.NewPath([]byte("x"))
+		opDirConflict, _ := model.NewOperation(pDirConflict, model.SetRegular, &b2)
+		if _, err := f.applier.ApplyIncrementalPatch(f.ctx, f.scope, PathEditsRequest{
+			MutationKey:           "file-dir-prefix-conflict",
+			BaseChangeset:         baseCS,
+			ExpectedPolicyVersion: f.policyVer,
+			Operations:            []model.Operation{opDirConflict},
+			Session:               f.aliceSess,
+		}); !errors.Is(err, metadata.ErrConflict) {
+			t.Fatalf("expected ErrConflict setting file 'x' over existing 'x/1.txt', got %v", err)
 		}
 
 		// Duplicate merge parent IDs rejected fail-closed.
