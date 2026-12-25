@@ -177,6 +177,7 @@ type CurrentGuard struct {
 	deadline             time.Time
 	anchored             bool
 	policyDigest         [32]byte
+	legacyRead           bool
 	repository           *authz.RepositoryPolicyEngine
 	paths                *authz.PathPolicyEngine
 	failed               error
@@ -187,8 +188,35 @@ type CurrentGuard struct {
 // RecheckCurrent holds shared HEAD -> credential -> session fences in the
 // caller's SAME real transaction. No transaction is committed or rolled back.
 func (s *Store) RecheckCurrent(ctx context.Context, tx pgx.Tx, scope metadata.Scope, intent metadata.OperationIntent) (*CurrentGuard, error) {
+	if intent.Validate() != nil || intent.Repository() != scope.Repository {
+		return nil, metadata.ErrPermissionDenied
+	}
+	minimum := authz.RepositoryMetadataRead
+	if intent.Kind() == metadata.IntentPublication {
+		minimum = authz.RepositoryWrite
+	}
+	return s.recheckCurrent(ctx, tx, scope, intent, minimum, false)
+}
+
+func (s *Store) recheckLegacyRead(ctx context.Context, tx pgx.Tx, scope metadata.Scope, minimum authz.RepositoryCapability) (*CurrentGuard, error) {
+	switch minimum {
+	case authz.RepositoryRead, authz.RepositoryMetadataRead, authz.RepositoryHistoryRead:
+	default:
+		return nil, metadata.ErrPermissionDenied
+	}
+	return s.recheckCurrent(ctx, tx, scope, metadata.OperationIntent{}, minimum, true)
+}
+
+func (s *Store) recheckCurrent(ctx context.Context, tx pgx.Tx, scope metadata.Scope, intent metadata.OperationIntent, minimum authz.RepositoryCapability, legacyRead bool) (*CurrentGuard, error) {
 	a, err := s.guardAuthentication(ctx)
-	if err != nil || !currentRealTx(tx) || intent.Validate() != nil || intent.Repository() != scope.Repository {
+	if err != nil || !currentRealTx(tx) {
+		return nil, metadata.ErrPermissionDenied
+	}
+	if legacyRead {
+		if intent != (metadata.OperationIntent{}) {
+			return nil, metadata.ErrPermissionDenied
+		}
+	} else if intent.Validate() != nil || intent.Repository() != scope.Repository {
 		return nil, metadata.ErrPermissionDenied
 	}
 	want, err := s.MetadataScope(ctx, scope.PolicyVersion)
@@ -201,7 +229,7 @@ func (s *Store) RecheckCurrent(ctx context.Context, tx pgx.Tx, scope metadata.Sc
 		return nil, metadata.ErrResourceExhausted
 	}
 	work, cancel := context.WithTimeout(ctx, transactionBudget)
-	g := &CurrentGuard{owner: s, ctx: ctx, work: work, cancel: cancel, tx: tx, conn: tx.Conn(), scope: scope, intent: intent, actor: a}
+	g := &CurrentGuard{owner: s, ctx: ctx, work: work, cancel: cancel, tx: tx, conn: tx.Conn(), scope: scope, intent: intent, actor: a, legacyRead: legacyRead}
 	g.self = g
 	ok := false
 	defer func() {
@@ -352,10 +380,6 @@ FROM rearm`, g.budgetMS).Scan(&remainingMS, new(string), new(string), new(string
 	g.paths, err = authz.NewPathPolicy(p.Paths, g.repository)
 	if err != nil {
 		return nil, metadata.ErrCorruptData
-	}
-	minimum := authz.RepositoryMetadataRead
-	if intent.Kind() == metadata.IntentPublication {
-		minimum = authz.RepositoryWrite
 	}
 	if err = g.requireRepository(minimum); err != nil {
 		return nil, err
@@ -607,6 +631,13 @@ func (g *CurrentGuard) verifyPostFenceState() error {
 
 func (g *CurrentGuard) valid(ctx context.Context, tx pgx.Tx, scope metadata.Scope, intent metadata.OperationIntent) error {
 	if g.closed || g.failed != nil || ctx == nil || !reflect.ValueOf(ctx).Comparable() || ctx != g.ctx || !currentRealTx(tx) || tx != g.tx || scope != g.scope || intent != g.intent || g.work.Err() != nil {
+		return metadata.ErrPermissionDenied
+	}
+	if g.legacyRead {
+		if intent != (metadata.OperationIntent{}) {
+			return metadata.ErrPermissionDenied
+		}
+	} else if g.intent.Validate() != nil {
 		return metadata.ErrPermissionDenied
 	}
 	a, err := g.owner.guardAuthentication(ctx)
