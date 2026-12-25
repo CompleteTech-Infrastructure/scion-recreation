@@ -430,6 +430,32 @@ func TestDiffAuthorizationAndOutputFiltering(t *testing.T) {
 	if err != nil || !decMany.Allowed || len(visMany) != 2 || !bytes.Equal(visMany[0].Path, []byte("public/v1")) || !bytes.Equal(visMany[1].Path, []byte("public/v2")) {
 		t.Fatalf("hidden volume affected visible diff: len=%d dec=%+v err=%v", len(visMany), decMany, err)
 	}
+	// Nested unnamed ancestor without PathList (deep/sub allows PathList, but deep denies PathList)
+	// must NOT disclose deep/sub/old.txt via OldPath or SourcePath.
+	eNested, err := authz.NewPathPolicy(authz.PathPolicy{Scope: scope, Rules: []authz.PathRule{
+		pathRule(authz.PathSelector{Root: true}, []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}, nil),
+		pathRule(pathSelection("deep"), []authz.PathAction{authz.PathTraverse, authz.PathRead}, []authz.PathAction{authz.PathList}),
+		pathRule(pathSelection("deep/sub"), []authz.PathAction{authz.PathList}, nil),
+	}}, rNoList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestedVis, nestedDec, err := eNested.FilterDiffEntries(context.Background(), id, scope, 0, false, false,
+		[][]byte{[]byte("public/cur")},
+		[]authz.DiffOutputEntry{
+			{Path: []byte("public/cur"), HasOldPath: true, OldPath: []byte("deep/sub/old")},
+			{Path: []byte("public/ok")},
+		})
+	if err != nil || !nestedDec.Allowed || len(nestedVis) != 1 || !bytes.Equal(nestedVis[0].Path, []byte("public/ok")) {
+		t.Fatalf("nested unlisted ancestor leaked: %+v %+v %v", nestedVis, nestedDec, err)
+	}
+	// Discovery batch > MaxSourceDiscoveryEntries fails closed before allocation.
+	if out, d, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, make([]authz.DiffOutputEntry, authz.MaxSourceDiscoveryEntries+1)); out != nil || d.Allowed {
+		t.Fatalf("oversized discovery batch not rejected")
+	} else {
+		assertUniformDenied(t, err)
+	}
+
 	// All-hidden diff must be indistinguishable from an empty diff.
 	onlyHidden, decEmpty, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, []authz.DiffOutputEntry{
 		{Path: []byte("secret/only")},

@@ -84,8 +84,10 @@ type RefAccess struct {
 }
 
 const (
-	MaxSourceAccessPaths = 4096
-	MaxSourceAccessBytes = 1 << 20
+	MaxSourceAccessPaths      = 4096
+	MaxSourceAccessBytes      = 1 << 20
+	MaxSourceDiscoveryEntries = 16384
+	MaxSourceDiscoveryBytes   = 4 << 20
 )
 
 func capabilityMask(readMeta, readHist bool) uint8 {
@@ -193,38 +195,50 @@ type pathPair struct {
 	secondary []byte
 }
 
-func parentPathSelector(path []byte) PathSelector {
-	if idx := bytes.LastIndexByte(path, '/'); idx >= 0 {
-		return PathSelector{Path: path[:idx]}
-	}
-	return PathSelector{Root: true}
-}
-
-func (e *PathPolicyEngine) pathVisibleInOutput(principal PrincipalID, path []byte, named map[string]struct{}) bool {
+func (e *PathPolicyEngine) pathVisibleInOutput(principal PrincipalID, path []byte, named, knownPrefixes map[string]struct{}) bool {
 	if !e.pathAllowed(principal, PathSelector{Path: path}, PathRead) {
 		return false
 	}
 	if _, ok := named[string(path)]; ok {
 		return true
 	}
-	return e.pathAllowed(principal, parentPathSelector(path), PathList)
+	// Require PathList on the parent of every newly disclosed component.
+	prevSlash := -1
+	for i := 0; i <= len(path); i++ {
+		if i < len(path) && path[i] != '/' {
+			continue
+		}
+		if _, known := knownPrefixes[string(path[:i])]; !known {
+			parent := PathSelector{Root: true}
+			if prevSlash >= 0 {
+				parent = PathSelector{Path: path[:prevSlash]}
+			}
+			if !e.pathAllowed(principal, parent, PathList) {
+				return false
+			}
+		}
+		prevSlash = i
+	}
+	return true
 }
 
-// filterPathPairs snapshots caller inputs before locking, checks repository/policy
-// head and identity twice, and filters rows by current PathRead + parent PathList
-// (unless explicitly caller-named). Path/byte caps apply to visible rows only so
-// hidden volume cannot alter the public outcome.
+// filterPathPairs enforces bounded discovery limits before allocation, snapshots
+// caller inputs before locking, checks repository/policy head and identity twice,
+// and filters rows by current PathRead + parent PathList for newly disclosed
+// components. Public caps apply to visible rows only.
 func (e *PathPolicyEngine) filterPathPairs(ctx context.Context, identity Identity,
 	scope RepositoryScope, version uint64, required uint8, namedPaths [][]byte,
 	count int, itemAt func(int) pathPair) ([]pathPair, PathDecision, error) {
 	deny := func() ([]pathPair, PathDecision, error) { return nil, PathDecision{}, ErrPathDenied }
 	if ctx == nil || ctx.Err() != nil || e == nil || e.repository == nil ||
-		scope != e.scope || version != e.version || count < 0 || len(namedPaths) > MaxSourceAccessPaths {
+		scope != e.scope || version != e.version || count < 0 ||
+		count > MaxSourceDiscoveryEntries || len(namedPaths) > MaxSourceAccessPaths {
 		return deny()
 	}
-	var named map[string]struct{}
+	var named, knownPrefixes map[string]struct{}
 	if len(namedPaths) > 0 {
 		named = make(map[string]struct{}, len(namedPaths))
+		knownPrefixes = make(map[string]struct{}, len(namedPaths)*2)
 		namedRem := MaxSourceAccessBytes
 		for _, p := range namedPaths {
 			if ctx.Err() != nil || model.ValidatePath(p) != nil || len(p) > namedRem {
@@ -232,26 +246,41 @@ func (e *PathPolicyEngine) filterPathPairs(ctx context.Context, identity Identit
 			}
 			namedRem -= len(p)
 			named[string(p)] = struct{}{}
+			knownPrefixes[string(p)] = struct{}{}
+			for i, b := range p {
+				if b == '/' {
+					knownPrefixes[string(p[:i])] = struct{}{}
+				}
+			}
 		}
 	}
-	// Clone all inputs before acquiring RLock so concurrent caller mutation cannot alter bytes.
-	snapshot := make([]pathPair, count)
+	// Validate discovery byte cap and path syntax before allocating the snapshot slice.
+	discRem := MaxSourceDiscoveryBytes
 	for i := 0; i < count; i++ {
 		if ctx.Err() != nil {
 			return deny()
 		}
 		pair := itemAt(i)
-		if model.ValidatePath(pair.primary) != nil {
+		if model.ValidatePath(pair.primary) != nil || len(pair.primary) > discRem {
 			return deny()
 		}
-		cloned := pathPair{primary: bytes.Clone(pair.primary), hasSecond: pair.hasSecond}
+		discRem -= len(pair.primary)
 		if pair.hasSecond {
-			if model.ValidatePath(pair.secondary) != nil {
+			if model.ValidatePath(pair.secondary) != nil || len(pair.secondary) > discRem {
 				return deny()
 			}
-			cloned.secondary = bytes.Clone(pair.secondary)
+			discRem -= len(pair.secondary)
 		} else if len(pair.secondary) != 0 {
 			return deny()
+		}
+	}
+	// Clone all inputs before acquiring RLock so concurrent caller mutation cannot alter bytes.
+	snapshot := make([]pathPair, count)
+	for i := 0; i < count; i++ {
+		pair := itemAt(i)
+		cloned := pathPair{primary: bytes.Clone(pair.primary), hasSecond: pair.hasSecond}
+		if pair.hasSecond {
+			cloned.secondary = bytes.Clone(pair.secondary)
 		}
 		snapshot[i] = cloned
 	}
@@ -273,8 +302,8 @@ func (e *PathPolicyEngine) filterPathPairs(ctx context.Context, identity Identit
 		if ctx.Err() != nil {
 			return deny()
 		}
-		ok := e.pathVisibleInOutput(identity.Principal, pair.primary, named)
-		if pair.hasSecond && !e.pathVisibleInOutput(identity.Principal, pair.secondary, named) {
+		ok := e.pathVisibleInOutput(identity.Principal, pair.primary, named, knownPrefixes)
+		if pair.hasSecond && !e.pathVisibleInOutput(identity.Principal, pair.secondary, named, knownPrefixes) {
 			ok = false
 		}
 		if ok {
