@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,15 +50,17 @@ type OpenConfig struct {
 // Store owns its private connection configuration and verification roots. It
 // accepts no caller-selected authentication/revocation implementation.
 type Store struct {
-	config     *pgx.ConnConfig
-	binding    DatabaseBinding
-	roles      RoleNames
-	role       string
-	verifier   *authz.SessionVerifier
-	now        authz.IdentityClock
-	clockError time.Duration
-	slots      chan struct{}
-	closed     atomic.Bool
+	config      *pgx.ConnConfig
+	binding     DatabaseBinding
+	roles       RoleNames
+	role        string
+	verifier    *authz.SessionVerifier
+	now         authz.IdentityClock
+	clockError  time.Duration
+	slots       chan struct{}
+	txMu        sync.Mutex
+	txDeadlines map[txDeadlineKey]txDeadline
+	closed      atomic.Bool
 }
 
 // Admin and Bootstrap require separate restricted database identities. Their
@@ -104,10 +107,10 @@ func open(ctx context.Context, c OpenConfig, role string) (*Store, error) {
 	}
 	cfg.Tracer = nil
 	cfg.ConnectTimeout = time.Second
-	for k, v := range map[string]string{"statement_timeout": "2000", "lock_timeout": "1000", "idle_in_transaction_session_timeout": "5000", "transaction_timeout": "5000", "search_path": "pg_catalog,pg_temp", "synchronous_commit": "on"} {
+	for k, v := range map[string]string{"statement_timeout": "2000", "lock_timeout": "1000", "idle_in_transaction_session_timeout": "4999", "transaction_timeout": "5000", "search_path": "pg_catalog,pg_temp", "synchronous_commit": "on"} {
 		cfg.RuntimeParams[k] = v
 	}
-	s := &Store{config: cfg, binding: c.Binding, roles: c.Roles, role: role, now: c.Trust.Now, clockError: c.Trust.ClockError, slots: make(chan struct{}, n)}
+	s := &Store{config: cfg, binding: c.Binding, roles: c.Roles, role: role, now: c.Trust.Now, clockError: c.Trust.ClockError, slots: make(chan struct{}, n), txDeadlines: make(map[txDeadlineKey]txDeadline)}
 	resolver, err := authz.NewIdentityResolver(c.Trust.Audience, c.Trust.IdentityKeys, c.Trust.Now, s.credentialCheck)
 	if err != nil {
 		return nil, metadata.ErrFailedPrecondition
@@ -125,6 +128,9 @@ func open(ctx context.Context, c OpenConfig, role string) (*Store, error) {
 func (s *Store) Close() error {
 	if s != nil {
 		s.closed.Store(true)
+		s.txMu.Lock()
+		clear(s.txDeadlines)
+		s.txMu.Unlock()
 	}
 	return nil
 }
@@ -202,7 +208,7 @@ func (s *Store) runTx(ctx context.Context, fn func(context.Context, pgx.Tx) erro
 	if err != nil {
 		return failure(ctx)
 	}
-	if sessionUser != s.role || currentUser != s.role || statement != "2s" || lock != "1s" || idle != "5s" || total != "5s" {
+	if sessionUser != s.role || currentUser != s.role || statement != "2s" || lock != "1s" || idle != "4999ms" || total != "5s" {
 		return metadata.ErrFailedPrecondition
 	}
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
@@ -251,9 +257,10 @@ type credentialLookup struct {
 }
 type authenticatedKey struct{}
 type authenticated struct {
-	owner   *Store
-	session authz.VerifiedSession
-	binding DatabaseBinding
+	owner      *Store
+	session    authz.VerifiedSession
+	credential authz.IdentityClaims
+	binding    DatabaseBinding
 }
 
 // snapshot performs bounded structural validation before copying signatures.
@@ -398,5 +405,5 @@ func (s *Store) Authenticate(ctx context.Context, c *authz.IdentityCredential, p
 	if err != nil || !s.verifier.Owns(verified) || !s.safeTime(ctx, verified.Claims()) {
 		return nil, authz.ErrUnauthenticated
 	}
-	return context.WithValue(ctx, authenticatedKey{}, authenticated{s, verified, s.binding}), nil
+	return context.WithValue(ctx, authenticatedKey{}, authenticated{owner: s, session: verified, credential: credential.Claims, binding: s.binding}), nil
 }
