@@ -314,7 +314,8 @@ func TestStoredTreeMutationAnchorsAndExtremePathsTinyQuanta(t *testing.T) {
 	b2 := mutBlob(t, "anchor-2")
 	oracleBudget := derived.TreeRewriteBudget{Pages: 4096, ReadBytes: 4096 * derived.MaxTreePageBytes, WriteBytes: 4096 * derived.MaxTreePageBytes}
 
-	applyOracle := func(oracleRoot derived.TreePageID, oracleFrames map[derived.TreePageID][]byte, op model.Operation) derived.TreePageID {
+	applyOracle := func(t *testing.T, oracleRoot derived.TreePageID, oracleFrames map[derived.TreePageID][]byte, op model.Operation) derived.TreePageID {
+		t.Helper()
 		var next derived.TreePageID
 		var added map[derived.TreePageID][]byte
 		var err error
@@ -345,7 +346,7 @@ func TestStoredTreeMutationAnchorsAndExtremePathsTinyQuanta(t *testing.T) {
 			if length == 65535 && calls < 250 {
 				t.Fatalf("expected multi-quantum suspension on 65535 path, got %d calls", calls)
 			}
-			oracleRoot = applyOracle(oracleRoot, oracleFrames, op1)
+			oracleRoot = applyOracle(t, oracleRoot, oracleFrames, op1)
 			if res.CandidateRoot != oracleRoot {
 				t.Fatalf("step1 root mismatch vs oracle: got %x want %x", res.CandidateRoot, oracleRoot)
 			}
@@ -355,14 +356,14 @@ func TestStoredTreeMutationAnchorsAndExtremePathsTinyQuanta(t *testing.T) {
 			pShort[len(pShort)-1] = 'b'
 			op2 := mutOp(t, pShort, model.SetSymlink, &b2)
 			res2, _ := runMutCursor(t, res.CandidateRoot, ms, op2, mutLimits(), mutQuantum(1))
-			oracleRoot = applyOracle(oracleRoot, oracleFrames, op2)
+			oracleRoot = applyOracle(t, oracleRoot, oracleFrames, op2)
 			if res2.CandidateRoot != oracleRoot {
 				t.Fatalf("step2 root mismatch vs oracle: got %x want %x", res2.CandidateRoot, oracleRoot)
 			}
 
 			op3 := mutOp(t, pShort, model.Delete, nil)
 			res3, _ := runMutCursor(t, res2.CandidateRoot, ms, op3, mutLimits(), mutQuantum(1))
-			oracleRoot = applyOracle(oracleRoot, oracleFrames, op3)
+			oracleRoot = applyOracle(t, oracleRoot, oracleFrames, op3)
 			if res3.CandidateRoot != oracleRoot || res3.CandidateRoot != res.CandidateRoot {
 				t.Fatalf("step3 delete merge mismatch: got %x oracle %x orig %x", res3.CandidateRoot, oracleRoot, res.CandidateRoot)
 			}
@@ -385,14 +386,14 @@ func TestStoredTreeMutationAnchorsAndExtremePathsTinyQuanta(t *testing.T) {
 		if calls < 300 {
 			t.Fatalf("expected many quanta for 1024-component path, got %d calls", calls)
 		}
-		oracleRoot = applyOracle(oracleRoot, oracleFrames, op1)
+		oracleRoot = applyOracle(t, oracleRoot, oracleFrames, op1)
 		if res.CandidateRoot != oracleRoot {
 			t.Fatalf("deep set root mismatch vs oracle: got %x want %x", res.CandidateRoot, oracleRoot)
 		}
 
 		op2 := mutOp(t, deep, model.Delete, nil)
 		res2, _ := runMutCursor(t, res.CandidateRoot, ms, op2, mutLimits(), mutQuantum(3))
-		oracleRoot = applyOracle(oracleRoot, oracleFrames, op2)
+		oracleRoot = applyOracle(t, oracleRoot, oracleFrames, op2)
 		if res2.CandidateRoot != oracleRoot || res2.CandidateRoot != emptyRoot {
 			t.Fatalf("deep delete root mismatch: got %x oracle %x", res2.CandidateRoot, oracleRoot)
 		}
@@ -660,25 +661,27 @@ func TestStoredTreeMutationRetryAfterFailureReusesStagedPages(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			s, ms := openMutStore(t, dir, &mutAuth{}, map[derived.TreePageID][]byte{emptyRoot: emptyFrame})
-			spy := &spyMutStore{get: ms.GetCandidate, put: ms.PutCandidate}
-
+			var stagedByC1 []derived.TreePageID
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			limits := mutLimits()
+			wantErr := context.Canceled
 			if mode == "limitMidBuild" {
 				limits.Actions = 3 // 1 read (empty root) + 2 suffix writes ("d", "c"), fails before "b"
-			} else {
-				var writes int
-				spy.put = func(ctx context.Context, id derived.TreePageID, frame []byte) error {
-					writes++
+				wantErr = metadata.ErrResourceExhausted
+			}
+			spy := &spyMutStore{
+				get: ms.GetCandidate,
+				put: func(ctx context.Context, id derived.TreePageID, frame []byte) error {
 					if err := ms.PutCandidate(ctx, id, frame); err != nil {
 						return err
 					}
-					if writes == 2 {
+					stagedByC1 = append(stagedByC1, id)
+					if mode == "cancelMidBuild" && len(stagedByC1) == 2 {
 						cancel()
 					}
 					return nil
-				}
+				},
 			}
 
 			c1, err := derived.NewTreeMutationCursor(emptyRoot, spy, op, limits)
@@ -686,51 +689,64 @@ func TestStoredTreeMutationRetryAfterFailureReusesStagedPages(t *testing.T) {
 				t.Fatal(err)
 			}
 			p1, err := c1.Advance(ctx, mutQuantum(10))
-			if err == nil || p1.Completed || p1.CandidateRoot != (derived.TreePageID{}) || spy.writes < 2 {
-				t.Fatalf("expected partial-write failure: %+v err=%v writes=%d", p1, err, spy.writes)
+			if !errors.Is(err, wantErr) || p1.Completed || p1.CandidateRoot != (derived.TreePageID{}) || spy.writes != 2 || len(stagedByC1) != 2 {
+				t.Fatalf("expected partial-write %v with 2 writes: %+v err=%v writes=%d staged=%d", wantErr, p1, err, spy.writes, len(stagedByC1))
+			}
+			for _, id := range stagedByC1 {
+				if _, ok := oracleAdded[id]; !ok {
+					t.Fatalf("staged ID %x not in oracleAdded", id)
+				}
 			}
 			if pSticky, errSticky := c1.Advance(context.Background(), mutQuantum(10)); errSticky != err || pSticky.Completed || pSticky.CandidateRoot != (derived.TreePageID{}) {
 				t.Fatalf("failed cursor not sticky: %+v err=%v", pSticky, errSticky)
 			}
 
-			// Record inodes of already-staged partial pages before reopening and retrying.
-			entries, err := os.ReadDir(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			partialInodes := make(map[string]os.FileInfo)
-			for _, e := range entries {
-				if e.Name() == ".staging" {
-					continue
-				}
-				info, err := os.Stat(filepath.Join(dir, e.Name()))
+			// Record inodes of the exact 2 staged candidate pages before reopening and retrying.
+			partialInodes := make(map[derived.TreePageID]os.FileInfo, len(stagedByC1))
+			for _, id := range stagedByC1 {
+				rawID, _ := id.MarshalBinary()
+				info, err := os.Stat(filepath.Join(dir, "candidate-tree-v1-"+hex.EncodeToString(rawID)))
 				if err != nil {
 					t.Fatal(err)
 				}
-				partialInodes[e.Name()] = info
-			}
-			if len(partialInodes) < 3 {
-				t.Fatalf("expected empty root + >=2 partial pages, got %d", len(partialInodes))
+				partialInodes[id] = info
 			}
 
-			// Close and reopen real Staging, then retry with a fresh cursor.
+			// Close and reopen real Staging, then retry with a fresh spied cursor.
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
 			_, ms2 := openMutStore(t, dir, &mutAuth{}, nil)
-			p2, _ := runMutCursor(t, emptyRoot, ms2, op, mutLimits(), mutQuantum(1))
+			retriedPuts := make(map[derived.TreePageID]bool)
+			spy2 := &spyMutStore{
+				get: ms2.GetCandidate,
+				put: func(ctx context.Context, id derived.TreePageID, frame []byte) error {
+					retriedPuts[id] = true
+					return ms2.PutCandidate(ctx, id, frame)
+				},
+			}
+			p2, _ := runMutCursor(t, emptyRoot, spy2, op, mutLimits(), mutQuantum(1))
 			if p2.CandidateRoot != oracleRoot {
 				t.Fatalf("retry root mismatch: got %x want %x", p2.CandidateRoot, oracleRoot)
 			}
-			for name, before := range partialInodes {
-				after, err := os.Stat(filepath.Join(dir, name))
+			for id, before := range partialInodes {
+				if !retriedPuts[id] {
+					t.Fatalf("retry did not resubmit already-staged page %x for compare-if-absent", id)
+				}
+				rawID, _ := id.MarshalBinary()
+				after, err := os.Stat(filepath.Join(dir, "candidate-tree-v1-"+hex.EncodeToString(rawID)))
 				if err != nil || !os.SameFile(before, after) {
-					t.Fatalf("retry replaced already-staged page %s", name)
+					t.Fatalf("retry replaced already-staged page %x", id)
 				}
 			}
 			graph := readStagedGraph(t, ms2, p2.CandidateRoot)
 			if len(graph) != len(oracleAdded) {
 				t.Fatalf("graph size mismatch: got %d want %d", len(graph), len(oracleAdded))
+			}
+			for id, frame := range oracleAdded {
+				if !bytes.Equal(graph[id], frame) {
+					t.Fatalf("graph frame mismatch for %x", id)
+				}
 			}
 		})
 	}

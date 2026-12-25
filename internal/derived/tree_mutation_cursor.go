@@ -26,7 +26,7 @@ type TreeCandidateStore interface {
 // TreeMutationLimits admits cumulative work for one in-process point mutation.
 // Actions bounds combined Reads+Writes (including ancestor re-reads and
 // compare-if-absent writes). Terminals bounds terminal entries encountered on
-// unentered reads and emitted on writes. PageBytes bounds combined ReadBytes+WriteBytes.
+// reads (including ascent re-reads) and emitted on writes. PageBytes bounds combined ReadBytes+WriteBytes.
 // MaxDepth bounds the lazy path stack (1..65536). Zero never means unlimited.
 type TreeMutationLimits struct {
 	Actions, Terminals, PageBytes uint64
