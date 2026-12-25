@@ -16,6 +16,7 @@ import (
 	"canopy.local/canopy/internal/derived"
 	"canopy.local/canopy/internal/model"
 	"canopy.local/canopy/internal/observability"
+	"canopy.local/canopy/internal/storage/blob"
 	"canopy.local/canopy/internal/storage/metadata"
 )
 
@@ -535,6 +536,10 @@ func TestIncrementalContentIndexStreamingSyncAndClassification(t *testing.T) {
 	if err != nil || ciPage3.HasMore || len(ciPage3.Hits) != 1 || string(ciPage3.Hits[0].Entry.Path.Bytes()) != "Src/Main.GO" {
 		t.Fatalf("case-insensitive page 3 mismatch: %+v err=%v", ciPage3, err)
 	}
+	multiLineRes, err := contentIdx.SearchContent(ctx, scope, ContentSearchQuery{Needle: "CANOPY SEARCH\nTHIRD LINE", CaseInsensitive: true, Limit: 10})
+	if err != nil || len(multiLineRes.Hits) != 1 || multiLineRes.Hits[0].Line != 2 || multiLineRes.Hits[0].Column != 7 || multiLineRes.Hits[0].Snippet != "Hello Canopy Search" {
+		t.Fatalf("case-insensitive multi-line search mismatch: %+v err=%v", multiLineRes, err)
+	}
 
 	// Non-text classifications expose exact size/source metadata with empty Text.
 	bigPath, _ := model.NewPath([]byte("data/big.log"))
@@ -712,6 +717,39 @@ func TestIncrementalContentIndexStreamingLimitsEnvelopesAndFailures(t *testing.T
 	if st, err := contentCap.Stats(ctx, scope); err != nil || st.LiveFiles != 0 || st.TotalTextBytes != 0 {
 		t.Fatalf("MaxTotalTextBytes failure left partial state: %+v err=%v", st, err)
 	}
+
+	// Finding 1 regression: classifyBlobDecodeErr preserves blob.ErrResourceExhausted & blob.ErrInvalidArgument.
+	if err := classifyBlobDecodeErr(blob.ErrResourceExhausted); !errors.Is(err, metadata.ErrResourceExhausted) {
+		t.Fatalf("blob.ErrResourceExhausted mapped to %v, want ErrResourceExhausted", err)
+	}
+	if err := classifyBlobDecodeErr(blob.ErrInvalidArgument); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatalf("blob.ErrInvalidArgument mapped to %v, want ErrInvalidArgument", err)
+	}
+	// Real DecodeBlobEnvelope invalid permit / invalid stream errors map to ErrInvalidArgument (not ErrCorruptData).
+	pathIdxBadEnv, _ := NewIncrementalPathIndex(PathIndexConfig{Repository: repo, Auth: auth, PathAuth: auth, Limits: DefaultPathIndexLimits()})
+	nilPermitAdm := &nilPermitAdmitter{}
+	contentBadEnv, _ := NewIncrementalContentIndex(ContentIndexConfig{Repository: repo, Auth: auth, PathAuth: auth, BlobSource: store, Admission: nilPermitAdm, Limits: limits})
+	bBadEnv := store.putEnvelopeGZIP(t, ctx, []byte("envelope arg check"))
+	csEnv, idEnv := makeSearchTestChangeset(t, ctx, repo, nil, "bad-env", makeSearchTestOp(t, "env/arg.txt", model.SetRegular, &bBadEnv))
+	_, _ = pathIdxBadEnv.ConsumeEvent(ctx, scope, makeSearchTestEvent(repo, 1, csEnv, idEnv, "pub-env", "evt-env", 55))
+	if _, err := contentBadEnv.SyncFromPathIndex(ctx, scope, pathIdxBadEnv); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatalf("nil permit DecodeBlobEnvelope returned %v, want ErrInvalidArgument", err)
+	}
+
+	// Finding 3 regression: syncing a divergent AppliedChangeset at the SAME AppliedRevision fails ErrConflict.
+	pathIdxDiverged, _ := NewIncrementalPathIndex(PathIndexConfig{Repository: repo, Auth: auth, PathAuth: auth, Limits: DefaultPathIndexLimits()})
+	bDiv := store.putCanonical(t, ctx, []byte("diverged branch"))
+	csDiv, idDiv := makeSearchTestChangeset(t, ctx, repo, nil, "diverged-1", makeSearchTestOp(t, "div/alt.txt", model.SetRegular, &bDiv))
+	_, _ = pathIdxDiverged.ConsumeEvent(ctx, scope, makeSearchTestEvent(repo, 1, csDiv, idDiv, "pub-div", "evt-div", 60))
+	if _, err := contentIdx.SyncFromPathIndex(ctx, scope, pathIdxDiverged); !errors.Is(err, metadata.ErrConflict) {
+		t.Fatalf("same-revision divergent AppliedChangeset synced without ErrConflict: got %v", err)
+	}
+}
+
+type nilPermitAdmitter struct{}
+
+func (*nilPermitAdmitter) AdmitBlobStream(_ context.Context, _ metadata.Scope, _ model.BlobID, _ ContentBlobStream) (*authz.AdmissionPermit, authz.AdmissionObject, error) {
+	return nil, authz.AdmissionObject{Kind: model.BlobKind, Whole: true}, nil
 }
 
 func TestIncrementalContentIndexPermissionAwareFreshnessAndConcurrency(t *testing.T) {

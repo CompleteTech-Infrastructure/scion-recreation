@@ -617,7 +617,8 @@ func (c *IncrementalContentIndex) SyncFromPathIndex(ctx context.Context, scope m
 	prevReusable := c.reusable
 	c.mu.RUnlock()
 
-	if prevSynced && wm.AppliedRevision < prevWatermark.AppliedRevision {
+	if prevSynced && (wm.AppliedRevision < prevWatermark.AppliedRevision ||
+		(wm.AppliedRevision == prevWatermark.AppliedRevision && wm.AppliedChangeset != prevWatermark.AppliedChangeset)) {
 		err := metadata.ErrConflict
 		c.recordTelemetry(observability.Write, err, startNs, false)
 		return ContentSyncResult{}, err
@@ -830,8 +831,14 @@ func classifyBlobDecodeErr(err error) error {
 			return err
 		}
 	}
-	if errors.Is(err, authz.ErrAdmissionLimit) || strings.Contains(err.Error(), "exceeds caller budget") {
+	if errors.Is(err, blob.ErrInvalidArgument) || errors.Is(err, authz.ErrAdmissionInvalid) {
+		return errors.Join(metadata.ErrInvalidArgument, err)
+	}
+	if errors.Is(err, blob.ErrResourceExhausted) || errors.Is(err, authz.ErrAdmissionLimit) || strings.Contains(err.Error(), "exceeds caller budget") {
 		return errors.Join(metadata.ErrResourceExhausted, err)
+	}
+	if errors.Is(err, blob.ErrCorruptData) {
+		return errors.Join(metadata.ErrCorruptData, err)
 	}
 	return errors.Join(metadata.ErrCorruptData, err)
 }
@@ -1022,6 +1029,18 @@ func matchContentLine(text, needle, normNeedle string, caseInsensitive bool) (li
 		return lineNum, colNum, boundSnippet(text[lineStart:lineEnd], 256), true
 	}
 
+	if strings.IndexByte(normNeedle, '\n') >= 0 {
+		normText := normalizeBytesDeterministic([]byte(text))
+		idx := strings.Index(normText, normNeedle)
+		if idx < 0 {
+			return 0, 0, "", false
+		}
+		lineStart := strings.LastIndexByte(normText[:idx], '\n') + 1
+		lineNum = 1 + strings.Count(normText[:lineStart], "\n")
+		colNum = 1 + idx - lineStart
+		return lineNum, colNum, boundSnippet(nthLine(text, lineNum), 256), true
+	}
+
 	offset := 0
 	line := 1
 	for offset <= len(text) {
@@ -1043,6 +1062,26 @@ func matchContentLine(text, needle, normNeedle string, caseInsensitive bool) (li
 		line++
 	}
 	return 0, 0, "", false
+}
+
+func nthLine(text string, targetLine int) string {
+	offset := 0
+	line := 1
+	for offset <= len(text) {
+		end := strings.IndexByte(text[offset:], '\n')
+		if line == targetLine {
+			if end < 0 {
+				return text[offset:]
+			}
+			return text[offset : offset+end]
+		}
+		if end < 0 {
+			break
+		}
+		offset += end + 1
+		line++
+	}
+	return ""
 }
 
 func boundSnippet(s string, maxBytes int) string {
