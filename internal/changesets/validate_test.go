@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -61,7 +62,13 @@ func fixture() (metadata.Scope, model.ChangesetInput, Budget) {
 	return s, model.ChangesetInput{RepoID: s.Repository}, b
 }
 func publication(s metadata.Scope, id model.ChangesetID) metadata.Publication {
-	return metadata.Publication{Repository: s.Repository, Changeset: id, ID: "publication", Event: "event"}
+	suffix := id.TypedID().String()
+	return metadata.Publication{
+		Repository: s.Repository,
+		Changeset:  id,
+		ID:         metadata.PublicationID("publication-" + suffix),
+		Event:      metadata.EventID("event-" + suffix),
+	}
 }
 func assertFailure(t *testing.T, value model.Changeset, err, want error) {
 	t.Helper()
@@ -755,5 +762,160 @@ func TestValidateDetachedMergePayload(t *testing.T) {
 		!reflect.DeepEqual(snap.Operations, wantOps) ||
 		!reflect.DeepEqual(snap, want.Snapshot()) {
 		t.Fatal("detached merge payload changed")
+	}
+}
+
+// Cover exact C1/C2 boundaries: root operations, backslash/NFC/NFD/non-UTF-8
+// literal paths, deep SET-ancestor rejection, exact N vs N+1 payload/count
+// budgets, metadata limits, second-parent alias mismatch, and -race safety.
+func TestValidateCanonicalPathModesAndRoot(t *testing.T) {
+	s, in, b := fixture()
+	// Exact byte paths: "A", "a", "a\\b" (backslash is not '/'), NFC vs NFD, raw 0xff.
+	wantOps := []model.Operation{
+		edit(t, "A", model.SetRegular),
+		edit(t, "a", model.SetExecutable),
+		edit(t, "a\\b", model.SetSymlink),
+		edit(t, "e\xcc\x81", model.Delete),
+		edit(t, "\xc3\xa9", model.SetRegular),
+		edit(t, "\xff", model.SetSymlink),
+	}
+	in.Operations = append([]model.Operation(nil), wantOps...)
+	treeCalls := 0
+	p := noCalls(t)
+	p.Trees = treeFake(func(_ context.Context, got metadata.Scope, tree TreeInput, tb TreeBudget) error {
+		treeCalls++
+		if got != s || !tree.Root || tree.FirstParent != (model.ChangesetID{}) || tb != b.Tree ||
+			!reflect.DeepEqual(tree.Changeset.Snapshot().Operations, wantOps) {
+			t.Fatal("root tree input mismatch")
+		}
+		return nil
+	})
+	got, err := Validate(context.Background(), s, in, BaseExpectation{Mode: BaseRoot}, b, p)
+	if err != nil || treeCalls != 1 || !reflect.DeepEqual(got.Snapshot().Operations, wantOps) {
+		t.Fatalf("root literal paths failed: calls=%d err=%v", treeCalls, err)
+	}
+	// Round-trip validated changeset through canonical encoder/decoder against wantOps.
+	raw := encoded(t, got)
+	id, err := model.HashChangeset(context.Background(), got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := model.DecodeChangeset(context.Background(), bytes.NewReader(raw), id, b.MaxPayloadBytes)
+	if err != nil || !reflect.DeepEqual(decoded.Snapshot().Operations, wantOps) || !reflect.DeepEqual(decoded.Snapshot(), got.Snapshot()) {
+		t.Fatalf("canonical round-trip mismatch: %v", err)
+	}
+
+	// Deep non-immediate SET ancestor (SET "a" + SET "a/b/c") fails canonical
+	// model validation before checkSets or ports are reached.
+	s2, in2, b2 := fixture()
+	in2.Parents = []model.ChangesetID{parentID(1)}
+	in2.Operations = []model.Operation{edit(t, "a", model.SetExecutable), edit(t, "a/b/c", model.SetSymlink)}
+	v, err := Validate(context.Background(), s2, in2, BaseExpectation{Mode: BaseDetached}, b2, noCalls(t))
+	assertFailure(t, v, err, metadata.ErrInvalidArgument)
+
+	// BaseAliasPresent matching second parent instead of first parent fails before ports.
+	s3, in3, b3 := fixture()
+	in3.Parents = []model.ChangesetID{parentID(2), parentID(1)}
+	gen := uint64(4)
+	v3, err := Validate(context.Background(), s3, in3, BaseExpectation{
+		Mode: BaseAliasPresent, Alias: "main", ExpectedTarget: parentID(1), ExpectedGeneration: &gen,
+	}, b3, noCalls(t))
+	assertFailure(t, v3, err, metadata.ErrInvalidArgument)
+}
+
+func TestValidateExactBudgetAndMetadataBoundaries(t *testing.T) {
+	s, in, b := fixture()
+	wantParents := []model.ChangesetID{parentID(1), parentID(2)}
+	in.Parents = append([]model.ChangesetID(nil), wantParents...)
+	in.Operations = []model.Operation{edit(t, "a", model.SetRegular), edit(t, "b", model.Delete)}
+	in.Encoding = bytes.Repeat([]byte("e"), int(model.MaxEncodingBytes))
+	// Independently derived canonical v1 payload byte length:
+	// 16 (repo) + 4+2*35 (parents) + 4+8+2 (empty author) + 1 (absent committer) +
+	// 4 (empty msg) + 1+4+256 (encoding) + 4 (op count) + (4+1+1+35) (SET "a") + (4+1+1) (DELETE "b") = 421.
+	const exactSize uint64 = 421
+	b.MaxPayloadBytes = exactSize
+	b.MaxParents = 2
+	b.MaxOperations = 2
+	b.MaxAliasBytes = 4
+	base := BaseExpectation{Mode: BaseAliasAbsent, Alias: "abcd"}
+	var seenParents []model.ChangesetID
+	p := Ports{
+		Parents: parentFake(func(_ context.Context, sc metadata.Scope, id model.ChangesetID) (metadata.Publication, error) {
+			seenParents = append(seenParents, id)
+			return publication(sc, id), nil
+		}),
+		Aliases: aliasFake(func(context.Context, metadata.Scope, string) (metadata.RefValue, uint8, error) {
+			return metadata.RefValue{}, AliasAbsentState, nil
+		}),
+		Trees: treeFake(func(context.Context, metadata.Scope, TreeInput, TreeBudget) error { return nil }),
+	}
+	got, err := Validate(context.Background(), s, in, base, b, p)
+	if err != nil {
+		t.Fatalf("exact budget rejected: %v", err)
+	}
+	if !reflect.DeepEqual(seenParents, wantParents) {
+		t.Fatalf("parent lookup order=%v want=%v", seenParents, wantParents)
+	}
+	if gotPayload := uint64(len(encoded(t, got)) - 22); gotPayload != exactSize {
+		t.Fatalf("encoded payload=%d want=%d", gotPayload, exactSize)
+	}
+	// One byte under payload budget fails with ErrResourceExhausted before ports.
+	underPayload := b
+	underPayload.MaxPayloadBytes = exactSize - 1
+	v, err := Validate(context.Background(), s, in, base, underPayload, noCalls(t))
+	assertFailure(t, v, err, metadata.ErrResourceExhausted)
+
+	// Encoding length MaxEncodingBytes + 1 fails canonical validation with ErrInvalidArgument.
+	badEnc := in
+	badEnc.Encoding = bytes.Repeat([]byte("e"), int(model.MaxEncodingBytes)+1)
+	bBig := b
+	bBig.MaxPayloadBytes = exactSize + 16
+	v2, err := Validate(context.Background(), s, badEnc, base, bBig, noCalls(t))
+	assertFailure(t, v2, err, metadata.ErrInvalidArgument)
+}
+
+func TestValidateConcurrentReadOnly(t *testing.T) {
+	s, in, b := fixture()
+	in.Parents = []model.ChangesetID{parentID(1), parentID(2)}
+	in.Message = []byte("concurrent")
+	in.Operations = []model.Operation{edit(t, "a", model.SetRegular), edit(t, "b", model.Delete)}
+	want, err := model.NewChangeset(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := uint64(7)
+	base := BaseExpectation{Mode: BaseAliasPresent, Alias: "refs/heads/main", ExpectedTarget: parentID(1), ExpectedGeneration: &gen}
+	p := Ports{
+		Parents: parentFake(func(_ context.Context, sc metadata.Scope, id model.ChangesetID) (metadata.Publication, error) {
+			return publication(sc, id), nil
+		}),
+		Aliases: aliasFake(func(context.Context, metadata.Scope, string) (metadata.RefValue, uint8, error) {
+			return metadata.RefValue{Target: parentID(1), Generation: 7}, AliasPresentState, nil
+		}),
+		Trees: treeFake(func(context.Context, metadata.Scope, TreeInput, TreeBudget) error { return nil }),
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 25; iter++ {
+				got, err := Validate(context.Background(), s, in, base, b, p)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if !reflect.DeepEqual(got.Snapshot(), want.Snapshot()) {
+					errs <- errors.New("concurrent snapshot mismatch")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }
