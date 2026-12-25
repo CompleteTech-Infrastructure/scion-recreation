@@ -28,6 +28,7 @@ const (
 	MaxSemanticTotalBytes   = 16 << 20
 	MaxSensitivePathRules   = 4096
 	MaxSemanticLabels       = 64
+	MaxSemanticRequiredTags = 4096
 	MaxSemanticLabelBytes   = 128
 	MaxSemanticPrincipalStr = 4096
 )
@@ -511,9 +512,6 @@ func classifyGoModify(oldContent, newContent []byte) (SemanticCategory, []Semant
 	if !slices.Equal(oldCode, newCode) {
 		return SemanticCategoryStandardCode, nil
 	}
-	if slices.Equal(oldComments, newComments) {
-		return SemanticCategorySafeFormatting, []SemanticSignal{SignalSafeFormatting}
-	}
 
 	var signals []SemanticSignal
 	if hasCgoImport(astOld) || hasCgoImport(astNew) {
@@ -530,27 +528,56 @@ func classifyGoModify(oldContent, newContent []byte) (SemanticCategory, []Semant
 	if len(signals) > 0 {
 		return SemanticCategoryAmbiguousOrAdversarial, dedupSignals(signals)
 	}
+	if slices.Equal(oldComments, newComments) {
+		return SemanticCategorySafeFormatting, []SemanticSignal{SignalSafeFormatting}
+	}
 	return SemanticCategorySafeCommentOnly, []SemanticSignal{SignalSafeGoComments}
 }
 
-func scanJSONTokens(src []byte) ([]any, bool) {
+type jsonTokenKind uint8
+
+const (
+	jsonTokDelim jsonTokenKind = iota + 1
+	jsonTokString
+	jsonTokNumber
+	jsonTokBool
+	jsonTokNull
+)
+
+type jsonTokenItem struct {
+	kind jsonTokenKind
+	str  string
+	flag bool
+}
+
+func scanJSONTokens(src []byte) ([]jsonTokenItem, bool) {
+	if !json.Valid(src) {
+		return nil, false
+	}
 	dec := json.NewDecoder(bytes.NewReader(src))
 	dec.UseNumber()
-	var tokens []any
+	var tokens []jsonTokenItem
 	for {
 		t, err := dec.Token()
 		if err == io.EOF {
-			return tokens, true
+			return tokens, len(tokens) > 0
 		}
 		if err != nil {
 			return nil, false
 		}
-		if d, ok := t.(json.Delim); ok {
-			tokens = append(tokens, d)
-		} else if n, ok := t.(json.Number); ok {
-			tokens = append(tokens, "num:"+n.String())
-		} else {
-			tokens = append(tokens, t)
+		switch v := t.(type) {
+		case json.Delim:
+			tokens = append(tokens, jsonTokenItem{kind: jsonTokDelim, str: string(v)})
+		case string:
+			tokens = append(tokens, jsonTokenItem{kind: jsonTokString, str: v})
+		case json.Number:
+			tokens = append(tokens, jsonTokenItem{kind: jsonTokNumber, str: v.String()})
+		case bool:
+			tokens = append(tokens, jsonTokenItem{kind: jsonTokBool, flag: v})
+		case nil:
+			tokens = append(tokens, jsonTokenItem{kind: jsonTokNull})
+		default:
+			return nil, false
 		}
 	}
 }
@@ -687,6 +714,9 @@ func validateFileChange(fc SemanticFileChange, remaining *int) error {
 	default:
 		return ErrSemanticInvalidArgument
 	}
+	if fc.Kind == SemanticChangeRename && !fc.HasOldPath {
+		return ErrSemanticInvalidArgument
+	}
 	if len(fc.DeclaredLabels) > MaxSemanticLabels {
 		return ErrSemanticResourceExhausted
 	}
@@ -774,7 +804,20 @@ func (e *SemanticPolicyEvaluator) Evaluate(ctx context.Context, req SemanticEval
 		}
 	}
 
-	var allOwners, allSpecialists []string
+	ownerSet := make(map[string]struct{})
+	specSet := make(map[string]struct{})
+	addTags := func(dst map[string]struct{}, items []string) error {
+		for _, item := range items {
+			if _, exists := dst[item]; exists {
+				continue
+			}
+			if len(dst) >= MaxSemanticRequiredTags {
+				return ErrSemanticResourceExhausted
+			}
+			dst[item] = struct{}{}
+		}
+		return nil
+	}
 	var allSignals []SemanticSignal
 	assessments := make([]SemanticFileAssessment, 0, len(req.Files))
 
@@ -804,10 +847,18 @@ func (e *SemanticPolicyEvaluator) Evaluate(ctx context.Context, req SemanticEval
 		if matchedP || matchedO {
 			hasSensitive = true
 			requireOwner = true
-			allOwners = append(allOwners, ownersP...)
-			allOwners = append(allOwners, ownersO...)
-			allSpecialists = append(allSpecialists, specsP...)
-			allSpecialists = append(allSpecialists, specsO...)
+			if err := addTags(ownerSet, ownersP); err != nil {
+				return SemanticEvaluation{}, err
+			}
+			if err := addTags(ownerSet, ownersO); err != nil {
+				return SemanticEvaluation{}, err
+			}
+			if err := addTags(specSet, specsP); err != nil {
+				return SemanticEvaluation{}, err
+			}
+			if err := addTags(specSet, specsO); err != nil {
+				return SemanticEvaluation{}, err
+			}
 			sensitiveMin = max(sensitiveMin, max(minP, minO))
 			fa.Signals = dedupSignals(append(fa.Signals, SignalSensitivePath))
 			if fa.Tier < SemanticTierSensitive {
@@ -842,7 +893,9 @@ func (e *SemanticPolicyEvaluator) Evaluate(ctx context.Context, req SemanticEval
 	}
 	if hasAdversarial {
 		requireOwner = true
-		allSpecialists = append(allSpecialists, "security")
+		if err := addTags(specSet, []string{"security"}); err != nil {
+			return SemanticEvaluation{}, err
+		}
 		minReviewers = max(minReviewers, e.adversarialMin)
 		if hasSensitive {
 			minReviewers = max(minReviewers, sensitiveMin+1)
@@ -860,8 +913,8 @@ func (e *SemanticPolicyEvaluator) Evaluate(ctx context.Context, req SemanticEval
 		overallCategory = SemanticCategorySafeCommentOnly
 	}
 
-	ownersNorm, _ := normalizeStringList(allOwners)
-	specsNorm, _ := normalizeStringList(allSpecialists)
+	ownersNorm := sortedMapKeys(ownerSet)
+	specsNorm := sortedMapKeys(specSet)
 	allowFastTrack := overallTier == SemanticTierSafe && !hasSensitive && !hasAdversarial && !hasStandard
 
 	return SemanticEvaluation{
@@ -982,10 +1035,13 @@ func VerifyApprovals(ctx context.Context, eval SemanticEvaluation, approvals []S
 		coveredSpecs[s] = false
 	}
 
-	seenReviewers := make(map[authz.PrincipalID]struct{})
-	var applicable []string
-	hasAnyOwner := false
-	blocking := false
+	type effectiveDecision struct {
+		approvalID  string
+		decision    SemanticApprovalDecision
+		owners      []string
+		specialists []string
+	}
+	latest := make(map[authz.PrincipalID]effectiveDecision)
 
 	for _, ap := range approvals {
 		if ctx.Err() != nil {
@@ -994,19 +1050,10 @@ func VerifyApprovals(ctx context.Context, eval SemanticEvaluation, approvals []S
 		if ap.ApprovalID == "" || !validPolicyTag(ap.ApprovalID) || !validPrincipal(ap.Reviewer) || !validPrincipal(ap.Author) {
 			return SemanticApprovalOutcome{}, ErrSemanticInvalidArgument
 		}
-		if ap.Revoked || ap.Scope != eval.Scope || ap.PolicyVersion != eval.PolicyVersion ||
-			ap.SourceDigest != eval.SourceDigest || ap.BaseDigest != eval.BaseDigest {
-			continue
-		}
-		if ap.Reviewer == ap.Author {
-			continue
-		}
-		if ap.Decision == SemanticDecisionRequestChanges {
-			blocking = true
-			continue
-		}
-		if ap.Decision != SemanticDecisionApprove {
-			continue
+		switch ap.Decision {
+		case SemanticDecisionApprove, SemanticDecisionRequestChanges, SemanticDecisionAbstain:
+		default:
+			return SemanticApprovalOutcome{}, ErrSemanticInvalidArgument
 		}
 		owners, err := normalizeStringList(ap.Owners)
 		if err != nil {
@@ -1016,24 +1063,49 @@ func VerifyApprovals(ctx context.Context, eval SemanticEvaluation, approvals []S
 		if err != nil {
 			return SemanticApprovalOutcome{}, err
 		}
-		if len(owners) > 0 {
-			hasAnyOwner = true
+		if ap.Revoked || ap.Scope != eval.Scope || ap.PolicyVersion != eval.PolicyVersion ||
+			ap.SourceDigest != eval.SourceDigest || ap.BaseDigest != eval.BaseDigest {
+			continue
 		}
-		for _, o := range owners {
-			if _, wanted := coveredOwners[o]; wanted {
-				coveredOwners[o] = true
-			}
+		if ap.Reviewer == ap.Author {
+			continue
 		}
-		for _, s := range specs {
-			if _, wanted := coveredSpecs[s]; wanted {
-				coveredSpecs[s] = true
-			}
-		}
-		if _, dup := seenReviewers[ap.Reviewer]; !dup {
-			seenReviewers[ap.Reviewer] = struct{}{}
-			applicable = append(applicable, ap.ApprovalID)
+		latest[ap.Reviewer] = effectiveDecision{
+			approvalID:  ap.ApprovalID,
+			decision:    ap.Decision,
+			owners:      owners,
+			specialists: specs,
 		}
 	}
+
+	var applicable []string
+	independentApprovers := 0
+	hasAnyOwner := false
+	blocking := false
+	for _, eff := range latest {
+		switch eff.decision {
+		case SemanticDecisionRequestChanges:
+			blocking = true
+		case SemanticDecisionApprove:
+			independentApprovers++
+			applicable = append(applicable, eff.approvalID)
+			if len(eff.owners) > 0 {
+				hasAnyOwner = true
+			}
+			for _, o := range eff.owners {
+				if _, wanted := coveredOwners[o]; wanted {
+					coveredOwners[o] = true
+				}
+			}
+			for _, s := range eff.specialists {
+				if _, wanted := coveredSpecs[s]; wanted {
+					coveredSpecs[s] = true
+				}
+			}
+		case SemanticDecisionAbstain:
+		}
+	}
+	slices.Sort(applicable)
 
 	var missingOwners []string
 	for o, ok := range coveredOwners {
@@ -1052,8 +1124,8 @@ func VerifyApprovals(ctx context.Context, eval SemanticEvaluation, approvals []S
 	slices.Sort(missingSpecs)
 
 	var missingRev uint32
-	if uint32(len(seenReviewers)) < eval.Requirements.MinIndependentReviewers {
-		missingRev = eval.Requirements.MinIndependentReviewers - uint32(len(seenReviewers))
+	if uint32(independentApprovers) < eval.Requirements.MinIndependentReviewers {
+		missingRev = eval.Requirements.MinIndependentReviewers - uint32(independentApprovers)
 	}
 	if eval.Requirements.RequireOwner && len(eval.Requirements.RequiredOwners) == 0 && !hasAnyOwner {
 		missingOwners = append(missingOwners, "owner")
@@ -1063,11 +1135,23 @@ func VerifyApprovals(ctx context.Context, eval SemanticEvaluation, approvals []S
 	satisfied := !blocking && missingRev == 0 && ownerSatisfied && len(missingSpecs) == 0
 	return SemanticApprovalOutcome{
 		Satisfied:            satisfied,
-		IndependentApprovers: len(seenReviewers),
+		IndependentApprovers: independentApprovers,
 		ApplicableApprovals:  applicable,
 		MissingReviewers:     missingRev,
 		MissingOwners:        missingOwners,
 		MissingSpecialists:   missingSpecs,
 		BlockingChanges:      blocking,
 	}, nil
+}
+
+func sortedMapKeys(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
 }
