@@ -271,7 +271,11 @@ func (t *TopologyRouter) OpenObjectFromTier(ctx context.Context, targetTier obje
 	}
 
 	opCtx, opCancel := context.WithTimeout(ctx, t.cfg.TotalDeadline)
-	defer opCancel()
+	defer func() {
+		if opCancel != nil {
+			opCancel()
+		}
+	}()
 
 	if err := t.enterRouter(); err != nil {
 		return objectrpc.StoredObject{}, err
@@ -320,19 +324,20 @@ func (t *TopologyRouter) OpenObjectFromTier(ctx context.Context, targetTier obje
 
 		attemptCtx, attemptCancel := context.WithTimeout(opCtx, t.cfg.AttemptDeadline)
 		stored, err := ep.cfg.Store.OpenObject(attemptCtx, kind, id, codecs)
-		attemptCancel()
 
 		if err == nil {
 			if stored.Envelope == nil || stored.Reader == nil {
 				if stored.Reader != nil {
 					_ = stored.Reader.Close()
 				}
+				attemptCancel()
 				t.releaseEndpointFailure(ep, false)
 				t.leaveRouter()
 				return objectrpc.StoredObject{}, errors.Join(ErrCorruptData, objectrpc.ErrCorruptObject)
 			}
 			if opCtx.Err() != nil {
 				_ = stored.Reader.Close()
+				attemptCancel()
 				t.releaseEndpointFailure(ep, false)
 				t.leaveRouter()
 				if errors.Is(opCtx.Err(), context.DeadlineExceeded) {
@@ -341,15 +346,21 @@ func (t *TopologyRouter) OpenObjectFromTier(ctx context.Context, targetTier obje
 				return objectrpc.StoredObject{}, opCtx.Err()
 			}
 			t.recordEndpointSuccess(ep, false)
+			// Transfer cancel ownership so context-bound stream readers stay alive until Close().
+			streamOpCancel := opCancel
+			opCancel = nil
 			return objectrpc.StoredObject{
 				Envelope: stored.Envelope,
 				Reader: &topologyStreamReader{
-					rc:     stored.Reader,
-					router: t,
-					ep:     ep,
+					rc:            stored.Reader,
+					router:        t,
+					ep:            ep,
+					cancelAttempt: attemptCancel,
+					cancelOp:      streamOpCancel,
 				},
 			}, nil
 		}
+		attemptCancel()
 
 		if opCtx.Err() != nil {
 			t.releaseEndpointFailure(ep, isRetryableUpstreamError(opCtx, err))
@@ -490,11 +501,12 @@ func (t *TopologyRouter) releaseEndpointSlot(ep *endpointState) {
 func (t *TopologyRouter) releaseEndpointFailure(ep *endpointState, countsTowardShed bool) {
 	t.mu.Lock()
 	ep.inFlight--
+	wasHalfOpen := ep.halfOpenActive
 	ep.halfOpenActive = false
 	t.stats.UpstreamFailures++
 	if countsTowardShed && t.cfg.FailureThreshold > 0 {
 		ep.failures++
-		if ep.failures >= t.cfg.FailureThreshold {
+		if wasHalfOpen || ep.failures >= t.cfg.FailureThreshold {
 			ep.openUntil = t.cfg.Clock().Add(t.cfg.ShedCooldown)
 			ep.failures = 0
 		}
@@ -527,10 +539,12 @@ func isNonRetryableUpstreamError(err error) bool {
 }
 
 type topologyStreamReader struct {
-	rc     io.ReadCloser
-	router *TopologyRouter
-	ep     *endpointState
-	once   sync.Once
+	rc            io.ReadCloser
+	router        *TopologyRouter
+	ep            *endpointState
+	cancelAttempt context.CancelFunc
+	cancelOp      context.CancelFunc
+	once          sync.Once
 }
 
 func (r *topologyStreamReader) Read(p []byte) (int, error) {
@@ -541,6 +555,12 @@ func (r *topologyStreamReader) Close() error {
 	var err error
 	r.once.Do(func() {
 		err = r.rc.Close()
+		if r.cancelAttempt != nil {
+			r.cancelAttempt()
+		}
+		if r.cancelOp != nil {
+			r.cancelOp()
+		}
 		r.router.releaseEndpointSlot(r.ep)
 		r.router.leaveRouter()
 	})

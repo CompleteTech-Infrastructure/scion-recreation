@@ -540,4 +540,105 @@ func TestTopologyBulkheadSheddingAndHalfOpenRecovery(t *testing.T) {
 		}
 		_ = nilRouter.Stats()
 	})
+
+	t.Run("half_open_failed_probe_rearms_shed_gate_even_with_threshold_gt_1", func(t *testing.T) {
+		up := &fakeUpstreamStore{
+			objects: map[model.TypedID]func(context.Context, []objectsv1.StorageCodec) (objectrpc.StoredObject, error){
+				blobID.TypedID(): func(context.Context, []objectsv1.StorageCodec) (objectrpc.StoredObject, error) {
+					return objectrpc.StoredObject{}, ErrUnavailable
+				},
+			},
+		}
+		var mu sync.Mutex
+		now := time.Unix(3000, 0)
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		cfg := baseTopologyConfig(UpstreamEndpoint{ID: "reg-1", Tier: objectrpc.TierRegional, Store: up, MaxInFlight: 2})
+		cfg.FailureThreshold = 3
+		cfg.ShedCooldown = 10 * time.Second
+		cfg.MaxRetries = 0
+		cfg.Clock = clock
+		router, err := NewTopologyRouter(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer router.Close()
+
+		// 3 failures open the shed gate.
+		for i := 0; i < 3; i++ {
+			if _, err := router.OpenObject(ctx, objectsv1.ObjectKind_RAW_BLOB, blobID.TypedID(), nil); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("failure %d: got %v", i, err)
+			}
+		}
+		// Advance past cooldown: single half-open probe fails -> must immediately re-arm!
+		mu.Lock()
+		now = now.Add(11 * time.Second)
+		mu.Unlock()
+		if _, err := router.OpenObject(ctx, objectsv1.ObjectKind_RAW_BLOB, blobID.TypedID(), nil); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("half-open failing probe: got %v", err)
+		}
+		callsAfterHalfOpen := up.calls.Load()
+
+		// Next request within new cooldown must shed immediately without calling upstream.
+		if _, err := router.OpenObject(ctx, objectsv1.ObjectKind_RAW_BLOB, blobID.TypedID(), nil); !errors.Is(err, ErrShed) {
+			t.Fatalf("expected immediate re-armed ErrShed, got %v", err)
+		}
+		if up.calls.Load() != callsAfterHalfOpen {
+			t.Fatalf("half-open re-arm failed: leaked call to upstream (calls %d -> %d)", callsAfterHalfOpen, up.calls.Load())
+		}
+	})
+
+	t.Run("context_bound_stream_reader_stays_alive_until_reader_close", func(t *testing.T) {
+		var observedCtx atomic.Value
+		up := &fakeUpstreamStore{
+			objects: map[model.TypedID]func(context.Context, []objectsv1.StorageCodec) (objectrpc.StoredObject, error){
+				blobID.TypedID(): func(actx context.Context, _ []objectsv1.StorageCodec) (objectrpc.StoredObject, error) {
+					observedCtx.Store(actx)
+					return objectrpc.StoredObject{
+						Envelope: makeTestEnvelope(blobID.TypedID(), objectsv1.ObjectKind_RAW_BLOB, objectsv1.StorageCodec_CODEC_RAW, rawFrame, rawFrame),
+						Reader:   &ctxBoundReadCloser{ctx: actx, r: bytes.NewReader(rawFrame)},
+					}, nil
+				},
+			},
+		}
+		cfg := baseTopologyConfig(UpstreamEndpoint{ID: "reg-ctx", Tier: objectrpc.TierRegional, Store: up, MaxInFlight: 2})
+		router, err := NewTopologyRouter(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer router.Close()
+
+		stored, err := router.OpenObject(ctx, objectsv1.ObjectKind_RAW_BLOB, blobID.TypedID(), nil)
+		if err != nil {
+			t.Fatalf("OpenObject failed: %v", err)
+		}
+		got, readErr := io.ReadAll(stored.Reader)
+		if readErr != nil || !bytes.Equal(got, rawFrame) {
+			_ = stored.Reader.Close()
+			t.Fatalf("ctx-bound stream failed prematurely: err=%v len=%d", readErr, len(got))
+		}
+		if err := stored.Reader.Close(); err != nil {
+			t.Fatalf("Reader.Close failed: %v", err)
+		}
+		if actx, ok := observedCtx.Load().(context.Context); !ok || actx.Err() == nil {
+			t.Fatalf("expected attempt context to be canceled after Reader.Close, err=%v", actx.Err())
+		}
+	})
 }
+
+type ctxBoundReadCloser struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c *ctxBoundReadCloser) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+func (c *ctxBoundReadCloser) Close() error { return nil }
