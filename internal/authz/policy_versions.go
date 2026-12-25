@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package authz
 
 import (
@@ -15,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"canopy.local/canopy/internal/model"
@@ -42,6 +45,7 @@ const (
 	policyEffectiveViewDomain = "CANOPY\x00EFFECTIVE-VIEW\x00V1\x00"
 	policyRevWatermarkDomain  = "CANOPY\x00REV-WATERMARK\x00V1\x00"
 	policyGrantBindingDomain  = "CANOPY\x00GRANT-SCOPE\x00V1\x00"
+	policyGrantSigDomain      = "CANOPY\x00POLICY-GRANT-SIG\x00V1\x00"
 )
 
 var (
@@ -159,8 +163,11 @@ const (
 )
 
 // IssuedGrant is an authority-issued short-lived read or upload grant bound to
-// an exact principal, session, repository, policy version, view, and audience.
+// an exact principal, session, repository, policy version, view, and audience,
+// and signed by the authority's Ed25519 key.
 type IssuedGrant struct {
+	Issuer                 string
+	KeyID                  string
 	GrantID                [32]byte
 	ExactScopeBinding      [32]byte
 	Scope                  RepositoryScope
@@ -178,6 +185,7 @@ type IssuedGrant struct {
 	ExpiresAtMillis        int64
 	SessionExpiresAtMillis int64
 	AuthorityClockErrorMs  int64
+	Signature              []byte
 }
 
 // GrantRequest describes an authenticated request for a bounded read/upload grant.
@@ -373,8 +381,9 @@ func validateGrantTarget(kind GrantTargetKind, targetID [35]byte) error {
 	}
 }
 
-func validateIssuedGrant(g IssuedGrant) error {
-	if g.GrantID == ([32]byte{}) || g.ExactScopeBinding == ([32]byte{}) ||
+func grantTranscript(g IssuedGrant) ([]byte, error) {
+	if !boundedIdentityClaim(g.Issuer) || !boundedIdentityClaim(g.KeyID) ||
+		g.GrantID == ([32]byte{}) || g.ExactScopeBinding == ([32]byte{}) ||
 		!repositoryScopeValid(g.Scope) || !repositoryPrincipalValid(g.Principal) ||
 		g.CredentialHash == ([32]byte{}) || g.SessionID == ([32]byte{}) ||
 		g.EffectiveViewID == ([32]byte{}) || !validAudience(g.Audience) ||
@@ -383,17 +392,43 @@ func validateIssuedGrant(g IssuedGrant) error {
 		g.AuthorityClockErrorMs < 0 || g.AuthorityClockErrorMs > MaxFreshnessBoundMillis ||
 		g.IssuedAtMillis <= 0 || g.ExpiresAtMillis <= g.IssuedAtMillis ||
 		g.ExpiresAtMillis > MaxGrantUnixMillis ||
-		g.ExpiresAtMillis-g.IssuedAtMillis > MaxFreshnessBoundMillis {
-		return ErrGrantDenied
-	}
-	if g.SessionExpiresAtMillis <= 0 || g.SessionExpiresAtMillis > MaxGrantUnixMillis || g.ExpiresAtMillis > g.SessionExpiresAtMillis {
-		return ErrGrantDenied
+		g.ExpiresAtMillis-g.IssuedAtMillis > MaxFreshnessBoundMillis ||
+		g.SessionExpiresAtMillis <= 0 || g.SessionExpiresAtMillis > MaxGrantUnixMillis ||
+		g.ExpiresAtMillis > g.SessionExpiresAtMillis {
+		return nil, ErrGrantDenied
 	}
 	expectedBinding := computeGrantScopeBinding(g.Scope, g.Purpose, g.TargetKind, g.TargetID, g.EffectiveViewID, g.PolicyVersion, g.PolicyDigest)
 	if g.ExactScopeBinding != expectedBinding {
+		return nil, ErrGrantDenied
+	}
+	b := append([]byte(nil), policyGrantSigDomain...)
+	b = appendFramedString(b, g.Issuer)
+	b = appendFramedString(b, g.KeyID)
+	b = append(b, g.GrantID[:]...)
+	b = append(b, g.ExactScopeBinding[:]...)
+	b = appendScope(b, g.Scope)
+	b = append(b, byte(g.Purpose), byte(g.TargetKind))
+	b = append(b, g.TargetID[:]...)
+	b = appendPrincipal(b, g.Principal)
+	b = append(b, g.CredentialHash[:]...)
+	b = append(b, g.SessionID[:]...)
+	b = appendFramedString(b, g.Audience)
+	b = binary.BigEndian.AppendUint64(b, g.PolicyVersion)
+	b = append(b, g.PolicyDigest[:]...)
+	b = append(b, g.EffectiveViewID[:]...)
+	b = binary.BigEndian.AppendUint64(b, uint64(g.IssuedAtMillis))
+	b = binary.BigEndian.AppendUint64(b, uint64(g.ExpiresAtMillis))
+	b = binary.BigEndian.AppendUint64(b, uint64(g.SessionExpiresAtMillis))
+	b = binary.BigEndian.AppendUint64(b, uint64(g.AuthorityClockErrorMs))
+	return b, nil
+}
+
+func validateIssuedGrant(g IssuedGrant) error {
+	if len(g.Signature) != ed25519.SignatureSize {
 		return ErrGrantDenied
 	}
-	return nil
+	_, err := grantTranscript(g)
+	return err
 }
 
 func clonePolicySnapshot(p PolicySnapshot) (PolicySnapshot, []byte, [32]byte, error) {
@@ -712,6 +747,8 @@ func decodeAuditRecord(raw []byte, expectedScope RepositoryScope) (PolicyAuditRe
 
 func encodeGrantRecord(g IssuedGrant) []byte {
 	b := append([]byte(nil), policyGrantMagic...)
+	b = appendFramedString(b, g.Issuer)
+	b = appendFramedString(b, g.KeyID)
 	b = append(b, g.GrantID[:]...)
 	b = append(b, g.ExactScopeBinding[:]...)
 	b = appendScope(b, g.Scope)
@@ -728,6 +765,7 @@ func encodeGrantRecord(g IssuedGrant) []byte {
 	b = binary.BigEndian.AppendUint64(b, uint64(g.ExpiresAtMillis))
 	b = binary.BigEndian.AppendUint64(b, uint64(g.SessionExpiresAtMillis))
 	b = binary.BigEndian.AppendUint64(b, uint64(g.AuthorityClockErrorMs))
+	b = append(b, g.Signature...)
 	return withSHA256Trailer(b)
 }
 
@@ -738,6 +776,8 @@ func decodeGrantRecord(raw []byte, expectedScope RepositoryScope) (IssuedGrant, 
 	}
 	r := binaryReader{b: body}
 	g := IssuedGrant{
+		Issuer:                 r.str(maxIdentityClaimBytes),
+		KeyID:                  r.str(maxIdentityClaimBytes),
 		GrantID:                r.bytes32(),
 		ExactScopeBinding:      r.bytes32(),
 		Scope:                  r.scope(),
@@ -755,6 +795,10 @@ func decodeGrantRecord(raw []byte, expectedScope RepositoryScope) (IssuedGrant, 
 		ExpiresAtMillis:        int64(r.u64()),
 		SessionExpiresAtMillis: int64(r.u64()),
 		AuthorityClockErrorMs:  int64(r.u64()),
+	}
+	sig := r.take(ed25519.SignatureSize)
+	if len(sig) == ed25519.SignatureSize {
+		g.Signature = append([]byte(nil), sig...)
 	}
 	if r.bad || len(r.b) != 0 || g.Scope != expectedScope || validateIssuedGrant(g) != nil {
 		return IssuedGrant{}, ErrPolicyPersistence
@@ -777,49 +821,127 @@ type scopeDiskState struct {
 }
 
 // LocalPolicyStore is a durable local filesystem PolicyVersionStore using
-// os.Root, fsync, atomic rename/link, and SHA-256 verification. Per-scope
-// locks keep independent repositories concurrent without a global commit lock.
+// os.Root, exclusive flock, 0700+euid checks, fsync, atomic rename/link, and
+// SHA-256 verification. Per-scope locks keep independent repositories concurrent.
 type LocalPolicyStore struct {
-	root   *os.Root
-	mu     sync.Mutex
-	closed bool
-	scopes map[[32]byte]*scopeDiskState
+	dirFile *os.File
+	root    *os.Root
+	mu      sync.Mutex
+	closed  bool
+	scopes  map[[32]byte]*scopeDiskState
 }
 
-// OpenLocalPolicyStore opens or initializes a private policy version directory.
+func securePolicyDirInfo(info os.FileInfo) bool {
+	if info == nil || !info.IsDir() || info.Mode() != (os.ModeDir|0700) {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == uint32(os.Geteuid())
+}
+
+func ensureSecureSubdir(root *os.Root, rel string) error {
+	if err := root.Mkdir(rel, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return ErrPolicyPersistence
+	}
+	info, err := root.Lstat(rel)
+	if err != nil || !securePolicyDirInfo(info) {
+		return ErrPolicyPersistence
+	}
+	return nil
+}
+
+func cleanTempStaging(root *os.Root) error {
+	d, err := root.Open(".tmp")
+	if err != nil {
+		return ErrPolicyPersistence
+	}
+	defer d.Close()
+	removed := 0
+	for {
+		names, err := d.Readdirnames(256)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return ErrPolicyPersistence
+		}
+		if len(names) == 0 {
+			break
+		}
+		for _, name := range names {
+			removed++
+			if removed > MaxPersistedRevocations {
+				return ErrPolicyPersistence
+			}
+			if rerr := root.Remove(filepath.Join(".tmp", name)); rerr != nil {
+				return ErrPolicyPersistence
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+	}
+	return syncRootDir(root, ".tmp")
+}
+
+// OpenLocalPolicyStore opens or initializes a private policy version directory,
+// enforcing 0700+euid ownership, O_NOFOLLOW, and an exclusive non-blocking flock.
 func OpenLocalPolicyStore(rootPath string) (*LocalPolicyStore, error) {
 	if rootPath == "" {
 		return nil, ErrPolicyInvalidArgument
 	}
-	info, err := os.Lstat(rootPath)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	dirFile, err := os.OpenFile(rootPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, ErrPolicyPersistence
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = syscall.Flock(int(dirFile.Fd()), syscall.LOCK_UN)
+			_ = dirFile.Close()
+		}
+	}()
+	dirInfo, err := dirFile.Stat()
+	if err != nil || !securePolicyDirInfo(dirInfo) {
+		return nil, ErrPolicyPersistence
+	}
+	lstatInfo, err := os.Lstat(rootPath)
+	if err != nil || !securePolicyDirInfo(lstatInfo) || !os.SameFile(dirInfo, lstatInfo) {
+		return nil, ErrPolicyPersistence
+	}
+	if err := syscall.Flock(int(dirFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return nil, ErrPolicyPersistence
 	}
 	root, err := os.OpenRoot(rootPath)
 	if err != nil {
 		return nil, ErrPolicyPersistence
 	}
-	for _, dir := range []string{"repos", ".tmp"} {
-		if err := root.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+	defer func() {
+		if cleanup {
 			_ = root.Close()
-			return nil, ErrPolicyPersistence
+		}
+	}()
+	rootInfo, err := root.Lstat(".")
+	if err != nil || !securePolicyDirInfo(rootInfo) || !os.SameFile(dirInfo, rootInfo) {
+		return nil, ErrPolicyPersistence
+	}
+	for _, dir := range []string{"repos", ".tmp"} {
+		if err := ensureSecureSubdir(root, dir); err != nil {
+			return nil, err
 		}
 	}
-	// Clean orphaned temporary staging files from prior crashes.
-	if tmpDir, err := root.Open(".tmp"); err == nil {
-		names, _ := tmpDir.Readdirnames(-1)
-		_ = tmpDir.Close()
-		for _, name := range names {
-			_ = root.Remove(filepath.Join(".tmp", name))
-		}
+	if err := cleanTempStaging(root); err != nil {
+		return nil, err
 	}
+	if err := dirFile.Sync(); err != nil {
+		return nil, ErrPolicyPersistence
+	}
+	cleanup = false
 	return &LocalPolicyStore{
-		root:   root,
-		scopes: make(map[[32]byte]*scopeDiskState),
+		dirFile: dirFile,
+		root:    root,
+		scopes:  make(map[[32]byte]*scopeDiskState),
 	}, nil
 }
 
-// Close closes the underlying os.Root and rejects subsequent operations.
+// Close closes the underlying os.Root, releases the exclusive flock, and rejects subsequent operations.
 func (s *LocalPolicyStore) Close() error {
 	if s == nil {
 		return nil
@@ -831,12 +953,18 @@ func (s *LocalPolicyStore) Close() error {
 	}
 	s.closed = true
 	root := s.root
+	dirFile := s.dirFile
 	s.root = nil
+	s.dirFile = nil
 	s.mu.Unlock()
+	var err error
 	if root != nil {
-		return root.Close()
+		err = errors.Join(err, root.Close())
 	}
-	return nil
+	if dirFile != nil {
+		err = errors.Join(err, syscall.Flock(int(dirFile.Fd()), syscall.LOCK_UN), dirFile.Close())
+	}
+	return err
 }
 
 func (s *LocalPolicyStore) rootHandle() (*os.Root, error) {
@@ -1067,6 +1195,26 @@ func (s *LocalPolicyStore) initScopeLocked(root *os.Root, st *scopeDiskState, sc
 		}
 		if seq > st.maxFeedSeq {
 			st.maxFeedSeq = seq
+		}
+		// Reconcile feed/ <-> <subdir>/ in case a prior crash occurred between writing
+		// the durable feed commit point and materializing the O(1) lookup marker.
+		subdir, ok := revocationSubdir(rec.Kind)
+		if !ok {
+			return ErrPolicyPersistence
+		}
+		targetKey := revocationTargetKey(rec)
+		targetRel := filepath.Join(base, "revocations", subdir, hex.EncodeToString(targetKey[:])+".rev")
+		if existingRaw, err := readLimitedFromRoot(root, targetRel, maxPersistedRecordBytes); err == nil {
+			existingRec, derr := decodeRevocationRecord(existingRaw, scope)
+			if derr != nil || existingRec.Kind != rec.Kind || revocationTargetKey(existingRec) != targetKey {
+				return ErrPolicyPersistence
+			}
+		} else if errors.Is(err, os.ErrNotExist) {
+			if werr := writeImmutableOnce(root, targetRel, raw); werr != nil && !errors.Is(werr, ErrPolicyConflict) {
+				return ErrPolicyPersistence
+			}
+		} else {
+			return ErrPolicyPersistence
 		}
 	}
 
@@ -1468,11 +1616,20 @@ func (s *LocalPolicyStore) RecordRevocation(ctx context.Context, rev RevocationR
 	if err := writeImmutableOnce(root, feedRel, encodedRev); err != nil {
 		return PolicyAuditRecord{}, err
 	}
-	if err := writeImmutableOnce(root, targetRel, encodedRev); err != nil {
-		_ = root.Remove(feedRel)
+	if err := writeImmutableOnce(root, targetRel, encodedRev); err != nil && !errors.Is(err, ErrPolicyConflict) {
+		if rerr := root.Remove(feedRel); rerr != nil {
+			st.maxFeedSeq = nextRev.Sequence
+			st.revocations++
+		}
 		return PolicyAuditRecord{}, err
 	}
 	if err := s.commitAuditLocked(root, st, base, preparedAudit); err != nil {
+		r1 := root.Remove(targetRel)
+		r2 := root.Remove(feedRel)
+		if r1 != nil || r2 != nil {
+			st.maxFeedSeq = nextRev.Sequence
+			st.revocations++
+		}
 		return PolicyAuditRecord{}, err
 	}
 	st.maxFeedSeq = nextRev.Sequence
@@ -2398,6 +2555,18 @@ func (a *PolicyAuthority) authorizeGrantRequest(ctx context.Context, scope Repos
 			if _, err := pathEngine.Evaluate(ctx, id, scope, head.Version, PathSelector{Root: true}, PathList); err != nil {
 				return ErrGrantDenied
 			}
+			// Full-object-read for raw changesets requires ROOT read+list+traverse AND
+			// zero applicable descendant denies on traverse, list, or read.
+			pRules := pathEngine.rules[claims.Principal]
+			readBits := pathBit(PathTraverse) | pathBit(PathList) | pathBit(PathRead)
+			if !pRules[""].permits(readBits) {
+				return ErrGrantDenied
+			}
+			for _, rights := range pRules {
+				if rights.deny&readBits != 0 {
+					return ErrGrantDenied
+				}
+			}
 			return nil
 		case GrantTargetProjection:
 			if !pathSelectorValid(req.Selection) {
@@ -2504,6 +2673,8 @@ func (a *PolicyAuthority) IssueGrant(ctx context.Context, scope RepositoryScope,
 	}
 	viewID := computeEffectiveViewID(scope, claims.Principal, claims.Session, head.Version, head.Digest)
 	grant := IssuedGrant{
+		Issuer:                 a.signerIssuer,
+		KeyID:                  a.signerKeyID,
 		GrantID:                grantID,
 		ExactScopeBinding:      computeGrantScopeBinding(scope, req.Purpose, req.TargetKind, req.TargetID, viewID, head.Version, head.Digest),
 		Scope:                  scope,
@@ -2522,6 +2693,11 @@ func (a *PolicyAuthority) IssueGrant(ctx context.Context, scope RepositoryScope,
 		SessionExpiresAtMillis: sessionExpiresMs,
 		AuthorityClockErrorMs:  authErrCeilMs,
 	}
+	transcript, err := grantTranscript(grant)
+	if err != nil {
+		return IssuedGrant{}, PolicyAuditRecord{}, err
+	}
+	grant.Signature = ed25519.Sign(a.signerKey, transcript)
 	audit := PolicyAuditRecord{
 		TimestampMillis: ms,
 		Kind:            AuditGrantIssue,
@@ -2541,6 +2717,7 @@ func (a *PolicyAuthority) IssueGrant(ctx context.Context, scope RepositoryScope,
 	if err != nil {
 		return IssuedGrant{}, PolicyAuditRecord{}, err
 	}
+	grant.Signature = append([]byte(nil), grant.Signature...)
 	return grant, persistedAudit, nil
 }
 
@@ -2936,8 +3113,21 @@ func (g *PolicyFreshnessGuard) auditVerify(ctx context.Context, nowMs int64, gra
 	})
 }
 
-// VerifyGrant enforces exact scope, audience, purpose, principal/session binding,
-// immediate revocations, grant expiry, and policy freshness with clock uncertainty.
+func (g *PolicyFreshnessGuard) verifyGrantSignature(grant IssuedGrant) error {
+	transcript, err := grantTranscript(grant)
+	if err != nil || len(grant.Signature) != ed25519.SignatureSize {
+		return ErrGrantDenied
+	}
+	key := g.keys[grant.Issuer][grant.KeyID]
+	if len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, transcript, grant.Signature) {
+		return ErrGrantDenied
+	}
+	return nil
+}
+
+// VerifyGrant enforces exact scope, authority signature, audience, purpose,
+// principal/session binding, immediate revocations, grant expiry, and policy
+// freshness with clock uncertainty.
 func (g *PolicyFreshnessGuard) VerifyGrant(ctx context.Context, grant IssuedGrant, expectedPurpose GrantPurpose, expectedPrincipal PrincipalID, expectedSession [32]byte) (GrantDecision, error) {
 	if g == nil {
 		return GrantDecision{}, ErrPolicyFreshnessUnavailable
@@ -2946,7 +3136,8 @@ func (g *PolicyFreshnessGuard) VerifyGrant(ctx context.Context, grant IssuedGran
 	if err != nil {
 		return GrantDecision{}, ErrPolicyFreshnessUnavailable
 	}
-	if validateIssuedGrant(grant) != nil || grant.Scope != g.scope || grant.Audience != g.audience ||
+	if validateIssuedGrant(grant) != nil || g.verifyGrantSignature(grant) != nil ||
+		grant.Scope != g.scope || grant.Audience != g.audience ||
 		grant.Purpose != expectedPurpose || grant.Principal != expectedPrincipal ||
 		expectedSession == ([32]byte{}) || grant.SessionID != expectedSession {
 		auditGrant := grant
@@ -3000,10 +3191,21 @@ func (g *PolicyFreshnessGuard) verifyGrantLocked(ctx context.Context, now time.T
 		return GrantDecision{}, AuditResultStale, "policy_version_superseded", ErrPolicyRestartRequired
 	}
 
-	// Enforce strict < expiry for both grant and session, charging local clock error.
+	// Reject future-dated grants beyond combined declared clock error bounds.
+	localErrCeilMs := ceilDurationMillis(g.clock.ClockError)
+	if grant.IssuedAtMillis-grant.AuthorityClockErrorMs > nowMs+localErrCeilMs {
+		return GrantDecision{}, AuditResultStale, "grant_future_issued", ErrGrantDenied
+	}
+
+	// Enforce strict < expiry for grant, session, and guard's declared freshness bound,
+	// charging local clock error. Renewing a freshness lease never extends an old grant.
 	localPlusErr := now.Add(g.clock.ClockError)
+	grantBoundDeadline := time.UnixMilli(grant.IssuedAtMillis).
+		Add(-time.Duration(grant.AuthorityClockErrorMs) * time.Millisecond).
+		Add(g.freshnessBound)
 	if !localPlusErr.Before(time.UnixMilli(grant.ExpiresAtMillis)) ||
-		!localPlusErr.Before(time.UnixMilli(grant.SessionExpiresAtMillis)) {
+		!localPlusErr.Before(time.UnixMilli(grant.SessionExpiresAtMillis)) ||
+		!localPlusErr.Before(grantBoundDeadline) {
 		return GrantDecision{}, AuditResultExpired, "grant_expired", ErrGrantDenied
 	}
 	if ctx.Err() != nil {
@@ -3016,7 +3218,8 @@ func (g *PolicyFreshnessGuard) verifyGrantLocked(ctx context.Context, now time.T
 		Add(g.freshnessBound).
 		Sub(localPlusErr)
 	grantRem := time.UnixMilli(grant.ExpiresAtMillis).Sub(localPlusErr)
-	rem := min(leaseRem, min(boundRem, grantRem))
+	grantBoundRem := grantBoundDeadline.Sub(localPlusErr)
+	rem := min(min(leaseRem, boundRem), min(grantRem, grantBoundRem))
 	if rem <= 0 {
 		return GrantDecision{}, AuditResultExpired, "remaining_window_exhausted", ErrGrantDenied
 	}

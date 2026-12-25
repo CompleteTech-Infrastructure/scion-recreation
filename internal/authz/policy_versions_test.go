@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package authz_test
 
 import (
@@ -11,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -100,7 +103,10 @@ func pvSessionTranscript(c authz.SessionClaims) []byte {
 func newPVHarness(t *testing.T, dir string, clock *pvClock, clockErr, freshnessBound time.Duration) *pvHarness {
 	t.Helper()
 	if dir == "" {
-		dir = t.TempDir()
+		dir = filepath.Join(t.TempDir(), "policy-store")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatalf("Mkdir 0700: %v", err)
+		}
 	}
 	if clock == nil {
 		clock = newPVClock(time.Unix(1000, 0))
@@ -245,7 +251,7 @@ func (h *pvHarness) policySnapshot(version uint64, admin, writer authz.Principal
 			Scope:   h.scope,
 			Version: version,
 			Rules: []authz.PathRule{
-				{Principal: admin, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList}},
+				{Principal: admin, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}},
 				{Principal: writer, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList}},
 				{Principal: writer, Selector: authz.PathSelector{Path: []byte("public")}, Allow: []authz.PathAction{authz.PathRead, authz.PathWrite}},
 				{Principal: writer, Selector: authz.PathSelector{Path: []byte("secret")}, Deny: []authz.PathAction{authz.PathTraverse, authz.PathRead, authz.PathWrite}},
@@ -448,7 +454,14 @@ func TestPolicyStoreTamperAndHostileScopeIsolation(t *testing.T) {
 		t.Fatalf("hostile scope read = %v, %v", got, err)
 	}
 
-	// Reopen healthy store first before tampering to confirm persistence.
+	// Concurrent second open on the same directory fails due to exclusive flock.
+	if second, err := authz.OpenLocalPolicyStore(h.dir); second != nil || !errors.Is(err, authz.ErrPolicyPersistence) {
+		t.Fatalf("concurrent open bypassed flock: store=%v err=%v", second, err)
+	}
+	// Close first store before reopening cleanly to confirm persistence.
+	if err := h.store.Close(); err != nil {
+		t.Fatal(err)
+	}
 	reopenedClean, err := authz.OpenLocalPolicyStore(h.dir)
 	if err != nil {
 		t.Fatal(err)
@@ -457,6 +470,25 @@ func TestPolicyStoreTamperAndHostileScopeIsolation(t *testing.T) {
 	_ = reopenedClean.Close()
 	if err != nil || gotClean.Scope != hostileScope {
 		t.Fatalf("clean reopen hostile scope failed: %v %v", gotClean, err)
+	}
+
+	// Non-0700 or symlinked root directory is rejected by OpenLocalPolicyStore.
+	badModeDir := filepath.Join(t.TempDir(), "world-read")
+	if err := os.Mkdir(badModeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badModeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := authz.OpenLocalPolicyStore(badModeDir); s != nil || !errors.Is(err, authz.ErrPolicyPersistence) {
+		t.Fatalf("non-0700 dir accepted: store=%v err=%v", s, err)
+	}
+	symlinkDir := filepath.Join(t.TempDir(), "sym-root")
+	if err := os.Symlink(h.dir, symlinkDir); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := authz.OpenLocalPolicyStore(symlinkDir); s != nil || !errors.Is(err, authz.ErrPolicyPersistence) {
+		t.Fatalf("symlink root accepted: store=%v err=%v", s, err)
 	}
 
 	// Corrupting head.bin on disk causes fail-closed ErrPolicyPersistence on reopen.
@@ -1099,9 +1131,170 @@ func TestGrantTargetKindsCapabilitiesAndPersistence(t *testing.T) {
 	defer reopened.Close()
 	for _, want := range []authz.IssuedGrant{csGrant, projGrant} {
 		got, ok, err := reopened.GetGrant(ctx, h.scope, want.GrantID)
-		if err != nil || !ok || got != want {
+		if err != nil || !ok || !reflect.DeepEqual(got, want) {
 			t.Fatalf("GetGrant after reopen = %+v, %v, %v", got, ok, err)
 		}
+	}
+}
+
+func TestGrantForgeryAndRawChangesetFullObjectRead(t *testing.T) {
+	ctx := context.Background()
+	clk := newPVClock(time.Unix(1000, 0))
+	h := newPVHarness(t, "", clk, 100*time.Millisecond, authz.MaxFreshnessBound)
+	admin := h.authActor(t, "admin", 1, 900, 2000)
+	partial := h.authActor(t, "partial", 2, 900, 2000)
+	descDenied := h.authActor(t, "desc-denied", 3, 900, 2000)
+	writeDenied := h.authActor(t, "write-denied", 4, 900, 2000)
+
+	snap := authz.PolicySnapshot{
+		Repository: authz.RepositoryPolicy{
+			Scope: h.scope,
+			Roles: []authz.RepositoryRole{
+				{Name: "full", Allow: []authz.RepositoryCapability{authz.RepositoryAdmin, authz.RepositoryRead, authz.RepositoryMetadataRead, authz.RepositoryHistoryRead}},
+			},
+			Members: []authz.RepositoryMember{
+				{Principal: admin.Claims().Principal, Active: true, Roles: []string{"full"}},
+				{Principal: partial.Claims().Principal, Active: true, Roles: []string{"full"}},
+				{Principal: descDenied.Claims().Principal, Active: true, Roles: []string{"full"}},
+				{Principal: writeDenied.Claims().Principal, Active: true, Roles: []string{"full"}},
+			},
+		},
+		Paths: authz.PathPolicy{
+			Scope: h.scope,
+			Rules: []authz.PathRule{
+				{Principal: admin.Claims().Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}},
+				// partial has Traverse+List on ROOT without PathRead.
+				{Principal: partial.Claims().Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList}},
+				// descDenied has ROOT Traverse+List+Read, plus a descendant Deny: [PathRead] on secret/.
+				{Principal: descDenied.Claims().Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}},
+				{Principal: descDenied.Claims().Principal, Selector: authz.PathSelector{Path: []byte("secret")}, Deny: []authz.PathAction{authz.PathRead}},
+				// writeDenied has ROOT Traverse+List+Read, plus only Deny: [PathWrite] on ro/.
+				{Principal: writeDenied.Claims().Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}},
+				{Principal: writeDenied.Claims().Principal, Selector: authz.PathSelector{Path: []byte("ro")}, Deny: []authz.PathAction{authz.PathWrite}},
+			},
+		},
+	}
+	if _, _, err := h.authority.BootstrapPolicy(ctx, h.scope, admin, snap); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing ROOT PathRead and descendant read-deny must both reject GrantTargetChangeset.
+	for _, deniedActor := range []authz.VerifiedSession{partial, descDenied} {
+		if _, _, err := h.authority.IssueGrant(ctx, h.scope, deniedActor, authz.GrantRequest{
+			Purpose: authz.GrantPurposeRead, TargetKind: authz.GrantTargetChangeset, TargetID: pvChangesetTarget(10), Audience: "node-A", Selection: authz.PathSelector{Root: true},
+		}); !errors.Is(err, authz.ErrGrantDenied) {
+			t.Fatalf("actor %s bypassed raw changeset full-object-read: %v", deniedActor.Claims().Principal.Subject, err)
+		}
+	}
+	// Descendant write-only deny still permits full-object-read.
+	validGrant, _, err := h.authority.IssueGrant(ctx, h.scope, writeDenied, authz.GrantRequest{
+		Purpose: authz.GrantPurposeRead, TargetKind: authz.GrantTargetChangeset, TargetID: pvChangesetTarget(10), Audience: "node-A", Selection: authz.PathSelector{Root: true},
+	})
+	if err != nil {
+		t.Fatalf("writeDenied full-object-read grant failed: %v", err)
+	}
+
+	guard := h.newGuard(t, "node-A", clk, 100*time.Millisecond, authz.MaxFreshnessBound, h.authority, true)
+	if dec, err := guard.VerifyGrant(ctx, validGrant, authz.GrantPurposeRead, writeDenied.Claims().Principal, writeDenied.Claims().Session); err != nil || !dec.Allowed {
+		t.Fatalf("validGrant verify: %v %v", dec, err)
+	}
+
+	// Forged / tampered / unsigned grants must all be rejected by VerifyGrant.
+	forgedNoSig := validGrant
+	forgedNoSig.Signature = nil
+	forgedBadKey := validGrant
+	attackerPriv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x77}, 32))
+	forgedBadKey.Signature = ed25519.Sign(attackerPriv, []byte("forged"))
+	tamperedTarget := validGrant
+	tamperedTarget.TargetID[34] ^= 1
+	tamperedExpires := validGrant
+	tamperedExpires.ExpiresAtMillis--
+	tamperedIssuer := validGrant
+	tamperedIssuer.Issuer = "other-authority"
+
+	for _, bad := range []authz.IssuedGrant{forgedNoSig, forgedBadKey, tamperedTarget, tamperedExpires, tamperedIssuer} {
+		if _, err := guard.VerifyGrant(ctx, bad, authz.GrantPurposeRead, writeDenied.Claims().Principal, writeDenied.Claims().Session); !errors.Is(err, authz.ErrGrantDenied) {
+			t.Fatalf("forged/tampered grant accepted: %v", err)
+		}
+	}
+}
+
+func TestTighterGuardFreshnessBoundCapsLongerGrantAndReconcilesCrash(t *testing.T) {
+	ctx := context.Background()
+	clk := newPVClock(time.Unix(1000, 0))
+	h := newPVHarness(t, "", clk, 100*time.Millisecond, authz.MaxFreshnessBound)
+	admin := h.authActor(t, "admin", 1, 900, 2000)
+	writer := h.authActor(t, "writer", 2, 900, 2000)
+	if _, _, err := h.authority.BootstrapPolicy(ctx, h.scope, admin, h.policySnapshot(0, admin.Claims().Principal, writer.Claims().Principal)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Authority issues a 30s-bounded grant at t = 1000s (IssuedAt=1_000_000, AuthErr=100ms, Expires=1_029_900ms).
+	longGrant, _, err := h.authority.IssueGrant(ctx, h.scope, writer, authz.GrantRequest{
+		Purpose: authz.GrantPurposeRead, TargetKind: authz.GrantTargetBlob, TargetID: pvBlobTarget(60), Audience: "node-A", Selection: authz.PathSelector{Path: []byte("public/item")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Serving guard has a tighter 5s FreshnessBound (100ms local clock error).
+	// Effective bound deadline for longGrant is 1_000_000 - 100 + 5000 = 1_004_900ms.
+	// With 100ms local error, valid strictly < 1_004_800ms.
+	tightGuard := h.newGuard(t, "node-A", clk, 100*time.Millisecond, 5*time.Second, h.authority, true)
+	dec, err := tightGuard.VerifyGrant(ctx, longGrant, authz.GrantPurposeRead, writer.Claims().Principal, writer.Claims().Session)
+	if err != nil || !dec.Allowed || dec.RemainingWindow != 4800*time.Millisecond {
+		t.Fatalf("tightGuard initial verify = %+v, %v", dec, err)
+	}
+
+	// At t = 1004.800s, refresh a BRAND-NEW lease (so lease itself is fresh to 1009.8s).
+	// longGrant (issued at 1000s) MUST STILL be rejected because it exceeded the guard's 5s FreshnessBound!
+	clk.Set(time.UnixMilli(1_004_800))
+	if err := tightGuard.SyncFeed(ctx); err != nil {
+		t.Fatalf("SyncFeed at 1004.8s: %v", err)
+	}
+	if _, err := tightGuard.VerifyGrant(ctx, longGrant, authz.GrantPurposeRead, writer.Claims().Principal, writer.Claims().Session); !errors.Is(err, authz.ErrGrantDenied) {
+		t.Fatalf("longGrant outlived tighter guard FreshnessBound: %v", err)
+	}
+
+	// Future-dated grant beyond combined clock bounds is rejected.
+	clk.Set(time.Unix(999, 0))
+	freshGuard := h.newGuard(t, "node-A", clk, 100*time.Millisecond, authz.MaxFreshnessBound, h.authority, false)
+	if err := freshGuard.SyncFeed(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := freshGuard.VerifyGrant(ctx, longGrant, authz.GrantPurposeRead, writer.Claims().Principal, writer.Claims().Session); !errors.Is(err, authz.ErrGrantDenied) {
+		t.Fatalf("future-issued grant accepted: %v", err)
+	}
+
+	// Simulate crash between revocations/feed/ and revocations/grants/:
+	// revoke grant, close store, delete revocations/grants/<id>.rev, reopen and verify reconciliation!
+	clk.Set(time.Unix(1005, 0))
+	if _, err := h.authority.RevokeGrant(ctx, h.scope, admin, longGrant.GrantID, "crash_test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	grantRevName := hex.EncodeToString(longGrant.GrantID[:]) + ".rev"
+	var removed int
+	if err := filepath.WalkDir(h.dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && filepath.Base(p) == grantRevName {
+			if rerr := os.Remove(p); rerr != nil {
+				return rerr
+			}
+			removed++
+		}
+		return nil
+	}); err != nil || removed != 1 {
+		t.Fatalf("simulate partial revocation crash: removed=%d err=%v", removed, err)
+	}
+	reopened, err := authz.OpenLocalPolicyStore(h.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if rev, err := reopened.IsGrantRevoked(ctx, h.scope, longGrant.GrantID); err != nil || !rev {
+		t.Fatalf("crash reconciliation failed to restore IsGrantRevoked: rev=%v err=%v", rev, err)
 	}
 }
 
