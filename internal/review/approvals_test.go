@@ -1,10 +1,12 @@
 package review
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -131,7 +133,7 @@ func (s *testAuditSink) snapshot() []ApprovalAuditEvent {
 }
 
 func testActor(subject string, class authz.PrincipalClass, sessionTag byte) AuthenticatedActor {
-	var bind [32]byte
+	bind := make([]byte, 32)
 	bind[0] = sessionTag
 	return AuthenticatedActor{
 		Principal: authz.PrincipalID{
@@ -168,10 +170,11 @@ func defaultApprovalFixture(t *testing.T) (*ApprovalService, *testApprovalAuth, 
 	reviewer1 := testActor("bob", authz.Human, 2)
 
 	subj := ApprovalSubject{
-		Patchset:   PatchsetIdentity{ChangeRequestID: "cr-1", PatchsetID: "ps-1", Ordinal: 0},
-		Source:     SourceRevision{RepositoryID: repo, Changeset: testChangeset(t, 10)},
-		Policy:     PolicyIdentity{RepositoryID: repo, PolicyVersion: 0},
-		TargetBase: SourceRevision{RepositoryID: repo, Changeset: testChangeset(t, 1)},
+		Patchset:      PatchsetIdentity{ChangeRequestID: "cr-1", PatchsetID: "ps-1", Ordinal: 0},
+		Source:        SourceRevision{Repository: repo, Changeset: testChangeset(t, 10)},
+		Policy:        PolicyIdentity{Repository: repo, PolicyVersion: 0},
+		HasTargetBase: true,
+		TargetBase:    SourceRevision{Repository: repo, Changeset: testChangeset(t, 1)},
 	}
 	auth := newTestApprovalAuth(reviewer1)
 	auth.provenance["cr-1/ps-1"] = PatchsetProvenance{
@@ -228,12 +231,24 @@ func TestApprovalServiceConstructorAndInputValidation(t *testing.T) {
 		{Subject: subj, Decision: 0, IdempotencyKey: testIdemKey("1"), ExpectedPolicyVersion: 0},
 		{Subject: subj, Decision: DecisionApprove, IdempotencyKey: []byte("too-short"), ExpectedPolicyVersion: 0},
 		{Subject: subj, Decision: DecisionApprove, IdempotencyKey: testIdemKey("2"), ExpectedPolicyVersion: 1},
-		{Subject: ApprovalSubject{Patchset: subj.Patchset, Source: subj.Source, Policy: PolicyIdentity{RepositoryID: [16]byte{9}}, TargetBase: subj.TargetBase}, Decision: DecisionApprove, IdempotencyKey: testIdemKey("3")},
-		{Subject: ApprovalSubject{Patchset: subj.Patchset, Source: subj.Source, Policy: subj.Policy, TargetBase: SourceRevision{RepositoryID: [16]byte{9}, Changeset: subj.TargetBase.Changeset}}, Decision: DecisionApprove, IdempotencyKey: testIdemKey("4")},
+		{Subject: ApprovalSubject{Patchset: subj.Patchset, Source: subj.Source, Policy: PolicyIdentity{Repository: [16]byte{9}}, HasTargetBase: true, TargetBase: subj.TargetBase}, Decision: DecisionApprove, IdempotencyKey: testIdemKey("3")},
+		{Subject: ApprovalSubject{Patchset: subj.Patchset, Source: subj.Source, Policy: subj.Policy, HasTargetBase: true, TargetBase: SourceRevision{Repository: [16]byte{9}, Changeset: subj.TargetBase.Changeset}}, Decision: DecisionApprove, IdempotencyKey: testIdemKey("4")},
+		{Subject: ApprovalSubject{Patchset: subj.Patchset, Source: subj.Source, Policy: subj.Policy, HasTargetBase: false, TargetBase: subj.TargetBase}, Decision: DecisionApprove, IdempotencyKey: testIdemKey("5")},
 	}
 	for i, r := range badReqs {
 		if _, err := svc.RecordDecision(context.Background(), r); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("bad request %d got %v, want ErrInvalidInput", i, err)
+		}
+	}
+
+	validPrincipal := testActor("bob", authz.Human, 1).Principal
+	for _, badBind := range [][]byte{nil, make([]byte, 32), make([]byte, MaxSessionBindingBytes+1)} {
+		if len(badBind) > MaxSessionBindingBytes {
+			badBind[0] = 1
+		}
+		actor := AuthenticatedActor{Principal: validPrincipal, SessionBinding: badBind}
+		if err := actor.Validate(); !errors.Is(err, ErrUnauthenticated) {
+			t.Fatalf("bad session binding len=%d got %v, want ErrUnauthenticated", len(badBind), err)
 		}
 	}
 }
@@ -252,7 +267,10 @@ func TestRecordDecisionExactSubjectBindingAndProvenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.FormatVersion != ApprovalRecordFormatVersion || rec.RecordedBy != bob || rec.Subject != subj || rec.Decision != DecisionApprove {
+	if rec.Metadata.FormatVersion != ApprovalRecordFormatVersion ||
+		rec.Metadata.RecordedBy.Principal != bob.Principal ||
+		!bytes.Equal(rec.Metadata.RecordedBy.SessionBinding, bob.SessionBinding) ||
+		rec.Subject != subj || rec.Decision != DecisionApprove {
 		t.Fatalf("unexpected recorded approval: %+v", rec)
 	}
 
@@ -348,15 +366,19 @@ func TestSeparationOfDutiesAuthorCannotSelfSatisfy(t *testing.T) {
 	// must ignore it and not satisfy independent approval requirements.
 	svc.mu.Lock()
 	svc.nextSeq++
-	svc.records[subj.Source.RepositoryID] = append(svc.records[subj.Source.RepositoryID], ApprovalRecord{
-		FormatVersion:      ApprovalRecordFormatVersion,
-		RepositoryID:       subj.Source.RepositoryID,
-		RecordedBy:         alice,
-		RecordedUnixMillis: 1700000000000,
-		ApprovalID:         "apr-injected-self",
-		Subject:            subj,
-		Decision:           DecisionApprove,
-		sequence:           svc.nextSeq,
+	svc.records[subj.Source.Repository] = append(svc.records[subj.Source.Repository], ApprovalDecisionRecord{
+		ApprovalRecord: ApprovalRecord{
+			Metadata: RecordMetadata{
+				FormatVersion:      ApprovalRecordFormatVersion,
+				Repository:         subj.Source.Repository,
+				RecordedBy:         alice,
+				RecordedUnixMillis: 1700000000000,
+			},
+			ApprovalID: "apr-injected-self",
+			Subject:    subj,
+			Decision:   DecisionApprove,
+		},
+		sequence: svc.nextSeq,
 	})
 	svc.mu.Unlock()
 
@@ -473,7 +495,7 @@ func TestStaleRevokedAndBlockingDecisionsInvalid(t *testing.T) {
 	// Revoke eve's approval and bob's approval; policy must fail with APPROVAL_REVOKED
 	// while ListDecisions retains immutable historical records.
 	if _, err := svc.RevokeApproval(context.Background(), RevokeApprovalRequest{
-		RepositoryID:          subj.Source.RepositoryID,
+		RepositoryID:          subj.Source.Repository,
 		ApprovalID:            recBob.ApprovalID,
 		IdempotencyKey:        testIdemKey("revoke-bob"),
 		ExpectedPolicyVersion: 0,
@@ -482,7 +504,7 @@ func TestStaleRevokedAndBlockingDecisionsInvalid(t *testing.T) {
 	}
 	// Find eve's approval ID from ListDecisions and revoke it too.
 	page, err := svc.ListDecisions(context.Background(), ListDecisionsRequest{
-		RepositoryID:    subj.Source.RepositoryID,
+		RepositoryID:    subj.Source.Repository,
 		ChangeRequestID: subj.Patchset.ChangeRequestID,
 		PatchsetID:      &subj.Patchset.PatchsetID,
 		PolicyVersion:   0,
@@ -492,7 +514,7 @@ func TestStaleRevokedAndBlockingDecisionsInvalid(t *testing.T) {
 		t.Fatalf("unexpected page 1: %+v (%v)", page, err)
 	}
 	page2, err := svc.ListDecisions(context.Background(), ListDecisionsRequest{
-		RepositoryID:    subj.Source.RepositoryID,
+		RepositoryID:    subj.Source.Repository,
 		ChangeRequestID: subj.Patchset.ChangeRequestID,
 		PatchsetID:      &subj.Patchset.PatchsetID,
 		PolicyVersion:   0,
@@ -504,9 +526,9 @@ func TestStaleRevokedAndBlockingDecisionsInvalid(t *testing.T) {
 	}
 	allRecs := append(page.Records, page2.Records...)
 	for _, r := range allRecs {
-		if r.RecordedBy.Principal == eve.Principal && r.Decision == DecisionApprove {
+		if r.Metadata.RecordedBy.Principal == eve.Principal && r.Decision == DecisionApprove {
 			if _, err := svc.RevokeApproval(context.Background(), RevokeApprovalRequest{
-				RepositoryID:          subj.Source.RepositoryID,
+				RepositoryID:          subj.Source.Repository,
 				ApprovalID:            r.ApprovalID,
 				IdempotencyKey:        testIdemKey("revoke-eve"),
 				ExpectedPolicyVersion: 0,
@@ -604,7 +626,7 @@ func TestExpertiseIdempotencyAuditAndNonDisclosure(t *testing.T) {
 		IdempotencyKey:        testIdemKey("bob-idem-1"),
 		ExpectedPolicyVersion: 0,
 	})
-	if err != nil || rec1Replay != rec1 {
+	if err != nil || !reflect.DeepEqual(rec1Replay, rec1) {
 		t.Fatalf("idempotent replay mismatch: %+v vs %+v (%v)", rec1Replay, rec1, err)
 	}
 	// Same idempotency key with different decision returns ErrConflict.
@@ -643,7 +665,7 @@ func TestExpertiseIdempotencyAuditAndNonDisclosure(t *testing.T) {
 	// Hidden/missing patchset in ListDecisions returns ErrNotFound, never empty page.
 	missingPS := "ps-hidden"
 	if _, err := svc.ListDecisions(context.Background(), ListDecisionsRequest{
-		RepositoryID:    subj.Source.RepositoryID,
+		RepositoryID:    subj.Source.Repository,
 		ChangeRequestID: subj.Patchset.ChangeRequestID,
 		PatchsetID:      &missingPS,
 		PageSize:        10,
@@ -678,7 +700,7 @@ func TestExpertiseIdempotencyAuditAndNonDisclosure(t *testing.T) {
 	audit.err = nil
 	audit.mu.Unlock()
 	page, err := svc.ListDecisions(context.Background(), ListDecisionsRequest{
-		RepositoryID:    subj.Source.RepositoryID,
+		RepositoryID:    subj.Source.Repository,
 		ChangeRequestID: subj.Patchset.ChangeRequestID,
 		PageSize:        10,
 	})
@@ -703,7 +725,7 @@ func TestApprovalServiceBoundsAndConcurrencyRace(t *testing.T) {
 				errCount.Add(1)
 			}
 			if _, err := svc.ListDecisions(context.Background(), ListDecisionsRequest{
-				RepositoryID:    subj.Source.RepositoryID,
+				RepositoryID:    subj.Source.Repository,
 				ChangeRequestID: subj.Patchset.ChangeRequestID,
 				PageSize:        10,
 			}); err != nil {
@@ -812,7 +834,7 @@ func TestVisibilityNonDisclosureAndCrossPatchsetStaleness(t *testing.T) {
 	delete(auth.provenance, "cr-1/ps-2")
 	auth.mu.Unlock()
 	page, err := svc.ListDecisions(context.Background(), ListDecisionsRequest{
-		RepositoryID:    subj1.Source.RepositoryID,
+		RepositoryID:    subj1.Source.Repository,
 		ChangeRequestID: "cr-1",
 		PatchsetID:      nil,
 		PageSize:        1,
@@ -835,7 +857,7 @@ func TestVisibilityNonDisclosureAndCrossPatchsetStaleness(t *testing.T) {
 		t.Fatalf("hidden idempotent RecordDecision replay got %v, want ErrNotFound", err)
 	}
 	if _, err := svc.RevokeApproval(context.Background(), RevokeApprovalRequest{
-		RepositoryID:          subj1.Source.RepositoryID,
+		RepositoryID:          subj1.Source.Repository,
 		ApprovalID:            rec1.ApprovalID,
 		IdempotencyKey:        testIdemKey("revoke-hidden-1"),
 		ExpectedPolicyVersion: 0,
@@ -843,7 +865,7 @@ func TestVisibilityNonDisclosureAndCrossPatchsetStaleness(t *testing.T) {
 		t.Fatalf("hidden RevokeApproval got %v, want ErrNotFound", err)
 	}
 	if _, err := svc.RevokeApproval(context.Background(), RevokeApprovalRequest{
-		RepositoryID:          subj1.Source.RepositoryID,
+		RepositoryID:          subj1.Source.Repository,
 		ApprovalID:            rec2.ApprovalID,
 		IdempotencyKey:        testIdemKey("revoke-hidden-2"),
 		ExpectedPolicyVersion: 0,
@@ -984,16 +1006,18 @@ func TestNoGlobalMutexAcrossExternalIOAndAuditFailClosed(t *testing.T) {
 	bob := testActor("bob", authz.Human, 2)
 
 	subjA := ApprovalSubject{
-		Patchset:   PatchsetIdentity{ChangeRequestID: "cr-a", PatchsetID: "ps-a", Ordinal: 0},
-		Source:     SourceRevision{RepositoryID: repoA, Changeset: testChangeset(t, 11)},
-		Policy:     PolicyIdentity{RepositoryID: repoA, PolicyVersion: 0},
-		TargetBase: SourceRevision{RepositoryID: repoA, Changeset: testChangeset(t, 12)},
+		Patchset:      PatchsetIdentity{ChangeRequestID: "cr-a", PatchsetID: "ps-a", Ordinal: 0},
+		Source:        SourceRevision{Repository: repoA, Changeset: testChangeset(t, 11)},
+		Policy:        PolicyIdentity{Repository: repoA, PolicyVersion: 0},
+		HasTargetBase: true,
+		TargetBase:    SourceRevision{Repository: repoA, Changeset: testChangeset(t, 12)},
 	}
 	subjB := ApprovalSubject{
-		Patchset:   PatchsetIdentity{ChangeRequestID: "cr-b", PatchsetID: "ps-b", Ordinal: 0},
-		Source:     SourceRevision{RepositoryID: repoB, Changeset: testChangeset(t, 21)},
-		Policy:     PolicyIdentity{RepositoryID: repoB, PolicyVersion: 0},
-		TargetBase: SourceRevision{RepositoryID: repoB, Changeset: testChangeset(t, 22)},
+		Patchset:      PatchsetIdentity{ChangeRequestID: "cr-b", PatchsetID: "ps-b", Ordinal: 0},
+		Source:        SourceRevision{Repository: repoB, Changeset: testChangeset(t, 21)},
+		Policy:        PolicyIdentity{Repository: repoB, PolicyVersion: 0},
+		HasTargetBase: true,
+		TargetBase:    SourceRevision{Repository: repoB, Changeset: testChangeset(t, 22)},
 	}
 
 	auth := newTestApprovalAuth(bob)

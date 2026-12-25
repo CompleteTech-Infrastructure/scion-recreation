@@ -17,7 +17,6 @@ import (
 
 	workflowsv1 "canopy.local/canopy/api/gen/workflows/v1"
 	"canopy.local/canopy/internal/authz"
-	"canopy.local/canopy/internal/model"
 )
 
 const (
@@ -36,17 +35,10 @@ const (
 )
 
 var (
-	ErrInvalidInput      = errors.New("invalid review input")
-	ErrUnauthenticated   = errors.New("review authentication required")
-	ErrPermissionDenied  = errors.New("review action denied")
-	ErrSelfApproval      = fmt.Errorf("%w: author cannot self-approve", ErrPermissionDenied)
-	ErrNotFound          = errors.New("review resource not available")
-	ErrConflict          = errors.New("review state conflict")
-	ErrStaleBinding      = errors.New("review binding is stale")
-	ErrRevoked           = errors.New("review binding is revoked")
-	ErrResourceExhausted = errors.New("review resource exhausted")
-	ErrUnavailable       = errors.New("review authority unavailable")
-	ErrCorruptData       = errors.New("corrupt review record")
+	ErrInvalidInput = fmt.Errorf("%w: invalid review input", ErrInvalidArgument)
+	ErrSelfApproval = fmt.Errorf("%w: author cannot self-approve", ErrPermissionDenied)
+	ErrStaleBinding = errors.New("review binding is stale")
+	ErrRevoked      = errors.New("review binding is revoked")
 )
 
 type ApprovalAction string
@@ -55,14 +47,6 @@ const (
 	ActionApprove        ApprovalAction = "approve"
 	ActionRead           ApprovalAction = "read"
 	ActionRevokeApproval ApprovalAction = "revoke_approval"
-)
-
-type ReviewDecision uint8
-
-const (
-	DecisionApprove        ReviewDecision = ReviewDecision(workflowsv1.ReviewDecision_APPROVE)
-	DecisionRequestChanges ReviewDecision = ReviewDecision(workflowsv1.ReviewDecision_REQUEST_CHANGES)
-	DecisionAbstain        ReviewDecision = ReviewDecision(workflowsv1.ReviewDecision_ABSTAIN)
 )
 
 func (d ReviewDecision) Validate() error {
@@ -87,27 +71,11 @@ func (d ReviewDecision) ToProto() workflowsv1.ReviewDecision {
 	}
 }
 
-type SourceRevision struct {
-	RepositoryID [16]byte
-	Changeset    model.ChangesetID
-}
-
 func (s SourceRevision) Validate() error {
 	if s.Changeset.Validate() != nil {
 		return ErrInvalidInput
 	}
 	return nil
-}
-
-type PolicyIdentity struct {
-	RepositoryID  [16]byte
-	PolicyVersion uint64 // zero is a valid version
-}
-
-type PatchsetIdentity struct {
-	ChangeRequestID string
-	PatchsetID      string
-	Ordinal         uint64 // zero is valid for the initial patchset
 }
 
 func (p PatchsetIdentity) Validate() error {
@@ -118,37 +86,37 @@ func (p PatchsetIdentity) Validate() error {
 	return nil
 }
 
-// ApprovalSubject binds all four immutable components of a review target:
-// exact patchset identity, exact source revision, exact policy version, and
-// exact target base revision.
-type ApprovalSubject struct {
-	Patchset   PatchsetIdentity
-	Source     SourceRevision
-	Policy     PolicyIdentity
-	TargetBase SourceRevision
-}
-
 func (s ApprovalSubject) Validate() error {
-	if s.Patchset.Validate() != nil || s.Source.Validate() != nil || s.TargetBase.Validate() != nil {
+	if s.Patchset.Validate() != nil || s.Source.Validate() != nil {
 		return ErrInvalidInput
 	}
-	if s.Policy.RepositoryID != s.Source.RepositoryID || s.TargetBase.RepositoryID != s.Source.RepositoryID {
+	if s.Policy.Repository != s.Source.Repository {
+		return ErrInvalidInput
+	}
+	if s.HasTargetBase {
+		if s.TargetBase.Validate() != nil || s.TargetBase.Repository != s.Source.Repository {
+			return ErrInvalidInput
+		}
+	} else if s.TargetBase != (SourceRevision{}) {
 		return ErrInvalidInput
 	}
 	return nil
 }
 
-// AuthenticatedActor is authority-resolved from a verified transport session,
-// never from caller-supplied body names or changeset author metadata.
-type AuthenticatedActor struct {
-	Principal      authz.PrincipalID
-	SessionBinding [32]byte
+func allZeroBytes(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (a AuthenticatedActor) Validate() error {
 	if len(a.Principal.Issuer) == 0 || len(a.Principal.Issuer) > 4096 ||
 		len(a.Principal.Subject) == 0 || len(a.Principal.Subject) > 4096 ||
-		a.SessionBinding == ([32]byte{}) {
+		len(a.SessionBinding) == 0 || len(a.SessionBinding) > MaxSessionBindingBytes ||
+		allZeroBytes(a.SessionBinding) {
 		return ErrUnauthenticated
 	}
 	switch a.Principal.Class {
@@ -191,18 +159,14 @@ func (r ApprovalRequirement) Validate() error {
 	return nil
 }
 
-type ApprovalRecord struct {
-	FormatVersion      uint32
-	RepositoryID       [16]byte
-	RecordedBy         AuthenticatedActor
-	RecordedUnixMillis int64
-	ApprovalID         string
-	Subject            ApprovalSubject
-	Decision           ReviewDecision
-	Revoked            bool
-	RevokedBy          *AuthenticatedActor
-	RevokedUnixMillis  int64
-	sequence           uint64
+// ApprovalDecisionRecord pairs a canonical immutable ApprovalRecord with
+// authoritative revocation state tracked by ApprovalService.
+type ApprovalDecisionRecord struct {
+	ApprovalRecord
+	Revoked           bool
+	RevokedBy         *AuthenticatedActor
+	RevokedUnixMillis int64
+	sequence          uint64
 }
 
 type ApprovalEvaluation struct {
@@ -237,7 +201,7 @@ type ListDecisionsRequest struct {
 }
 
 type ListDecisionsPage struct {
-	Records    []ApprovalRecord
+	Records    []ApprovalDecisionRecord
 	NextCursor string
 }
 
@@ -286,14 +250,14 @@ func (o ApprovalOptions) validate() error {
 	return nil
 }
 
-type idempotencyKey struct {
+type approvalIdempotencyKey struct {
 	repo      [16]byte
 	principal authz.PrincipalID
 	op        string
 	key       string
 }
 
-type idempotencyEntry struct {
+type approvalIdempotencyEntry struct {
 	digest     [32]byte
 	approvalID string
 }
@@ -305,11 +269,11 @@ type ApprovalService struct {
 	clock           ApprovalClock
 	opts            ApprovalOptions
 	nextSeq         uint64
-	records         map[[16]byte][]ApprovalRecord
+	records         map[[16]byte][]ApprovalDecisionRecord
 	reservedRecords map[[16]byte]int
 	byID            map[[16]byte]map[string]int
-	idempotency     map[idempotencyKey]idempotencyEntry
-	inflight        map[idempotencyKey]chan struct{}
+	idempotency     map[approvalIdempotencyKey]approvalIdempotencyEntry
+	inflight        map[approvalIdempotencyKey]chan struct{}
 }
 
 func nilDep(v any) bool {
@@ -338,11 +302,11 @@ func NewApprovalService(auth ApprovalAuthority, audit ApprovalAuditSink, clock A
 		audit:           audit,
 		clock:           clock,
 		opts:            opts,
-		records:         make(map[[16]byte][]ApprovalRecord),
+		records:         make(map[[16]byte][]ApprovalDecisionRecord),
 		reservedRecords: make(map[[16]byte]int),
 		byID:            make(map[[16]byte]map[string]int),
-		idempotency:     make(map[idempotencyKey]idempotencyEntry),
-		inflight:        make(map[idempotencyKey]chan struct{}),
+		idempotency:     make(map[approvalIdempotencyKey]approvalIdempotencyEntry),
+		inflight:        make(map[approvalIdempotencyKey]chan struct{}),
 	}, nil
 }
 
@@ -395,10 +359,6 @@ func subjectDigest(subj ApprovalSubject, decision ReviewDecision) ([32]byte, err
 	if err != nil {
 		return zero, ErrInvalidInput
 	}
-	rawBase, err := subj.TargetBase.Changeset.TypedID().MarshalBinary()
-	if err != nil {
-		return zero, ErrInvalidInput
-	}
 	b := []byte("CANOPY\x00APPROVAL-INTENT\x00V1\x00")
 	appendStr := func(v string) {
 		b = binary.BigEndian.AppendUint32(b, uint32(len(v)))
@@ -407,12 +367,21 @@ func subjectDigest(subj ApprovalSubject, decision ReviewDecision) ([32]byte, err
 	appendStr(subj.Patchset.ChangeRequestID)
 	appendStr(subj.Patchset.PatchsetID)
 	b = binary.BigEndian.AppendUint64(b, subj.Patchset.Ordinal)
-	b = append(b, subj.Source.RepositoryID[:]...)
+	b = append(b, subj.Source.Repository[:]...)
 	b = append(b, rawSrc...)
-	b = append(b, subj.Policy.RepositoryID[:]...)
+	b = append(b, subj.Policy.Repository[:]...)
 	b = binary.BigEndian.AppendUint64(b, subj.Policy.PolicyVersion)
-	b = append(b, subj.TargetBase.RepositoryID[:]...)
-	b = append(b, rawBase...)
+	if subj.HasTargetBase {
+		rawBase, err := subj.TargetBase.Changeset.TypedID().MarshalBinary()
+		if err != nil {
+			return zero, ErrInvalidInput
+		}
+		b = append(b, 1)
+		b = append(b, subj.TargetBase.Repository[:]...)
+		b = append(b, rawBase...)
+	} else {
+		b = append(b, 0)
+	}
 	b = append(b, byte(decision))
 	return sha256.Sum256(b), nil
 }
@@ -428,7 +397,7 @@ func clonePrincipal(p authz.PrincipalID) authz.PrincipalID {
 func cloneActor(a AuthenticatedActor) AuthenticatedActor {
 	return AuthenticatedActor{
 		Principal:      clonePrincipal(a.Principal),
-		SessionBinding: a.SessionBinding,
+		SessionBinding: bytes.Clone(a.SessionBinding),
 	}
 }
 
@@ -439,24 +408,29 @@ func cloneSubject(s ApprovalSubject) ApprovalSubject {
 			PatchsetID:      strings.Clone(s.Patchset.PatchsetID),
 			Ordinal:         s.Patchset.Ordinal,
 		},
-		Source:     s.Source,
-		Policy:     s.Policy,
-		TargetBase: s.TargetBase,
+		Source:        s.Source,
+		Policy:        s.Policy,
+		HasTargetBase: s.HasTargetBase,
+		TargetBase:    s.TargetBase,
 	}
 }
 
-func cloneRecord(r ApprovalRecord) ApprovalRecord {
-	out := ApprovalRecord{
-		FormatVersion:      r.FormatVersion,
-		RepositoryID:       r.RepositoryID,
-		RecordedBy:         cloneActor(r.RecordedBy),
-		RecordedUnixMillis: r.RecordedUnixMillis,
-		ApprovalID:         strings.Clone(r.ApprovalID),
-		Subject:            cloneSubject(r.Subject),
-		Decision:           r.Decision,
-		Revoked:            r.Revoked,
-		RevokedUnixMillis:  r.RevokedUnixMillis,
-		sequence:           r.sequence,
+func cloneRecord(r ApprovalDecisionRecord) ApprovalDecisionRecord {
+	out := ApprovalDecisionRecord{
+		ApprovalRecord: ApprovalRecord{
+			Metadata: RecordMetadata{
+				FormatVersion:      r.Metadata.FormatVersion,
+				Repository:         r.Metadata.Repository,
+				RecordedBy:         cloneActor(r.Metadata.RecordedBy),
+				RecordedUnixMillis: r.Metadata.RecordedUnixMillis,
+			},
+			ApprovalID: strings.Clone(r.ApprovalID),
+			Subject:    cloneSubject(r.Subject),
+			Decision:   r.Decision,
+		},
+		Revoked:           r.Revoked,
+		RevokedUnixMillis: r.RevokedUnixMillis,
+		sequence:          r.sequence,
 	}
 	if r.RevokedBy != nil {
 		rb := cloneActor(*r.RevokedBy)
@@ -577,7 +551,8 @@ func checkProvenanceMatch(reqSubject ApprovalSubject, prov PatchsetProvenance) (
 	if reqSubject.Policy != prov.Subject.Policy {
 		return workflowsv1.RejectionReason_STALE_POLICY, ErrStaleBinding
 	}
-	if reqSubject.TargetBase != prov.Subject.TargetBase {
+	if reqSubject.HasTargetBase != prov.Subject.HasTargetBase ||
+		(reqSubject.HasTargetBase && reqSubject.TargetBase != prov.Subject.TargetBase) {
 		return workflowsv1.RejectionReason_STALE_BASE, ErrStaleBinding
 	}
 	return workflowsv1.RejectionReason_REJECTION_REASON_UNSPECIFIED, nil
@@ -585,43 +560,43 @@ func checkProvenanceMatch(reqSubject ApprovalSubject, prov PatchsetProvenance) (
 
 // RecordDecision records an actor's review decision against the exact immutable
 // patchset/source/policy/target-base binding while enforcing separation of duties.
-func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecisionRequest) (ApprovalRecord, error) {
+func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecisionRequest) (ApprovalDecisionRecord, error) {
 	if s == nil {
-		return ApprovalRecord{}, ErrInvalidInput
+		return ApprovalDecisionRecord{}, ErrInvalidInput
 	}
 	if ctx == nil {
-		return ApprovalRecord{}, ErrInvalidInput
+		return ApprovalDecisionRecord{}, ErrInvalidInput
 	}
 	if err := ctx.Err(); err != nil {
-		return ApprovalRecord{}, err
+		return ApprovalDecisionRecord{}, err
 	}
 	if err := req.Subject.Validate(); err != nil {
-		return ApprovalRecord{}, err
+		return ApprovalDecisionRecord{}, err
 	}
 	if err := req.Decision.Validate(); err != nil {
-		return ApprovalRecord{}, err
+		return ApprovalDecisionRecord{}, err
 	}
 	if !validIdempotencyKey(req.IdempotencyKey) || req.ExpectedPolicyVersion != req.Subject.Policy.PolicyVersion {
-		return ApprovalRecord{}, ErrInvalidInput
+		return ApprovalDecisionRecord{}, ErrInvalidInput
 	}
 	digest, err := subjectDigest(req.Subject, req.Decision)
 	if err != nil {
-		return ApprovalRecord{}, err
+		return ApprovalDecisionRecord{}, err
 	}
 
-	repo := req.Subject.Source.RepositoryID
+	repo := req.Subject.Source.Repository
 	actor, err := s.auth.Authenticate(ctx, repo)
 	if err != nil {
-		return ApprovalRecord{}, redactAuthError(ctx, err)
+		return ApprovalDecisionRecord{}, redactAuthError(ctx, err)
 	}
 	if actor.Validate() != nil {
-		return ApprovalRecord{}, ErrUnauthenticated
+		return ApprovalDecisionRecord{}, ErrUnauthenticated
 	}
 	if err = s.auth.AuthorizeAction(ctx, actor, repo, req.Subject.Policy, ActionApprove); err != nil {
-		return ApprovalRecord{}, redactAuthError(ctx, err)
+		return ApprovalDecisionRecord{}, redactAuthError(ctx, err)
 	}
 
-	idemKey := idempotencyKey{
+	idemKey := approvalIdempotencyKey{
 		repo:      repo,
 		principal: clonePrincipal(actor.Principal),
 		op:        "record",
@@ -632,10 +607,10 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 	// lookup so revoked/hidden visibility never leaks retained records or conflicts.
 	prov, err := s.auth.ResolvePatchset(ctx, actor, req.Subject.Patchset, repo)
 	if err != nil {
-		return ApprovalRecord{}, redactAuthError(ctx, err)
+		return ApprovalDecisionRecord{}, redactAuthError(ctx, err)
 	}
 	if err = validateProvenance(prov); err != nil {
-		return ApprovalRecord{}, err
+		return ApprovalDecisionRecord{}, err
 	}
 
 	var ch chan struct{}
@@ -657,7 +632,7 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 		if existing, ok := s.idempotency[idemKey]; ok {
 			if existing.digest != digest {
 				s.mu.Unlock()
-				return ApprovalRecord{}, ErrConflict
+				return ApprovalDecisionRecord{}, ErrConflict
 			}
 			idx := s.byID[repo][existing.approvalID]
 			rec := cloneRecord(s.records[repo][idx])
@@ -670,13 +645,13 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 			case <-waitCh:
 				continue
 			case <-ctx.Done():
-				return ApprovalRecord{}, ctx.Err()
+				return ApprovalDecisionRecord{}, ctx.Err()
 			}
 		}
 		if len(s.records[repo])+s.reservedRecords[repo] >= s.opts.MaxRecordsPerRepo ||
 			len(s.idempotency)+len(s.inflight) >= s.opts.MaxIdempotencyKeys {
 			s.mu.Unlock()
-			return ApprovalRecord{}, ErrResourceExhausted
+			return ApprovalDecisionRecord{}, ErrResourceExhausted
 		}
 		ch = make(chan struct{})
 		s.inflight[idemKey] = ch
@@ -689,7 +664,7 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 	if reason, matchErr := checkProvenanceMatch(req.Subject, prov); matchErr != nil {
 		nowMs, clockErr := s.nowMillis(ctx)
 		if clockErr != nil {
-			return ApprovalRecord{}, clockErr
+			return ApprovalDecisionRecord{}, clockErr
 		}
 		if auditErr := s.audit.RecordApprovalAudit(ctx, ApprovalAuditEvent{
 			RepositoryID:       repo,
@@ -702,14 +677,14 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 			Reason:             reason,
 			RecordedUnixMillis: nowMs,
 		}); auditErr != nil {
-			return ApprovalRecord{}, auditError(ctx, auditErr)
+			return ApprovalDecisionRecord{}, auditError(ctx, auditErr)
 		}
-		return ApprovalRecord{}, matchErr
+		return ApprovalDecisionRecord{}, matchErr
 	}
 
 	nowMs, err := s.nowMillis(ctx)
 	if err != nil {
-		return ApprovalRecord{}, err
+		return ApprovalDecisionRecord{}, err
 	}
 
 	// Separation of duties: authors, co-authors, and delegation initiators
@@ -726,14 +701,14 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 			Reason:             workflowsv1.RejectionReason_ACTION_DENIED,
 			RecordedUnixMillis: nowMs,
 		}); auditErr != nil {
-			return ApprovalRecord{}, auditError(ctx, auditErr)
+			return ApprovalDecisionRecord{}, auditError(ctx, auditErr)
 		}
-		return ApprovalRecord{}, ErrSelfApproval
+		return ApprovalDecisionRecord{}, ErrSelfApproval
 	}
 
 	// Recheck policy/authorization immediately before audit and commit, with s.mu unlocked.
 	if err = s.auth.AuthorizeAction(ctx, actor, repo, req.Subject.Policy, ActionApprove); err != nil {
-		return ApprovalRecord{}, redactAuthError(ctx, err)
+		return ApprovalDecisionRecord{}, redactAuthError(ctx, err)
 	}
 
 	s.mu.Lock()
@@ -744,15 +719,19 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 	idHash := sha256.Sum256(append(digest[:], binary.BigEndian.AppendUint64(nil, seq)...))
 	approvalID := "apr-" + hex.EncodeToString(idHash[:16])
 
-	rec := ApprovalRecord{
-		FormatVersion:      ApprovalRecordFormatVersion,
-		RepositoryID:       repo,
-		RecordedBy:         cloneActor(actor),
-		RecordedUnixMillis: nowMs,
-		ApprovalID:         approvalID,
-		Subject:            cloneSubject(req.Subject),
-		Decision:           req.Decision,
-		sequence:           seq,
+	rec := ApprovalDecisionRecord{
+		ApprovalRecord: ApprovalRecord{
+			Metadata: RecordMetadata{
+				FormatVersion:      ApprovalRecordFormatVersion,
+				Repository:         repo,
+				RecordedBy:         cloneActor(actor),
+				RecordedUnixMillis: nowMs,
+			},
+			ApprovalID: approvalID,
+			Subject:    cloneSubject(req.Subject),
+			Decision:   req.Decision,
+		},
+		sequence: seq,
 	}
 
 	if err = s.audit.RecordApprovalAudit(ctx, ApprovalAuditEvent{
@@ -766,7 +745,7 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 		Allowed:            true,
 		RecordedUnixMillis: nowMs,
 	}); err != nil {
-		return ApprovalRecord{}, auditError(ctx, err)
+		return ApprovalDecisionRecord{}, auditError(ctx, err)
 	}
 
 	s.mu.Lock()
@@ -776,7 +755,7 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 	idx := len(s.records[repo])
 	s.records[repo] = append(s.records[repo], rec)
 	s.byID[repo][approvalID] = idx
-	s.idempotency[idemKey] = idempotencyEntry{digest: digest, approvalID: approvalID}
+	s.idempotency[idemKey] = approvalIdempotencyEntry{digest: digest, approvalID: approvalID}
 	s.reservedRecords[repo]--
 	reserved = false
 	delete(s.inflight, idemKey)
@@ -789,26 +768,26 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 
 // RevokeApproval permanently marks an existing approval decision as revoked
 // without deleting historical record lineage.
-func (s *ApprovalService) RevokeApproval(ctx context.Context, req RevokeApprovalRequest) (ApprovalRecord, error) {
+func (s *ApprovalService) RevokeApproval(ctx context.Context, req RevokeApprovalRequest) (ApprovalDecisionRecord, error) {
 	if s == nil || ctx == nil {
-		return ApprovalRecord{}, ErrInvalidInput
+		return ApprovalDecisionRecord{}, ErrInvalidInput
 	}
 	if err := ctx.Err(); err != nil {
-		return ApprovalRecord{}, err
+		return ApprovalDecisionRecord{}, err
 	}
 	if len(req.ApprovalID) == 0 || len(req.ApprovalID) > MaxOpaqueReviewIDBytes || !validIdempotencyKey(req.IdempotencyKey) {
-		return ApprovalRecord{}, ErrInvalidInput
+		return ApprovalDecisionRecord{}, ErrInvalidInput
 	}
-	policy := PolicyIdentity{RepositoryID: req.RepositoryID, PolicyVersion: req.ExpectedPolicyVersion}
+	policy := PolicyIdentity{Repository: req.RepositoryID, PolicyVersion: req.ExpectedPolicyVersion}
 	actor, err := s.auth.Authenticate(ctx, req.RepositoryID)
 	if err != nil {
-		return ApprovalRecord{}, redactAuthError(ctx, err)
+		return ApprovalDecisionRecord{}, redactAuthError(ctx, err)
 	}
 	if actor.Validate() != nil {
-		return ApprovalRecord{}, ErrUnauthenticated
+		return ApprovalDecisionRecord{}, ErrUnauthenticated
 	}
 	if err = s.auth.AuthorizeAction(ctx, actor, req.RepositoryID, policy, ActionRevokeApproval); err != nil {
-		return ApprovalRecord{}, redactAuthError(ctx, err)
+		return ApprovalDecisionRecord{}, redactAuthError(ctx, err)
 	}
 
 	h := sha256.New()
@@ -820,7 +799,7 @@ func (s *ApprovalService) RevokeApproval(ctx context.Context, req RevokeApproval
 	var digest [32]byte
 	copy(digest[:], h.Sum(nil))
 
-	idemKey := idempotencyKey{
+	idemKey := approvalIdempotencyKey{
 		repo:      req.RepositoryID,
 		principal: clonePrincipal(actor.Principal),
 		op:        "revoke",
@@ -838,7 +817,7 @@ func (s *ApprovalService) RevokeApproval(ctx context.Context, req RevokeApproval
 	}()
 
 	var targetID string
-	var cur ApprovalRecord
+	var cur ApprovalDecisionRecord
 	var replay, conflict bool
 	for {
 		s.mu.Lock()
@@ -856,17 +835,17 @@ func (s *ApprovalService) RevokeApproval(ctx context.Context, req RevokeApproval
 			case <-waitCh:
 				continue
 			case <-ctx.Done():
-				return ApprovalRecord{}, ctx.Err()
+				return ApprovalDecisionRecord{}, ctx.Err()
 			}
 		}
 		idx, found := s.byID[req.RepositoryID][req.ApprovalID]
 		if !found {
 			s.mu.Unlock()
-			return ApprovalRecord{}, ErrNotFound
+			return ApprovalDecisionRecord{}, ErrNotFound
 		}
 		if len(s.idempotency)+len(s.inflight) >= s.opts.MaxIdempotencyKeys {
 			s.mu.Unlock()
-			return ApprovalRecord{}, ErrResourceExhausted
+			return ApprovalDecisionRecord{}, ErrResourceExhausted
 		}
 		cur = cloneRecord(s.records[req.RepositoryID][idx])
 		targetID = cur.ApprovalID
@@ -879,10 +858,10 @@ func (s *ApprovalService) RevokeApproval(ctx context.Context, req RevokeApproval
 	// Authorize target patchset visibility before returning or mutating so
 	// hidden/missing approval IDs are indistinguishable (ErrNotFound).
 	if _, err = s.auth.ResolvePatchset(ctx, actor, cur.Subject.Patchset, req.RepositoryID); err != nil {
-		return ApprovalRecord{}, redactAuthError(ctx, err)
+		return ApprovalDecisionRecord{}, redactAuthError(ctx, err)
 	}
 	if conflict {
-		return ApprovalRecord{}, ErrConflict
+		return ApprovalDecisionRecord{}, ErrConflict
 	}
 	if replay {
 		return cur, nil
@@ -890,12 +869,12 @@ func (s *ApprovalService) RevokeApproval(ctx context.Context, req RevokeApproval
 
 	nowMs, err := s.nowMillis(ctx)
 	if err != nil {
-		return ApprovalRecord{}, err
+		return ApprovalDecisionRecord{}, err
 	}
 
 	if !cur.Revoked {
 		if err = s.auth.AuthorizeAction(ctx, actor, req.RepositoryID, policy, ActionRevokeApproval); err != nil {
-			return ApprovalRecord{}, redactAuthError(ctx, err)
+			return ApprovalDecisionRecord{}, redactAuthError(ctx, err)
 		}
 		if err = s.audit.RecordApprovalAudit(ctx, ApprovalAuditEvent{
 			RepositoryID:       req.RepositoryID,
@@ -909,7 +888,7 @@ func (s *ApprovalService) RevokeApproval(ctx context.Context, req RevokeApproval
 			Reason:             workflowsv1.RejectionReason_APPROVAL_REVOKED,
 			RecordedUnixMillis: nowMs,
 		}); err != nil {
-			return ApprovalRecord{}, auditError(ctx, err)
+			return ApprovalDecisionRecord{}, auditError(ctx, err)
 		}
 	}
 
@@ -923,7 +902,7 @@ func (s *ApprovalService) RevokeApproval(ctx context.Context, req RevokeApproval
 		latest.RevokedUnixMillis = nowMs
 		s.records[req.RepositoryID][idx] = latest
 	}
-	s.idempotency[idemKey] = idempotencyEntry{digest: digest, approvalID: latest.ApprovalID}
+	s.idempotency[idemKey] = approvalIdempotencyEntry{digest: digest, approvalID: latest.ApprovalID}
 	out := cloneRecord(latest)
 	delete(s.inflight, idemKey)
 	close(ch)
@@ -951,7 +930,7 @@ func (s *ApprovalService) ListDecisions(ctx context.Context, req ListDecisionsRe
 		return ListDecisionsPage{}, ErrInvalidInput
 	}
 
-	policy := PolicyIdentity{RepositoryID: req.RepositoryID, PolicyVersion: req.PolicyVersion}
+	policy := PolicyIdentity{Repository: req.RepositoryID, PolicyVersion: req.PolicyVersion}
 	actor, err := s.auth.Authenticate(ctx, req.RepositoryID)
 	if err != nil {
 		return ListDecisionsPage{}, redactAuthError(ctx, err)
@@ -974,7 +953,7 @@ func (s *ApprovalService) ListDecisions(ctx context.Context, req ListDecisionsRe
 
 	s.mu.Lock()
 	all := s.records[req.RepositoryID]
-	candidates := make([]ApprovalRecord, 0, len(all))
+	candidates := make([]ApprovalDecisionRecord, 0, len(all))
 	for _, rec := range all {
 		if rec.Subject.Patchset.ChangeRequestID != req.ChangeRequestID {
 			continue
@@ -989,7 +968,7 @@ func (s *ApprovalService) ListDecisions(ctx context.Context, req ListDecisionsRe
 	// Authorize every distinct candidate patchset before filtering, sorting, or
 	// emitting a pagination cursor so hidden patchsets/CRs cannot be enumerated.
 	visible := make(map[PatchsetIdentity]bool)
-	matching := make([]ApprovalRecord, 0, len(candidates))
+	matching := make([]ApprovalDecisionRecord, 0, len(candidates))
 	for _, rec := range candidates {
 		ps := rec.Subject.Patchset
 		ok, checked := visible[ps]
@@ -1011,7 +990,7 @@ func (s *ApprovalService) ListDecisions(ctx context.Context, req ListDecisionsRe
 		}
 	}
 
-	slices.SortFunc(matching, func(a, b ApprovalRecord) int {
+	slices.SortFunc(matching, func(a, b ApprovalDecisionRecord) int {
 		return cmp.Compare(a.ApprovalID, b.ApprovalID)
 	})
 
@@ -1053,7 +1032,7 @@ func (s *ApprovalService) EvaluatePolicy(ctx context.Context, subject ApprovalSu
 		return ApprovalEvaluation{}, err
 	}
 
-	repo := subject.Source.RepositoryID
+	repo := subject.Source.Repository
 	actor, err := s.auth.Authenticate(ctx, repo)
 	if err != nil {
 		return ApprovalEvaluation{}, redactAuthError(ctx, err)
@@ -1113,7 +1092,8 @@ func (s *ApprovalService) EvaluatePolicy(ctx context.Context, subject ApprovalSu
 		addReason(workflowsv1.RejectionReason_STALE_POLICY)
 		provenanceMismatch = true
 	}
-	if subject.TargetBase != prov.Subject.TargetBase {
+	if subject.HasTargetBase != prov.Subject.HasTargetBase ||
+		(subject.HasTargetBase && subject.TargetBase != prov.Subject.TargetBase) {
 		addReason(workflowsv1.RejectionReason_STALE_BASE)
 		provenanceMismatch = true
 	}
@@ -1130,7 +1110,7 @@ func (s *ApprovalService) EvaluatePolicy(ctx context.Context, subject ApprovalSu
 	// all immutable patchsets of the CR so prior-patchset approvals report STALE_PATCHSET).
 	s.mu.Lock()
 	rawRecords := s.records[repo]
-	candidates := make([]ApprovalRecord, 0, len(rawRecords))
+	candidates := make([]ApprovalDecisionRecord, 0, len(rawRecords))
 	for _, rec := range rawRecords {
 		if rec.Subject.Patchset.ChangeRequestID == subject.Patchset.ChangeRequestID {
 			candidates = append(candidates, cloneRecord(rec))
@@ -1140,12 +1120,12 @@ func (s *ApprovalService) EvaluatePolicy(ctx context.Context, subject ApprovalSu
 
 	// Sort chronologically by store sequence so latest decision per independent
 	// principal supersedes earlier decisions on the exact same subject.
-	slices.SortFunc(candidates, func(a, b ApprovalRecord) int {
+	slices.SortFunc(candidates, func(a, b ApprovalDecisionRecord) int {
 		return cmp.Compare(a.sequence, b.sequence)
 	})
 
 	type activeDecision struct {
-		record ApprovalRecord
+		record ApprovalDecisionRecord
 	}
 	latestByPrincipal := make(map[authz.PrincipalID]activeDecision)
 	sawRevoked := false
@@ -1170,7 +1150,8 @@ func (s *ApprovalService) EvaluatePolicy(ctx context.Context, subject ApprovalSu
 			}
 			continue
 		}
-		if rec.Subject.TargetBase != subject.TargetBase {
+		if rec.Subject.HasTargetBase != subject.HasTargetBase ||
+			(rec.Subject.HasTargetBase && rec.Subject.TargetBase != subject.TargetBase) {
 			if staleReason == 0 {
 				staleReason = workflowsv1.RejectionReason_STALE_BASE
 			}
@@ -1178,17 +1159,17 @@ func (s *ApprovalService) EvaluatePolicy(ctx context.Context, subject ApprovalSu
 		}
 		// Defense in depth: authors, co-authors, and delegation initiators can
 		// never satisfy independent approval requirements even if present.
-		if isDisallowedAuthor(rec.RecordedBy.Principal, prov) {
+		if isDisallowedAuthor(rec.Metadata.RecordedBy.Principal, prov) {
 			continue
 		}
 		if rec.Revoked {
 			sawRevoked = true
 		}
-		latestByPrincipal[rec.RecordedBy.Principal] = activeDecision{record: rec}
+		latestByPrincipal[rec.Metadata.RecordedBy.Principal] = activeDecision{record: rec}
 	}
 
 	var blockingChanges bool
-	var approving []ApprovalRecord
+	var approving []ApprovalDecisionRecord
 	for _, act := range latestByPrincipal {
 		if act.record.Revoked {
 			continue
@@ -1214,20 +1195,20 @@ func (s *ApprovalService) EvaluatePolicy(ctx context.Context, subject ApprovalSu
 	// Resolve trusted expertise tags for each independent approving principal.
 	expertiseByPrincipal := make(map[authz.PrincipalID][][]byte, len(approving))
 	for _, rec := range approving {
-		exp, expErr := s.auth.ResolveReviewerExpertise(ctx, rec.RecordedBy.Principal, subject)
+		exp, expErr := s.auth.ResolveReviewerExpertise(ctx, rec.Metadata.RecordedBy.Principal, subject)
 		if expErr != nil {
 			return ApprovalEvaluation{}, redactAuthError(ctx, expErr)
 		}
 		if err = validateReviewerExpertise(exp); err != nil {
 			return ApprovalEvaluation{}, err
 		}
-		expertiseByPrincipal[rec.RecordedBy.Principal] = exp
+		expertiseByPrincipal[rec.Metadata.RecordedBy.Principal] = exp
 	}
 
 	for _, req := range reqs {
 		qualifying := uint32(0)
 		for _, rec := range approving {
-			if holdsAllExpertise(expertiseByPrincipal[rec.RecordedBy.Principal], req.RequiredExpertiseIDs) {
+			if holdsAllExpertise(expertiseByPrincipal[rec.Metadata.RecordedBy.Principal], req.RequiredExpertiseIDs) {
 				qualifying++
 			}
 		}
@@ -1256,7 +1237,7 @@ func (s *ApprovalService) finalizeEvaluation(ctx context.Context, actor Authenti
 		primaryReason = out.Reasons[0]
 	}
 	if err = s.audit.RecordApprovalAudit(ctx, ApprovalAuditEvent{
-		RepositoryID:       out.Subject.Source.RepositoryID,
+		RepositoryID:       out.Subject.Source.Repository,
 		Actor:              cloneActor(actor),
 		Action:             "evaluate_policy",
 		Patchset:           cloneSubject(out.Subject).Patchset,
