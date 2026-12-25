@@ -3,10 +3,12 @@ package metadata
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5"
 	"io"
+	"math"
 	"net"
 	"os"
 	"sync"
@@ -382,6 +384,7 @@ func TestPostgresOperationalSchemaDriftReal(t *testing.T) {
 
 type pgIntentTrust struct {
 	mu                 sync.Mutex
+	allowOps           map[string]bool
 	denyAuthz          bool
 	denyRecheck        bool
 	denyFinalize       bool
@@ -402,11 +405,21 @@ func (a *pgIntentTrust) ReleaseIntent(_ pgx.Tx) {
 	a.mu.Unlock()
 }
 
-func (a *pgIntentTrust) Authorize(context.Context, Scope, string) error {
-	return ErrPermissionDenied
+func (a *pgIntentTrust) Authorize(_ context.Context, _ Scope, op string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.denyAuthz || !a.allowOps[op] {
+		return ErrPermissionDenied
+	}
+	return nil
 }
-func (a *pgIntentTrust) Recheck(context.Context, pgx.Tx, Scope, string) error {
-	return ErrPermissionDenied
+func (a *pgIntentTrust) Recheck(_ context.Context, _ pgx.Tx, _ Scope, op string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.denyRecheck || !a.allowOps[op] {
+		return ErrPermissionDenied
+	}
+	return nil
 }
 func (a *pgIntentTrust) AuthorizeIntent(ctx context.Context, s Scope, i OperationIntent) error {
 	if i.Validate() != nil || i.Repository() != s.Repository {
@@ -961,8 +974,23 @@ func TestPostgresPublishConcurrencyRollbackAndUnknownCommitReal(t *testing.T) {
 	}
 	pBlackhole.config.Database = p.config.Database
 	defer pBlackhole.Close()
+	_ = attachCommitBlackhole(pBlackhole)
+	ambigReq := buildPublishReq(t, s, "ambig-k", "evt-ambig", []byte("ambig-payload"))
+	relBefore = trust.released
+	relCallsBefore = trust.releaseCalls
+	ambigCtx, ambigCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer ambigCancel()
+	if _, err := pBlackhole.Publish(ambigCtx, s, ambigReq); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("expected ErrOutcomeUnknown on dropped COMMIT, got %v", err)
+	}
+	if trust.released != relBefore || trust.releaseCalls != relCallsBefore {
+		t.Fatalf("ambiguous commit released transferred retention: released=%d->%d calls=%d->%d", relBefore, trust.released, relCallsBefore, trust.releaseCalls)
+	}
+}
+
+func attachCommitBlackhole(p *Postgres) *atomic.Bool {
 	var drop atomic.Bool
-	pBlackhole.config.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+	p.config.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
 		server, err := (&net.Dialer{}).DialContext(ctx, network, address)
 		if err != nil {
 			return nil, err
@@ -1006,16 +1034,415 @@ func TestPostgresPublishConcurrencyRollbackAndUnknownCommitReal(t *testing.T) {
 		}()
 		return client, nil
 	}
-	ambigReq := buildPublishReq(t, s, "ambig-k", "evt-ambig", []byte("ambig-payload"))
-	relBefore = trust.released
-	relCallsBefore = trust.releaseCalls
-	ambigCtx, ambigCancel := context.WithTimeout(ctx, 2*time.Second)
-	defer ambigCancel()
-	if _, err := pBlackhole.Publish(ambigCtx, s, ambigReq); !errors.Is(err, ErrOutcomeUnknown) {
-		t.Fatalf("expected ErrOutcomeUnknown on dropped COMMIT, got %v", err)
+	return &drop
+}
+
+func TestPostgresRefsAndOutboxReal(t *testing.T) {
+	p, c, trust := postgresPublishFixture(t)
+	trust.allowOps = map[string]bool{"cas-ref": true, "metadata-read": true, "ack-outbox": true}
+	ctx := context.Background()
+	s := Scope{Repository: [16]byte{0x11}, Principal: "principal-ref", Session: "sess-ref"}
+	otherRepo := Scope{Repository: [16]byte{0x22}, Principal: "principal-ref", Session: "sess-ref"}
+
+	// Require explicit InitializeRefSupportSchema before CASRef/GetRef.
+	req1 := buildPublishReq(t, s, "k-pub-1", "evt-01", []byte("target-1"))
+	if _, err := p.Publish(ctx, s, req1); err != nil {
+		t.Fatal(err)
 	}
-	if trust.released != relBefore || trust.releaseCalls != relCallsBefore {
-		t.Fatalf("ambiguous commit released transferred retention: released=%d->%d calls=%d->%d", relBefore, trust.released, relCallsBefore, trust.releaseCalls)
+	casPre := RefCAS{Name: "refs/heads/main", Expected: AbsentRef(), Target: req1.ID, Mutation: Mutation{Key: "k-ref-pre"}}
+	if _, err := p.CASRef(ctx, s, casPre); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("CASRef before InitializeRefSupportSchema: got %v, want ErrFailedPrecondition", err)
+	}
+	if _, err := p.GetRef(ctx, s, "refs/heads/main"); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("GetRef before InitializeRefSupportSchema: got %v, want ErrFailedPrecondition", err)
+	}
+	if err := p.InitializeRefSupportSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.InitializeRefSupportSchema(ctx); err != nil {
+		t.Fatalf("idempotent InitializeRefSupportSchema failed: %v", err)
+	}
+	// Verify scion_metadata v1 catalog fingerprint remains intact.
+	txMeta, err := c.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyPostgresDatabase(ctx, txMeta); err != nil {
+		_ = txMeta.Rollback(ctx)
+		t.Fatalf("VerifyPostgresDatabase failed after InitializeRefSupportSchema: %v", err)
+	}
+	_ = txMeta.Rollback(ctx)
+
+	// Missing ref fails ErrNotFound; unpublished target (or target in other repo) fails ErrFailedPrecondition.
+	if _, err := p.GetRef(ctx, s, "refs/heads/main"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing GetRef: got %v, want ErrNotFound", err)
+	}
+	otherReq := buildPublishReq(t, otherRepo, "k-other", "evt-other", []byte("other-repo"))
+	if _, err := p.Publish(ctx, otherRepo, otherReq); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.CASRef(ctx, s, RefCAS{Name: "refs/heads/main", Expected: AbsentRef(), Target: otherReq.ID, Mutation: Mutation{Key: "k-cross"}}); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("cross-repo unpublished target: got %v, want ErrFailedPrecondition", err)
+	}
+
+	// AbsentRef -> gen 0; opaque binary ref names preserved without normalization.
+	binName := "refs/bin\x00\xff"
+	cas0 := RefCAS{Name: binName, Expected: AbsentRef(), Target: req1.ID, Mutation: Mutation{Key: "k-pub-1"}}
+	// Same key under operation=2 (CASRef) does NOT collide with operation=1 (Publish).
+	v0, err := p.CASRef(ctx, s, cas0)
+	if err != nil || v0.Target != req1.ID || v0.Generation != 0 {
+		t.Fatalf("AbsentRef CASRef: got %+v err=%v", v0, err)
+	}
+	gotRef, err := p.GetRef(ctx, s, binName)
+	if err != nil || gotRef != v0 {
+		t.Fatalf("GetRef mismatch: got %+v err=%v want %+v", gotRef, err, v0)
+	}
+	// Duplicate AbsentRef fails ErrConflict.
+	if _, err := p.CASRef(ctx, s, RefCAS{Name: binName, Expected: AbsentRef(), Target: req1.ID, Mutation: Mutation{Key: "k-dup-abs"}}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate AbsentRef: got %v, want ErrConflict", err)
+	}
+
+	// Advance 0 -> 1 (req2), then same-target no-op 1 -> 2, then ABA rejection against stale (req1, 0).
+	req2 := buildPublishReq(t, s, "k-pub-2", "evt-02", []byte("target-2"), req1.ID)
+	if _, err := p.Publish(ctx, s, req2); err != nil {
+		t.Fatal(err)
+	}
+	v1, err := p.CASRef(ctx, s, RefCAS{Name: binName, Expected: ExistingRef(v0), Target: req2.ID, Mutation: Mutation{Key: "k-cas-1"}})
+	if err != nil || v1.Target != req2.ID || v1.Generation != 1 {
+		t.Fatalf("ExistingRef CASRef 0->1: got %+v err=%v", v1, err)
+	}
+	v2, err := p.CASRef(ctx, s, RefCAS{Name: binName, Expected: ExistingRef(v1), Target: req2.ID, Mutation: Mutation{Key: "k-cas-noop"}})
+	if err != nil || v2.Target != req2.ID || v2.Generation != 2 {
+		t.Fatalf("same-target CASRef 1->2: got %+v err=%v", v2, err)
+	}
+	// Move back to req1.ID at gen 3, then test ABA against stale (req1, 0).
+	v3, err := p.CASRef(ctx, s, RefCAS{Name: binName, Expected: ExistingRef(v2), Target: req1.ID, Mutation: Mutation{Key: "k-cas-aba-setup"}})
+	if err != nil || v3.Target != req1.ID || v3.Generation != 3 {
+		t.Fatalf("CASRef 2->3: got %+v err=%v", v3, err)
+	}
+	if _, err := p.CASRef(ctx, s, RefCAS{Name: binName, Expected: ExistingRef(v0), Target: req2.ID, Mutation: Mutation{Key: "k-aba"}}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("ABA CASRef succeeded: got %v, want ErrConflict", err)
+	}
+
+	// Exact replay of k-pub-1 returns original gen=0 despite ref now at gen=3!
+	replayed0, err := p.CASRef(ctx, s, cas0)
+	if err != nil || replayed0 != v0 {
+		t.Fatalf("replay after later ref updates: got %+v err=%v want %+v", replayed0, err, v0)
+	}
+	// Same mutation key with DIFFERENT Target conflicts BEFORE touching refs.
+	if _, err := p.CASRef(ctx, s, RefCAS{Name: binName, Expected: AbsentRef(), Target: req2.ID, Mutation: Mutation{Key: "k-pub-1"}}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("same key / different target: got %v, want ErrConflict", err)
+	}
+
+	// MaxUint64 overflow protection.
+	var maxPreGen [8]byte
+	binary.BigEndian.PutUint64(maxPreGen[:], math.MaxUint64-1)
+	if _, err := c.Exec(ctx, `INSERT INTO scion_metadata_refs.refs(repository, name, target, generation) VALUES($1,$2,$3,$4)`, s.Repository[:], []byte("refs/max"), mustMarshalID(t, req1.ID), maxPreGen[:]); err != nil {
+		t.Fatal(err)
+	}
+	vMax, err := p.CASRef(ctx, s, RefCAS{Name: "refs/max", Expected: ExistingRef(RefValue{Target: req1.ID, Generation: math.MaxUint64 - 1}), Target: req2.ID, Mutation: Mutation{Key: "k-to-max"}})
+	if err != nil || vMax.Generation != math.MaxUint64 {
+		t.Fatalf("CASRef to MaxUint64 failed: %+v %v", vMax, err)
+	}
+	if _, err := p.CASRef(ctx, s, RefCAS{Name: "refs/max", Expected: ExistingRef(vMax), Target: req1.ID, Mutation: Mutation{Key: "k-over-max"}}); !errors.Is(err, ErrResourceExhausted) {
+		t.Fatalf("MaxUint64 overflow: got %v, want ErrResourceExhausted", err)
+	}
+
+	// Outbox listing (bounded, repository-scoped, stable lex order with opaque cursor) + idempotent Ack,
+	// including binary \x00\xff EventID round-trip cursor pagination and cursor/bound validation.
+	req3 := buildPublishReq(t, s, "k-pub-3", "evt-03", []byte("target-3"), req2.ID)
+	if _, err := p.Publish(ctx, s, req3); err != nil {
+		t.Fatal(err)
+	}
+	reqBin := buildPublishReq(t, s, "k-pub-bin", EventID("evt-03\x00\xff"), []byte("target-bin"), req3.ID)
+	if _, err := p.Publish(ctx, s, reqBin); err != nil {
+		t.Fatal(err)
+	}
+	p1, err := p.ListOutbox(ctx, s, OutboxQuery{Limit: 2})
+	if err != nil || len(p1.Items) != 2 || p1.Items[0].ID != "evt-01" || p1.Items[1].ID != "evt-02" || p1.NextCursor == "" {
+		t.Fatalf("outbox page 1: %+v %v", p1, err)
+	}
+	if _, err := p.ListOutbox(ctx, otherRepo, OutboxQuery{Cursor: p1.NextCursor, Limit: 2}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("cross-repo cursor accepted: %v", err)
+	}
+	if _, err := p.ListOutbox(ctx, s, OutboxQuery{Cursor: "!!!bad-cursor", Limit: 2}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("malformed cursor accepted: %v", err)
+	}
+	if _, err := p.ListOutbox(ctx, s, OutboxQuery{Cursor: string(bytes.Repeat([]byte{'A'}, 195)), Limit: 2}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("oversized cursor accepted: %v", err)
+	}
+	// Flip unused trailing base64 bit (non-canonical encoding) or append padding '=' -> ErrInvalidArgument.
+	nonCanon := p1.NextCursor + "="
+	if _, err := p.ListOutbox(ctx, s, OutboxQuery{Cursor: nonCanon, Limit: 2}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("padded non-canonical cursor accepted: %v", err)
+	}
+	p2, err := p.ListOutbox(ctx, s, OutboxQuery{Cursor: p1.NextCursor, Limit: 1})
+	if err != nil || len(p2.Items) != 1 || p2.Items[0].ID != "evt-03" || p2.NextCursor == "" {
+		t.Fatalf("outbox page 2: %+v %v", p2, err)
+	}
+	p3, err := p.ListOutbox(ctx, s, OutboxQuery{Cursor: p2.NextCursor, Limit: 2})
+	if err != nil || len(p3.Items) != 1 || p3.Items[0].ID != EventID("evt-03\x00\xff") || p3.NextCursor != "" {
+		t.Fatalf("outbox binary cursor page 3: %+v %v", p3, err)
+	}
+	// Ack evt-02 twice (idempotent), verify evt-02 disappears from unacked listing but publication/mutation/event remain permanent.
+	if err := p.AckOutbox(ctx, s, "evt-02"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.AckOutbox(ctx, s, "evt-02"); err != nil {
+		t.Fatalf("duplicate AckOutbox failed: %v", err)
+	}
+	if err := p.AckOutbox(ctx, s, EventID("evt-03\x00\xff")); err != nil {
+		t.Fatalf("binary AckOutbox failed: %v", err)
+	}
+	if err := p.AckOutbox(ctx, otherRepo, "evt-02"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-repo AckOutbox succeeded: %v", err)
+	}
+	if err := p.AckOutbox(ctx, s, "evt-missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing AckOutbox: got %v, want ErrNotFound", err)
+	}
+	pAfterAck, err := p.ListOutbox(ctx, s, OutboxQuery{Limit: 10})
+	if err != nil || len(pAfterAck.Items) != 2 || pAfterAck.Items[0].ID != "evt-01" || pAfterAck.Items[1].ID != "evt-03" {
+		t.Fatalf("outbox after ack: %+v %v", pAfterAck, err)
+	}
+	// Ack did NOT erase publication, mutation status, or permanent (repo, event) binding.
+	if gotPub, err := p.GetPublication(ctx, s, req2.ID); err != nil || gotPub.Event != "evt-02" {
+		t.Fatalf("GetPublication after AckOutbox failed: %+v %v", gotPub, err)
+	}
+	if gotSt, err := p.GetPublicationStatus(ctx, s, "k-pub-2"); err != nil || gotSt.Result.Event != "evt-02" {
+		t.Fatalf("GetPublicationStatus after AckOutbox failed: %+v %v", gotSt, err)
+	}
+	if _, err := p.Publish(ctx, s, buildPublishReq(t, s, "k-reuse-ev", "evt-02", []byte("new-content"))); !errors.Is(err, ErrConflict) {
+		t.Fatalf("AckOutbox freed permanent event binding: %v", err)
+	}
+
+	// Authorization fail-closed checks (including denying CASRef/AckOutbox with metadata-read-only trust).
+	trust.denyAuthz = true
+	if _, err := p.GetRef(ctx, s, binName); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("denied GetRef: %v", err)
+	}
+	if _, err := p.ListOutbox(ctx, s, OutboxQuery{Limit: 1}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("denied ListOutbox: %v", err)
+	}
+	trust.denyAuthz = false
+	delete(trust.allowOps, "cas-ref")
+	if _, err := p.CASRef(ctx, s, RefCAS{Name: "refs/deny", Expected: AbsentRef(), Target: req1.ID, Mutation: Mutation{Key: "k-deny"}}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("metadata-read-only trust allowed CASRef: %v", err)
+	}
+	trust.allowOps["cas-ref"] = true
+
+	// Uniform boundary, nil/canceled context, and empty-principal checks across CASRef/GetRef/ListOutbox/AckOutbox.
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	emptyPrincipal := Scope{Repository: s.Repository}
+	tooLong1025 := string(bytes.Repeat([]byte{'a'}, 1025))
+	tooLongEvt129 := EventID(bytes.Repeat([]byte{'e'}, 129))
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"CASRef/nil-ctx", func() error { _, e := p.CASRef(nil, s, cas0); return e }(), ErrInvalidArgument},
+		{"GetRef/nil-ctx", func() error { _, e := p.GetRef(nil, s, binName); return e }(), ErrInvalidArgument},
+		{"ListOutbox/nil-ctx", func() error { _, e := p.ListOutbox(nil, s, OutboxQuery{Limit: 1}); return e }(), ErrInvalidArgument},
+		{"AckOutbox/nil-ctx", p.AckOutbox(nil, s, "evt-01"), ErrInvalidArgument},
+		{"CASRef/canceled", func() error { _, e := p.CASRef(canceledCtx, s, cas0); return e }(), context.Canceled},
+		{"GetRef/canceled", func() error { _, e := p.GetRef(canceledCtx, s, binName); return e }(), context.Canceled},
+		{"ListOutbox/canceled", func() error { _, e := p.ListOutbox(canceledCtx, s, OutboxQuery{Limit: 1}); return e }(), context.Canceled},
+		{"AckOutbox/canceled", p.AckOutbox(canceledCtx, s, "evt-01"), context.Canceled},
+		{"CASRef/empty-principal", func() error { _, e := p.CASRef(ctx, emptyPrincipal, cas0); return e }(), ErrPermissionDenied},
+		{"GetRef/empty-principal", func() error { _, e := p.GetRef(ctx, emptyPrincipal, binName); return e }(), ErrPermissionDenied},
+		{"ListOutbox/empty-principal", func() error {
+			_, e := p.ListOutbox(ctx, emptyPrincipal, OutboxQuery{Limit: 1})
+			return e
+		}(), ErrPermissionDenied},
+		{"AckOutbox/empty-principal", p.AckOutbox(ctx, emptyPrincipal, "evt-01"), ErrPermissionDenied},
+		{"CASRef/oversize-name", func() error {
+			_, e := p.CASRef(ctx, s, RefCAS{Name: tooLong1025, Expected: AbsentRef(), Target: req1.ID, Mutation: Mutation{Key: "k-len"}})
+			return e
+		}(), ErrInvalidArgument},
+		{"CASRef/oversize-key", func() error {
+			_, e := p.CASRef(ctx, s, RefCAS{Name: "refs/len", Expected: AbsentRef(), Target: req1.ID, Mutation: Mutation{Key: tooLong1025}})
+			return e
+		}(), ErrInvalidArgument},
+		{"GetRef/oversize-name", func() error { _, e := p.GetRef(ctx, s, tooLong1025); return e }(), ErrInvalidArgument},
+		{"ListOutbox/limit-0", func() error { _, e := p.ListOutbox(ctx, s, OutboxQuery{Limit: 0}); return e }(), ErrInvalidArgument},
+		{"ListOutbox/limit-257", func() error { _, e := p.ListOutbox(ctx, s, OutboxQuery{Limit: 257}); return e }(), ErrInvalidArgument},
+		{"AckOutbox/empty-evt", p.AckOutbox(ctx, s, ""), ErrInvalidArgument},
+		{"AckOutbox/oversize-evt", p.AckOutbox(ctx, s, tooLongEvt129), ErrInvalidArgument},
+	} {
+		if !errors.Is(tc.err, tc.want) {
+			t.Fatalf("%s: got %v, want %v", tc.name, tc.err, tc.want)
+		}
+	}
+
+	// Ref schema drift (version, dropped PK, silent-discard trigger) fails closed.
+	if _, err := c.Exec(ctx, `CREATE FUNCTION scion_metadata_refs.drop_ref() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$; CREATE TRIGGER drop_ref BEFORE INSERT ON scion_metadata_refs.refs FOR EACH ROW EXECUTE FUNCTION scion_metadata_refs.drop_ref()`); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.InitializeRefSupportSchema(ctx); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("trigger drift on refs schema accepted: %v", err)
+	}
+	if _, err := p.CASRef(ctx, s, RefCAS{Name: "refs/trigger", Expected: AbsentRef(), Target: req1.ID, Mutation: Mutation{Key: "k-trig"}}); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("CASRef on trigger-drifted refs schema: got %v, want ErrFailedPrecondition", err)
+	}
+	if _, err := p.GetRef(ctx, s, binName); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("GetRef on drifted refs schema: %v", err)
+	}
+}
+
+func TestPostgresRefsAndOutboxConcurrencyRollbackAndUnknownCommitReal(t *testing.T) {
+	p, _, trust := postgresPublishFixture(t)
+	trust.allowOps = map[string]bool{"cas-ref": true, "metadata-read": true, "ack-outbox": true}
+	ctx := context.Background()
+	if err := p.InitializeRefSupportSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s := Scope{Repository: [16]byte{0x33}, Principal: "principal-conc", Session: "sess-conc"}
+	r1 := buildPublishReq(t, s, "c-pub-1", "c-evt-1", []byte("c-1"))
+	r2 := buildPublishReq(t, s, "c-pub-2", "c-evt-2", []byte("c-2"), r1.ID)
+	if _, err := p.Publish(ctx, s, r1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Publish(ctx, s, r2); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Concurrent AbsentRef race: exactly 1 succeeds, remaining 3 fail ErrConflict.
+	const n = 4
+	var wg sync.WaitGroup
+	wg.Add(n)
+	errs := make([]error, n)
+	vals := make([]RefValue, n)
+	for i := 0; i < n; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			vals[i], errs[i] = p.CASRef(ctx, s, RefCAS{Name: "refs/race-abs", Expected: AbsentRef(), Target: r1.ID, Mutation: Mutation{Key: fmt.Sprintf("abs-%d", i)}})
+		}()
+	}
+	wg.Wait()
+	wins := 0
+	var winner RefValue
+	for i := 0; i < n; i++ {
+		if errs[i] == nil {
+			wins++
+			winner = vals[i]
+		} else if !errors.Is(errs[i], ErrConflict) {
+			t.Fatalf("unexpected AbsentRef race err[%d]: %v", i, errs[i])
+		}
+	}
+	if wins != 1 || winner.Generation != 0 {
+		t.Fatalf("AbsentRef race expected 1 winner at gen=0, got wins=%d winner=%+v", wins, winner)
+	}
+
+	// 2) Concurrent ExistingRef stale-writer race: exactly 1 wins (gen=1), 3 get ErrConflict.
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			vals[i], errs[i] = p.CASRef(ctx, s, RefCAS{Name: "refs/race-abs", Expected: ExistingRef(winner), Target: r2.ID, Mutation: Mutation{Key: fmt.Sprintf("ext-%d", i)}})
+		}()
+	}
+	wg.Wait()
+	wins = 0
+	for i := 0; i < n; i++ {
+		if errs[i] == nil {
+			wins++
+			if vals[i].Generation != 1 || vals[i].Target != r2.ID {
+				t.Fatalf("winner mismatch: %+v", vals[i])
+			}
+		} else if !errors.Is(errs[i], ErrConflict) {
+			t.Fatalf("unexpected ExistingRef race err[%d]: %v", i, errs[i])
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("ExistingRef race expected 1 winner, got %d", wins)
+	}
+
+	// 2b) Concurrent identical (key, digest) retries under BOTH AbsentRef and ExistingRef:
+	// all N=4 goroutines must succeed and return the identical RefValue!
+	identicalAbsReq := RefCAS{Name: "refs/retry-abs", Expected: AbsentRef(), Target: r1.ID, Mutation: Mutation{Key: "retry-abs-k"}}
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		i := i
+		go func() { defer wg.Done(); vals[i], errs[i] = p.CASRef(ctx, s, identicalAbsReq) }()
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if errs[i] != nil || vals[i] != vals[0] || vals[0].Generation != 0 || vals[0].Target != r1.ID {
+			t.Fatalf("concurrent identical AbsentRef retry[%d]: got %+v err=%v want %+v", i, vals[i], errs[i], vals[0])
+		}
+	}
+	identicalExtReq := RefCAS{Name: "refs/retry-abs", Expected: ExistingRef(vals[0]), Target: r2.ID, Mutation: Mutation{Key: "retry-ext-k"}}
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		i := i
+		go func() { defer wg.Done(); vals[i], errs[i] = p.CASRef(ctx, s, identicalExtReq) }()
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if errs[i] != nil || vals[i] != vals[0] || vals[0].Generation != 1 || vals[0].Target != r2.ID {
+			t.Fatalf("concurrent identical ExistingRef retry[%d]: got %+v err=%v want %+v", i, vals[i], errs[i], vals[0])
+		}
+	}
+
+	// 3) Concurrent AckOutbox on same event succeeds idempotently for all goroutines.
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			errs[i] = p.AckOutbox(ctx, s, "c-evt-1")
+		}()
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("concurrent AckOutbox[%d]: %v", i, e)
+		}
+	}
+
+	// 4) Rollback via Recheck failure leaves ref and outbox untouched.
+	trust.denyRecheck = true
+	if _, err := p.CASRef(ctx, s, RefCAS{Name: "refs/race-abs", Expected: ExistingRef(RefValue{Target: r2.ID, Generation: 1}), Target: r1.ID, Mutation: Mutation{Key: "rb-cas"}}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("CASRef Recheck denial: %v", err)
+	}
+	if err := p.AckOutbox(ctx, s, "c-evt-2"); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("AckOutbox Recheck denial: %v", err)
+	}
+	trust.denyRecheck = false
+	if cur, err := p.GetRef(ctx, s, "refs/race-abs"); err != nil || cur.Generation != 1 || cur.Target != r2.ID {
+		t.Fatalf("rolled-back CASRef mutated state: %+v %v", cur, err)
+	}
+	if page, err := p.ListOutbox(ctx, s, OutboxQuery{Limit: 10}); err != nil || len(page.Items) != 1 || page.Items[0].ID != "c-evt-2" {
+		t.Fatalf("rolled-back AckOutbox mutated outbox: %+v %v", page, err)
+	}
+
+	// 5) Ambiguous commit returns ErrOutcomeUnknown for both CASRef and AckOutbox.
+	pBlackhole, err := OpenPostgres(ctx, os.Getenv("SCION_POSTGRES_TEST_DSN"), trust, trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pBlackhole.config.Database = p.config.Database
+	defer pBlackhole.Close()
+	_ = attachCommitBlackhole(pBlackhole)
+	ambigCtx1, c1 := context.WithTimeout(ctx, 2*time.Second)
+	defer c1()
+	if _, err := pBlackhole.CASRef(ambigCtx1, s, RefCAS{Name: "refs/ambig", Expected: AbsentRef(), Target: r1.ID, Mutation: Mutation{Key: "ambig-cas"}}); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("expected ErrOutcomeUnknown on CASRef dropped commit, got %v", err)
+	}
+	pBlackhole2, err := OpenPostgres(ctx, os.Getenv("SCION_POSTGRES_TEST_DSN"), trust, trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pBlackhole2.config.Database = p.config.Database
+	defer pBlackhole2.Close()
+	_ = attachCommitBlackhole(pBlackhole2)
+	ambigCtx2, c2 := context.WithTimeout(ctx, 2*time.Second)
+	defer c2()
+	if err := pBlackhole2.AckOutbox(ambigCtx2, s, "c-evt-2"); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("expected ErrOutcomeUnknown on AckOutbox dropped commit, got %v", err)
 	}
 }
 
