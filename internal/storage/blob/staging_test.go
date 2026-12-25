@@ -552,3 +552,166 @@ func TestStagingValidationAuthzAndBounds(t *testing.T) {
 		t.Fatalf("denied SweepExpired did not fail closed: %v", err)
 	}
 }
+
+type stageRepoReach struct {
+	mu        sync.Mutex
+	reachable map[[16]byte]map[model.BlobID]bool
+}
+
+func (r *stageRepoReach) IsReachable(ctx context.Context, repo [16]byte, id model.BlobID) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reachable[repo][id], nil
+}
+
+func TestStagingMultiRepoSharedBlobPublishedReclaimUploadTTLZeroByteAndClose(t *testing.T) {
+	// 1. Multi-repo shared content-addressed blobs (including 0-byte blob) do not conflict,
+	// leak cross-repo existence, or delete backing storage while another repo still references/reaches it.
+	auth := &stageTestAuth{deny: make(map[StageAction]bool)}
+	reach := &stageRepoReach{reachable: make(map[[16]byte]map[model.BlobID]bool)}
+	del := &stageTestDeleter{deleted: make(map[model.BlobID]int)}
+	now := &atomic.Int64{}
+	now.Store(1700000000000)
+	opts := DefaultStageOptions()
+	opts.MaxTrackedBlobs = 4
+	opts.MaxUploadTTL = 2 * time.Second
+	l, err := NewStagingLifecycle(auth, reach, del, func() (time.Time, error) {
+		return time.UnixMilli(now.Load()), nil
+	}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repoA := StageScope{Repository: [16]byte{0x0a}, Principal: "alice", Session: "sa"}
+	repoB := StageScope{Repository: [16]byte{0x0b}, Principal: "bob", Session: "sb"}
+	emptyID := stageBlobID(t, []byte{})
+	sharedID := stageBlobID(t, []byte("shared-license"))
+	csB := stageChangesetID(t, "cs-repo-b")
+
+	// Repo A stages and marks 0-byte blob uploaded; re-marking 0-byte blob with non-zero size must fail ErrCorruptData.
+	if err := l.BeginStage(context.Background(), repoA, emptyID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.MarkUploaded(context.Background(), repoA, emptyID, 0, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.MarkUploaded(context.Background(), repoA, emptyID, 5, time.Second); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("expected ErrCorruptData overwriting 0-byte blob size, got %v", err)
+	}
+
+	// Repo B must NOT observe ErrConflict or existence from Repo A for the identical emptyID/sharedID.
+	if _, err := l.Status(context.Background(), repoB, emptyID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-repo Status leaked existence: %v", err)
+	}
+	if err := l.BeginStage(context.Background(), repoB, emptyID); err != nil {
+		t.Fatalf("cross-repo BeginStage failed: %v", err)
+	}
+	if _, err := l.MarkUploaded(context.Background(), repoB, emptyID, 0, 5*time.Second); err != nil {
+		t.Fatalf("cross-repo MarkUploaded failed: %v", err)
+	}
+	leaseB, err := l.AcquireRetention(context.Background(), repoB, emptyID, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := leaseB.Transfer(context.Background(), csB); err != nil {
+		t.Fatal(err)
+	}
+	reach.mu.Lock()
+	reach.reachable[repoB.Repository] = map[model.BlobID]bool{emptyID: true}
+	reach.mu.Unlock()
+
+	// Repo A's grace expires -> logical sweep deletes repoA's entry without physically deleting shared emptyID!
+	now.Add(2000)
+	resA, err := l.SweepExpired(context.Background(), repoA, 10)
+	if err != nil || resA.Deleted != 1 || del.deleted[emptyID] != 0 {
+		t.Fatalf("shared backing blob deleted while repoB active: res=%+v del=%+v err=%v", resA, del.deleted, err)
+	}
+
+	// 2. Sequential publication of > MaxTrackedBlobs (4) blobs reclaims old StagePublished entries without ErrResourceExhausted,
+	// AND Repo B's reclaimed published emptyID remains protected from later Repo A physical delete via cross-repo ReachabilityChecker.
+	for i := 0; i < 8; i++ {
+		id := stageBlobID(t, []byte{byte(i), 'p', 'u', 'b'})
+		if _, err := l.MarkUploaded(context.Background(), repoB, id, 4, time.Second); err != nil {
+			t.Fatalf("MarkUploaded %d after published reclaim failed: %v", i, err)
+		}
+		lease, err := l.AcquireRetention(context.Background(), repoB, id, time.Minute)
+		if err != nil {
+			t.Fatalf("AcquireRetention %d failed: %v", i, err)
+		}
+		if err := lease.Transfer(context.Background(), stageChangesetID(t, string(rune('a'+i)))); err != nil {
+			t.Fatalf("Transfer %d failed: %v", i, err)
+		}
+		reach.mu.Lock()
+		reach.reachable[repoB.Repository][id] = true
+		reach.mu.Unlock()
+	}
+
+	// Re-stage & expire emptyID in repoA AFTER repoB's published entry was reclaimed: physical deleter STILL skipped!
+	if _, err := l.MarkUploaded(context.Background(), repoA, emptyID, 0, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	now.Add(1500)
+	if resA2, err := l.SweepExpired(context.Background(), repoA, 10); err != nil || resA2.Deleted != 1 || del.deleted[emptyID] != 0 {
+		t.Fatalf("shared backing blob deleted after repoB published entry reclaimed: res=%+v del=%+v err=%v", resA2, del.deleted, err)
+	}
+
+	// 3. Abandoned BeginStage upload expires after MaxUploadTTL (2s) and is physically deleted when unreferenced anywhere.
+	if err := l.BeginStage(context.Background(), repoA, sharedID); err != nil {
+		t.Fatal(err)
+	}
+	resUpload, err := l.SweepExpired(context.Background(), repoA, 10)
+	if err != nil || resUpload.Deleted != 0 || resUpload.SkippedPinned != 1 {
+		t.Fatalf("active upload before MaxUploadTTL swept unexpectedly: %+v err=%v", resUpload, err)
+	}
+	now.Add(2500)
+	resUpload, err = l.SweepExpired(context.Background(), repoA, 10)
+	if err != nil || resUpload.Deleted != 1 || del.deleted[sharedID] != 1 {
+		t.Fatalf("abandoned BeginStage upload not swept after MaxUploadTTL: %+v del=%+v err=%v", resUpload, del.deleted, err)
+	}
+
+	// 4. Nil-receiver safety across all methods + Close() rejects subsequent ops with ErrClosed.
+	var nilL *StagingLifecycle
+	if err := nilL.BeginStage(context.Background(), repoA, sharedID); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("nil BeginStage: %v", err)
+	}
+	if _, err := nilL.MarkUploaded(context.Background(), repoA, sharedID, 1, time.Second); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("nil MarkUploaded: %v", err)
+	}
+	if _, err := nilL.AcquireRetention(context.Background(), repoA, sharedID, time.Second); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("nil AcquireRetention: %v", err)
+	}
+	if _, err := nilL.Status(context.Background(), repoA, sharedID); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("nil Status: %v", err)
+	}
+	if _, err := nilL.SweepExpired(context.Background(), repoA, 1); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("nil SweepExpired: %v", err)
+	}
+	if err := nilL.Close(); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("nil Close: %v", err)
+	}
+
+	if err := l.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatalf("idempotent Close failed: %v", err)
+	}
+	if err := l.BeginStage(context.Background(), repoA, sharedID); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed on BeginStage after Close, got %v", err)
+	}
+	if _, err := l.MarkUploaded(context.Background(), repoA, sharedID, 1, time.Second); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed on MarkUploaded after Close, got %v", err)
+	}
+	if _, err := l.AcquireRetention(context.Background(), repoA, sharedID, time.Second); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed on AcquireRetention after Close, got %v", err)
+	}
+	if _, err := l.Status(context.Background(), repoA, sharedID); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed on Status after Close, got %v", err)
+	}
+	if _, err := l.SweepExpired(context.Background(), repoA, 1); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed on SweepExpired after Close, got %v", err)
+	}
+}
