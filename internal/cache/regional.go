@@ -431,8 +431,8 @@ func (r *RegionalCache) runUpstreamFetch(fetchCtx context.Context, call *infligh
 			delete(r.inflight, call.key)
 		}
 		r.mu.Unlock()
-		close(call.done)
 		r.leaveOp()
+		close(call.done)
 	}()
 
 	// Recheck local cache in case a sibling fetch completed right before dispatch.
