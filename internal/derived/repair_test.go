@@ -1063,3 +1063,81 @@ type repairTestRebuildAuth struct{}
 func (*repairTestRebuildAuth) AuthorizeRebuild(context.Context, metadata.Scope, derived.RebuildAction, derived.Key) error {
 	return nil
 }
+
+func TestRepairBlocksMissingChildOnQuarantinedParentAndRejectsUnverifiedDependent(t *testing.T) {
+	ctx := context.Background()
+	scope, _, meta, loader, storeV1, eval, rm, _, _ := repairTestSetupTreeStack(t)
+	treeV1 := derived.Key{Kind: "TREE", Version: 1}
+
+	cs1 := repairTestChangeset(t, scope.Repository, nil, "p.txt", model.SetRegular, 40, "p")
+	id1 := loader.add(t, cs1)
+	cs2 := repairTestChangeset(t, scope.Repository, []model.ChangesetID{id1}, "c.txt", model.SetRegular, 41, "c")
+	id2 := loader.add(t, cs2)
+
+	did1 := metadata.DerivedIdentity{Repository: scope.Repository, Changeset: id1, Kind: "TREE", Version: 1}
+	did2 := metadata.DerivedIdentity{Repository: scope.Repository, Changeset: id2, Kind: "TREE", Version: 1}
+
+	res1, _, err := eval.Evaluate(ctx, scope, did1, derived.ScheduleLazy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eval.Evaluate(ctx, scope, did2, derived.ScheduleLazy); err != nil {
+		t.Fatal(err)
+	}
+	page1, err := derived.ParseTreePageID(res1.Value.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Finding 2 (a+b): Corrupt parent backing page without priming m.quarantined, while child has valid page2.
+	// Inspect(IncludeParents: false, VerifyDeterministic: true) MUST catch parent via collectResults VerifyArtifact
+	// and MUST NOT mark child as Healthy.
+	storeV1.corruptPageByte(page1)
+	insp, err := rm.Inspect(ctx, scope, derived.InspectRequest{
+		Key:                 treeV1,
+		Targets:             []model.ChangesetID{id2},
+		IncludeParents:      false,
+		VerifyDeterministic: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if insp.Healthy != 0 || len(insp.Findings) != 1 || insp.Findings[0].Issue != derived.RepairIssueQuarantined {
+		t.Fatalf("expected unverified dependent flagged non-healthy when parent corrupt, got %+v", insp)
+	}
+
+	// Also verify missing parent causes VerifyDeterministic to refuse marking child Healthy.
+	meta.deleteForTest(did1)
+	inspMissingParent, err := rm.Inspect(ctx, scope, derived.InspectRequest{
+		Key:                 treeV1,
+		Targets:             []model.ChangesetID{id2},
+		IncludeParents:      true,
+		VerifyDeterministic: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inspMissingParent.Healthy != 0 || len(inspMissingParent.Findings) != 2 {
+		t.Fatalf("expected child not marked Healthy when parent is missing, got %+v", inspMissingParent)
+	}
+
+	// Finding 1: Delete child metadata so child is RepairIssueMissing while parent is quarantined in metadata,
+	// and run Repair(IncludeParents: false) WITHOUT RepairKey -> MUST fail closed with BlockedCount=1 and ErrRepairQuarantined.
+	meta.mu.Lock()
+	meta.quarantined[did1] = true
+	meta.mu.Unlock()
+	meta.deleteForTest(did2)
+
+	rep, repErr := rm.Repair(ctx, scope, derived.RepairRequest{
+		Key:            treeV1,
+		Targets:        []model.ChangesetID{id2},
+		Mode:           derived.ScheduleLazy,
+		IncludeParents: false,
+	})
+	if !errors.Is(repErr, derived.ErrRepairQuarantined) {
+		t.Fatalf("expected ErrRepairQuarantined when missing child has quarantined ancestor, got err=%v rep=%+v", repErr, rep)
+	}
+	if rep.BlockedCount != 1 || len(rep.Results) != 1 || rep.Results[0].Outcome != derived.RepairOutcomeBlockedQuarantined {
+		t.Fatalf("expected BlockedCount=1 RepairOutcomeBlockedQuarantined, got %+v", rep)
+	}
+}

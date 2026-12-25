@@ -398,7 +398,9 @@ func (m *RepairManager) ReadVerified(ctx context.Context, scope metadata.Scope, 
 			Reason:       "derived metadata result identity or value syntax mismatch",
 			Cause:        ErrRepairDigestMismatch,
 		}
-		_ = m.recordQuarantine(ctx, scope, ev)
+		if recErr := m.recordQuarantine(ctx, scope, ev); recErr != nil {
+			return metadata.DerivedResult{}, errors.Join(ErrRepairDigestMismatch, recErr)
+		}
 		return metadata.DerivedResult{}, ErrRepairDigestMismatch
 	}
 	if err := m.ports.ArtifactVerifier.VerifyArtifact(ctx, scope, res); err != nil {
@@ -575,26 +577,35 @@ func (m *RepairManager) Repair(ctx context.Context, scope metadata.Scope, req Re
 		}
 
 		// Missing outputs on an unquarantined key can be rebuilt directly at SourceKey
-		// when no separate fenced RepairKey is requested.
-		if !healthy && finding.Issue == RepairIssueMissing && !hasRepairKey && !m.hasQuarantinedAncestor(node, report.Findings) {
-			evalRes, err := m.rebuildAndVerifySingle(ctx, scope, node.id, req.Mode)
-			if err == nil {
-				verifiedVals[node.id] = evalRes
-				delete(failedNodes, node.id)
-				report.RebuiltCount++
-				report.Results = append(report.Results, RepairTargetResult{
-					SourceIdentity:  node.id,
-					EffectiveResult: evalRes,
-					Outcome:         RepairOutcomeRebuilt,
-					InitialIssue:    RepairIssueMissing,
-				})
-				continue
+		// when no separate fenced RepairKey is requested and no ancestor is quarantined/corrupt.
+		if !healthy && finding.Issue == RepairIssueMissing && !hasRepairKey {
+			qAnc, ancErr, checkErr := m.hasUnhealthyQuarantinedAncestor(ctx, scope, node, report.Findings)
+			if checkErr != nil {
+				return report, checkErr
 			}
-			if !errors.Is(err, metadata.ErrCorruptData) && !errors.Is(err, ErrRepairDigestMismatch) && !errors.Is(err, ErrRepairQuarantined) {
-				return report, err
+			if qAnc {
+				finding.Issue = RepairIssueQuarantined
+				finding.Err = ancErr
+			} else {
+				evalRes, err := m.rebuildAndVerifySingle(ctx, scope, node.id, req.Mode)
+				if err == nil {
+					verifiedVals[node.id] = evalRes
+					delete(failedNodes, node.id)
+					report.RebuiltCount++
+					report.Results = append(report.Results, RepairTargetResult{
+						SourceIdentity:  node.id,
+						EffectiveResult: evalRes,
+						Outcome:         RepairOutcomeRebuilt,
+						InitialIssue:    RepairIssueMissing,
+					})
+					continue
+				}
+				if !errors.Is(err, metadata.ErrCorruptData) && !errors.Is(err, ErrRepairDigestMismatch) && !errors.Is(err, ErrRepairQuarantined) {
+					return report, err
+				}
+				finding.Issue = RepairIssueQuarantined
+				finding.Err = err
 			}
-			finding.Issue = RepairIssueQuarantined
-			finding.Err = err
 		}
 
 		// Corrupt, quarantined, or digest-mismatched outputs require fenced repair into
@@ -911,48 +922,128 @@ func (m *RepairManager) inspectNode(
 
 	if verifyDeterministic {
 		if comp, ok := m.computers[node.reg.Key]; ok {
-			depRes, okDeps := m.collectResults(ctx, scope, node.depIDs, verifiedVals, failedNodes)
-			causalRes, okCausal := m.collectResults(ctx, scope, node.causalIDs, verifiedVals, failedNodes)
-			if okDeps && okCausal {
-				out, err := comp.Compute(ctx, NodeInput{
-					Scope:         scope,
+			depRes, depErr, okDeps, transientDepErr := m.collectResults(ctx, scope, node.depIDs, verifiedVals, failedNodes)
+			if transientDepErr != nil {
+				return RepairFinding{}, metadata.DerivedResult{}, false, transientDepErr
+			}
+			causalRes, causalErr, okCausal, transientCausalErr := m.collectResults(ctx, scope, node.causalIDs, verifiedVals, failedNodes)
+			if transientCausalErr != nil {
+				return RepairFinding{}, metadata.DerivedResult{}, false, transientCausalErr
+			}
+			if !okDeps || !okCausal {
+				prereqErr := depErr
+				if prereqErr == nil {
+					prereqErr = causalErr
+				}
+				issue := RepairIssueMissingArtifact
+				if errors.Is(prereqErr, metadata.ErrCorruptData) || errors.Is(prereqErr, ErrRepairQuarantined) || errors.Is(prereqErr, ErrRepairDigestMismatch) {
+					issue = RepairIssueQuarantined
+				}
+				return RepairFinding{
+					Identity:    node.id,
+					Issue:       issue,
+					StoredValue: res.Value,
+					HasStored:   true,
+					Err:         prereqErr,
+				}, metadata.DerivedResult{}, false, nil
+			}
+			out, err := comp.Compute(ctx, NodeInput{
+				Scope:         scope,
+				Identity:      node.id,
+				Registration:  clone(node.reg),
+				Changeset:     node.cs,
+				DepResults:    depRes,
+				CausalResults: causalRes,
+			})
+			if err != nil {
+				return RepairFinding{}, metadata.DerivedResult{}, false, err
+			}
+			if out.Value != res.Value {
+				ev := QuarantineEvidence{
 					Identity:      node.id,
-					Registration:  clone(node.reg),
-					Changeset:     node.cs,
-					DepResults:    depRes,
-					CausalResults: causalRes,
-				})
-				if err != nil {
-					return RepairFinding{}, metadata.DerivedResult{}, false, err
+					StoredResult:  res,
+					HasStored:     true,
+					ExpectedValue: out.Value,
+					HasExpected:   true,
+					Reason:        "stored derived digest disagrees with deterministic authoritative recomputation",
+					Cause:         ErrRepairDigestMismatch,
 				}
-				if out.Value != res.Value {
-					ev := QuarantineEvidence{
-						Identity:      node.id,
-						StoredResult:  res,
-						HasStored:     true,
-						ExpectedValue: out.Value,
-						HasExpected:   true,
-						Reason:        "stored derived digest disagrees with deterministic authoritative recomputation",
-						Cause:         ErrRepairDigestMismatch,
-					}
-					if recErr := m.recordQuarantine(ctx, scope, ev); recErr != nil {
-						return RepairFinding{}, metadata.DerivedResult{}, false, recErr
-					}
-					return RepairFinding{
-						Identity:      node.id,
-						Issue:         RepairIssueDigestMismatch,
-						StoredValue:   res.Value,
-						HasStored:     true,
-						ExpectedValue: out.Value,
-						HasExpected:   true,
-						Err:           ErrRepairDigestMismatch,
-					}, metadata.DerivedResult{}, false, nil
+				if recErr := m.recordQuarantine(ctx, scope, ev); recErr != nil {
+					return RepairFinding{}, metadata.DerivedResult{}, false, recErr
 				}
+				return RepairFinding{
+					Identity:      node.id,
+					Issue:         RepairIssueDigestMismatch,
+					StoredValue:   res.Value,
+					HasStored:     true,
+					ExpectedValue: out.Value,
+					HasExpected:   true,
+					Err:           ErrRepairDigestMismatch,
+				}, metadata.DerivedResult{}, false, nil
 			}
 		}
 	}
 
 	return RepairFinding{}, res, true, nil
+}
+
+// verifyStoredPrerequisite reads and artifact-verifies one prerequisite identity.
+// Missing entries return found=false with corruptErr=metadata.ErrNotFound; corrupt
+// or digest-mismatched entries are quarantined and return corruptErr != nil.
+func (m *RepairManager) verifyStoredPrerequisite(
+	ctx context.Context,
+	scope metadata.Scope,
+	id metadata.DerivedIdentity,
+) (res metadata.DerivedResult, found bool, corruptErr error, transientErr error) {
+	r, err := m.ports.Metadata.GetDerived(ctx, scope, id)
+	if err != nil {
+		if errors.Is(err, metadata.ErrNotFound) {
+			return metadata.DerivedResult{}, false, err, nil
+		}
+		if errors.Is(err, metadata.ErrCorruptData) {
+			ev := QuarantineEvidence{
+				Identity: id,
+				Reason:   "prerequisite derived mapping reported ErrCorruptData",
+				Cause:    err,
+			}
+			if recErr := m.recordQuarantine(ctx, scope, ev); recErr != nil {
+				return metadata.DerivedResult{}, false, nil, recErr
+			}
+			return metadata.DerivedResult{}, false, errors.Join(ErrRepairQuarantined, err), nil
+		}
+		return metadata.DerivedResult{}, false, nil, err
+	}
+	if r.Identity != id || r.Value.Validate() != nil {
+		ev := QuarantineEvidence{
+			Identity:     id,
+			StoredResult: r,
+			HasStored:    true,
+			Reason:       "prerequisite derived result identity or value syntax mismatch",
+			Cause:        ErrRepairDigestMismatch,
+		}
+		if recErr := m.recordQuarantine(ctx, scope, ev); recErr != nil {
+			return metadata.DerivedResult{}, false, nil, recErr
+		}
+		return metadata.DerivedResult{}, false, ErrRepairDigestMismatch, nil
+	}
+	if err := m.ports.ArtifactVerifier.VerifyArtifact(ctx, scope, r); err != nil {
+		if errors.Is(err, metadata.ErrCorruptData) || errors.Is(err, ErrRepairDigestMismatch) ||
+			errors.Is(err, ErrTreePage) || errors.Is(err, metadata.ErrNotFound) {
+			ev := QuarantineEvidence{
+				Identity:     id,
+				StoredResult: r,
+				HasStored:    true,
+				Reason:       "prerequisite derived artifact failed verification",
+				Cause:        errors.Join(ErrRepairDigestMismatch, err),
+			}
+			if recErr := m.recordQuarantine(ctx, scope, ev); recErr != nil {
+				return metadata.DerivedResult{}, false, nil, recErr
+			}
+			return metadata.DerivedResult{}, false, ev.Cause, nil
+		}
+		return metadata.DerivedResult{}, false, nil, err
+	}
+	return r, true, nil, nil
 }
 
 func (m *RepairManager) collectResults(
@@ -961,43 +1052,59 @@ func (m *RepairManager) collectResults(
 	ids []metadata.DerivedIdentity,
 	verifiedVals map[metadata.DerivedIdentity]metadata.DerivedResult,
 	failedNodes map[metadata.DerivedIdentity]bool,
-) ([]metadata.DerivedResult, bool) {
+) ([]metadata.DerivedResult, error, bool, error) {
 	if len(ids) == 0 {
-		return nil, true
+		return nil, nil, true, nil
 	}
 	out := make([]metadata.DerivedResult, len(ids))
 	for i, id := range ids {
 		if failedNodes[id] {
-			return nil, false
+			return nil, ErrRepairQuarantined, false, nil
 		}
-		if _, q := m.getQuarantined(id); q {
-			return nil, false
+		if ev, q := m.getQuarantined(id); q {
+			return nil, errors.Join(ErrRepairQuarantined, ev.Cause), false, nil
 		}
 		if r, ok := verifiedVals[id]; ok {
 			out[i] = r
 			continue
 		}
-		r, err := m.ports.Metadata.GetDerived(ctx, scope, id)
-		if err != nil || r.Identity != id || r.Value.Validate() != nil {
-			return nil, false
+		r, found, corruptErr, transientErr := m.verifyStoredPrerequisite(ctx, scope, id)
+		if transientErr != nil {
+			return nil, nil, false, transientErr
 		}
+		if !found {
+			return nil, corruptErr, false, nil
+		}
+		verifiedVals[id] = r
 		out[i] = r
 	}
-	return out, true
+	return out, nil, true, nil
 }
 
-func (m *RepairManager) hasQuarantinedAncestor(node *repairPlanNode, findings []RepairFinding) bool {
+func (m *RepairManager) hasUnhealthyQuarantinedAncestor(
+	ctx context.Context,
+	scope metadata.Scope,
+	node *repairPlanNode,
+	findings []RepairFinding,
+) (bool, error, error) {
 	for _, prereq := range node.allPrereqs {
-		if _, q := m.getQuarantined(prereq); q {
-			return true
+		if ev, q := m.getQuarantined(prereq); q {
+			return true, errors.Join(ErrRepairQuarantined, ev.Cause), nil
 		}
 		for _, f := range findings {
 			if f.Identity == prereq && (f.Issue == RepairIssueQuarantined || f.Issue == RepairIssueDigestMismatch || f.Issue == RepairIssueMissingArtifact) {
-				return true
+				return true, f.Err, nil
 			}
 		}
+		_, _, corruptErr, transientErr := m.verifyStoredPrerequisite(ctx, scope, prereq)
+		if transientErr != nil {
+			return false, nil, transientErr
+		}
+		if corruptErr != nil && !errors.Is(corruptErr, metadata.ErrNotFound) {
+			return true, corruptErr, nil
+		}
 	}
-	return false
+	return false, nil, nil
 }
 
 func (m *RepairManager) rebuildAndVerifySingle(
@@ -1021,7 +1128,9 @@ func (m *RepairManager) rebuildAndVerifySingle(
 			Reason:       "rebuilt artifact failed post-publish digest verification",
 			Cause:        errors.Join(ErrRepairDigestMismatch, err),
 		}
-		_ = m.recordQuarantine(ctx, scope, ev)
+		if recErr := m.recordQuarantine(ctx, scope, ev); recErr != nil {
+			return metadata.DerivedResult{}, errors.Join(ev.Cause, recErr)
+		}
 		return metadata.DerivedResult{}, ev.Cause
 	}
 	return res, nil
