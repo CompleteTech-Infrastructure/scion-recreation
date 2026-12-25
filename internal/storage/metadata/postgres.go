@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -258,6 +259,9 @@ func checkPostgresContext(ctx context.Context, p *Postgres) error {
 	if p.closed.Load() {
 		return ErrUnavailable
 	}
+	if nilDependency(p.auth) {
+		return ErrFailedPrecondition
+	}
 	return nil
 }
 
@@ -306,27 +310,41 @@ func (p *Postgres) runPostgresTx(ctx context.Context, beforeTx func() error, fn 
 // (scion_metadata_support) holding durable outbox delivery state without altering
 // the pinned scion_metadata v1 catalog fingerprint.
 func (p *Postgres) InitializePublicationSupportSchema(ctx context.Context) error {
+	return p.ensureSupportSchema(ctx, "scion_metadata_support", supportDDL, supportCatalogV1)
+}
+
+// InitializeRefSupportSchema installs the additive v1 support schema
+// (scion_metadata_refs) holding durable repository refs without altering the
+// pinned scion_metadata v1 catalog fingerprint.
+func (p *Postgres) InitializeRefSupportSchema(ctx context.Context) error {
+	return p.ensureSupportSchema(ctx, "scion_metadata_refs", refsDDL, refsCatalogV1)
+}
+
+func (p *Postgres) ensureSupportSchema(ctx context.Context, schema, ddl, catalogHash string) error {
 	if err := checkPostgresContext(ctx, p); err != nil {
 		return err
 	}
 	return p.runPostgresTx(ctx, nil, func(tx pgx.Tx) error {
 		var exists bool
-		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_catalog.pg_namespace WHERE nspname='scion_metadata_support')").Scan(&exists); err != nil {
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_catalog.pg_namespace WHERE nspname=$1)", schema).Scan(&exists); err != nil {
 			return postgresError(ctx)
 		}
 		if !exists {
-			if _, err := tx.Exec(ctx, supportDDL); err != nil {
+			if _, err := tx.Exec(ctx, ddl); err != nil {
 				return postgresError(ctx)
 			}
-			if _, err := tx.Exec(ctx, "INSERT INTO scion_metadata_support.schema_version VALUES(true,1,$1)", supportDDL); err != nil {
+			if _, err := tx.Exec(ctx, "INSERT INTO "+pgx.Identifier{schema, "schema_version"}.Sanitize()+" VALUES(true,1,$1)", ddl); err != nil {
 				return postgresError(ctx)
 			}
 		}
-		return verifySupportSchema(ctx, tx)
+		return verifyNamedSupportSchema(ctx, tx, schema, ddl, catalogHash)
 	})
 }
 
-const supportCatalogV1 = "460844e49dd0a253715ae629cb7a7dd336423a4f7c4e5603e2efb2223d748d2e"
+const (
+	supportCatalogV1 = "460844e49dd0a253715ae629cb7a7dd336423a4f7c4e5603e2efb2223d748d2e"
+	refsCatalogV1    = "1ed1e42bbc81cf8daad04d5e3045df4a396e490e19e43ccb3ca497b0399ce268"
+)
 
 const supportCatalogQuery = `SELECT coalesce(pg_catalog.jsonb_agg(v ORDER BY v::pg_catalog.text)::pg_catalog.text,'[]') FROM (
  SELECT pg_catalog.jsonb_build_array('table',c.relname,c.relkind,c.relpersistence,c.relrowsecurity,c.relforcerowsecurity) AS v
@@ -350,19 +368,27 @@ const supportCatalogQuery = `SELECT coalesce(pg_catalog.jsonb_agg(v ORDER BY v::
 ) s`
 
 func verifySupportSchema(ctx context.Context, tx pgx.Tx) error {
+	return verifyNamedSupportSchema(ctx, tx, "scion_metadata_support", supportDDL, supportCatalogV1)
+}
+
+func verifyRefSupportSchema(ctx context.Context, tx pgx.Tx) error {
+	return verifyNamedSupportSchema(ctx, tx, "scion_metadata_refs", refsDDL, refsCatalogV1)
+}
+
+func verifyNamedSupportSchema(ctx context.Context, tx pgx.Tx, schema, ddl, catalogHash string) error {
 	var version int
 	var definition string
-	if err := tx.QueryRow(ctx, "SELECT version, definition FROM scion_metadata_support.schema_version WHERE singleton").Scan(&version, &definition); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT version, definition FROM "+pgx.Identifier{schema, "schema_version"}.Sanitize()+" WHERE singleton").Scan(&version, &definition); err != nil {
 		return postgresSchemaError(ctx, err)
 	}
-	if version != 1 || definition != supportDDL {
+	if version != 1 || definition != ddl {
 		return ErrFailedPrecondition
 	}
 	var catalog string
-	if err := tx.QueryRow(ctx, supportCatalogQuery, "scion_metadata_support").Scan(&catalog); err != nil {
+	if err := tx.QueryRow(ctx, supportCatalogQuery, schema).Scan(&catalog); err != nil {
 		return postgresSchemaError(ctx, err)
 	}
-	if fmt.Sprintf("%x", sha256.Sum256([]byte(catalog))) != supportCatalogV1 {
+	if fmt.Sprintf("%x", sha256.Sum256([]byte(catalog))) != catalogHash {
 		return ErrFailedPrecondition
 	}
 	return nil
@@ -759,6 +785,365 @@ func (p *Postgres) GetPublicationStatus(ctx context.Context, s Scope, key string
 	}
 	return out, nil
 }
+
+func casRefIntentDigest(s Scope, r RefCAS) ([32]byte, error) {
+	rawTarget, err := r.Target.TypedID().MarshalBinary()
+	if err != nil {
+		return [32]byte{}, ErrInvalidArgument
+	}
+	b := []byte("CANOPY\x00POSTGRES-CAS-REF\x00V1\x00")
+	b = append(b, s.Repository[:]...)
+	b = append(b, r.Mutation.RequestDigest[:]...)
+	b = binary.BigEndian.AppendUint32(b, uint32(len(r.Name)))
+	b = append(b, r.Name...)
+	if r.Expected.exists {
+		rawExp, e := r.Expected.value.Target.TypedID().MarshalBinary()
+		if e != nil {
+			return [32]byte{}, ErrInvalidArgument
+		}
+		b = append(b, 1, 1)
+		b = append(b, rawExp...)
+		b = binary.BigEndian.AppendUint64(b, r.Expected.value.Generation)
+	} else {
+		b = append(b, 1, 0)
+	}
+	b = append(b, rawTarget...)
+	return sha256.Sum256(b), nil
+}
+
+func encodeRefResult(v RefValue) ([]byte, error) {
+	rawTarget, err := v.Target.TypedID().MarshalBinary()
+	if err != nil || len(rawTarget) != 35 {
+		return nil, ErrInvalidArgument
+	}
+	b := make([]byte, 0, 44)
+	b = append(b, 1)
+	b = append(b, rawTarget...)
+	return binary.BigEndian.AppendUint64(b, v.Generation), nil
+}
+
+func decodeRefResult(raw []byte) (RefValue, error) {
+	if len(raw) != 44 || raw[0] != 1 {
+		return RefValue{}, ErrCorruptData
+	}
+	target, err := model.ParseChangesetID(raw[1:36])
+	if err != nil {
+		return RefValue{}, ErrCorruptData
+	}
+	return RefValue{Target: target, Generation: binary.BigEndian.Uint64(raw[36:44])}, nil
+}
+
+func lookupMutationRef(ctx context.Context, tx pgx.Tx, s Scope, key string, expectedDigest [32]byte) (RefValue, bool, error) {
+	var digest, result []byte
+	err := tx.QueryRow(ctx, `SELECT digest, result FROM scion_metadata.mutations WHERE repository=$1 AND principal=$2 AND operation=2 AND mutation=$3`, s.Repository[:], []byte(s.Principal), []byte(key)).Scan(&digest, &result)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RefValue{}, false, nil
+	}
+	if err != nil {
+		return RefValue{}, false, postgresSchemaError(ctx, err)
+	}
+	if len(digest) != 32 {
+		return RefValue{}, false, ErrCorruptData
+	}
+	val, err := decodeRefResult(result)
+	if err != nil {
+		return RefValue{}, false, err
+	}
+	if !bytes.Equal(digest, expectedDigest[:]) {
+		return RefValue{}, false, ErrConflict
+	}
+	return val, true, nil
+}
+
+func recordMutationRef(ctx context.Context, tx pgx.Tx, s Scope, key string, digest [32]byte, val RefValue) (RefValue, error) {
+	encoded, err := encodeRefResult(val)
+	if err != nil {
+		return RefValue{}, err
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO scion_metadata.mutations(repository, principal, operation, mutation, digest, result) VALUES($1,$2,2,$3,$4,$5) ON CONFLICT DO NOTHING`, s.Repository[:], []byte(s.Principal), []byte(key), digest[:], encoded)
+	if err != nil {
+		return RefValue{}, postgresSchemaError(ctx, err)
+	}
+	if tag.RowsAffected() == 1 {
+		return val, nil
+	}
+	existing, found, err := lookupMutationRef(ctx, tx, s, key, digest)
+	if err != nil {
+		return RefValue{}, err
+	}
+	if !found {
+		return RefValue{}, ErrUnavailable
+	}
+	return existing, nil
+}
+
+func scanRefValue(ctx context.Context, tx pgx.Tx, repo [16]byte, name string, forUpdate bool) (*RefValue, error) {
+	q := `SELECT target, generation FROM scion_metadata_refs.refs WHERE repository=$1 AND name=$2`
+	if forUpdate {
+		q += ` FOR UPDATE`
+	}
+	var targetRaw, genRaw []byte
+	err := tx.QueryRow(ctx, q, repo[:], []byte(name)).Scan(&targetRaw, &genRaw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, postgresSchemaError(ctx, err)
+	}
+	target, err := model.ParseChangesetID(targetRaw)
+	if err != nil || len(genRaw) != 8 {
+		return nil, ErrCorruptData
+	}
+	return &RefValue{Target: target, Generation: binary.BigEndian.Uint64(genRaw)}, nil
+}
+
+func (p *Postgres) withCheckedTx(ctx context.Context, s Scope, op string, checkRefs, checkSupport bool, fn func(pgx.Tx) error) error {
+	return p.withAuthorizedTx(ctx, s, op, func(tx pgx.Tx) error {
+		if _, err := VerifyPostgresDatabase(ctx, tx); err != nil {
+			return err
+		}
+		if checkRefs {
+			if err := verifyRefSupportSchema(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if checkSupport {
+			if err := verifySupportSchema(ctx, tx); err != nil {
+				return err
+			}
+		}
+		return fn(tx)
+	})
+}
+
+// CASRef atomically checks the scoped mutation replay, verifies that Target is
+// durably published in s.Repository, compares (repository,name,target,generation),
+// advances generation via NextRef, and persists the updated ref + mutation result.
+func (p *Postgres) CASRef(ctx context.Context, s Scope, r RefCAS) (RefValue, error) {
+	if err := validatePrincipalScope(ctx, p, s); err != nil {
+		return RefValue{}, err
+	}
+	if err := r.Validate(); err != nil || len(r.Name) > SpannerMaxRefBytes || len(r.Mutation.Key) > MaxMutationKeyBytes {
+		return RefValue{}, ErrInvalidArgument
+	}
+	digest, err := casRefIntentDigest(s, r)
+	if err != nil {
+		return RefValue{}, err
+	}
+	rawTarget, err := r.Target.TypedID().MarshalBinary()
+	if err != nil {
+		return RefValue{}, ErrInvalidArgument
+	}
+	var out RefValue
+	err = p.withCheckedTx(ctx, s, "cas-ref", true, false, func(tx pgx.Tx) error {
+		if existing, found, e := lookupMutationRef(ctx, tx, s, r.Mutation.Key, digest); e != nil {
+			return e
+		} else if found {
+			out = existing
+			return nil
+		}
+		var published bool
+		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM scion_metadata.publications WHERE repository=$1 AND changeset=$2)`, s.Repository[:], rawTarget).Scan(&published); e != nil {
+			return postgresSchemaError(ctx, e)
+		}
+		if !published {
+			return ErrFailedPrecondition
+		}
+		actual, e := scanRefValue(ctx, tx, s.Repository, r.Name, true)
+		if e != nil {
+			return e
+		}
+		next, e := NextRef(r.Expected, actual, r.Target)
+		if e != nil {
+			return e
+		}
+		var genRaw [8]byte
+		binary.BigEndian.PutUint64(genRaw[:], next.Generation)
+		if actual == nil {
+			tag, ie := tx.Exec(ctx, `INSERT INTO scion_metadata_refs.refs(repository, name, target, generation) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, s.Repository[:], []byte(r.Name), rawTarget, genRaw[:])
+			if ie != nil {
+				return postgresSchemaError(ctx, ie)
+			}
+			if tag.RowsAffected() == 0 {
+				return ErrConflict
+			}
+		} else if _, ue := tx.Exec(ctx, `UPDATE scion_metadata_refs.refs SET target=$3, generation=$4 WHERE repository=$1 AND name=$2`, s.Repository[:], []byte(r.Name), rawTarget, genRaw[:]); ue != nil {
+			return postgresSchemaError(ctx, ue)
+		}
+		recorded, e := recordMutationRef(ctx, tx, s, r.Mutation.Key, digest, next)
+		if e != nil {
+			return e
+		}
+		out = recorded
+		return nil
+	})
+	if err != nil {
+		return RefValue{}, err
+	}
+	return out, nil
+}
+
+// GetRef returns the current RefValue for name in s.Repository after checking
+// scope authorization, catalog integrity, and ref schema integrity.
+func (p *Postgres) GetRef(ctx context.Context, s Scope, name string) (RefValue, error) {
+	if err := validatePrincipalScope(ctx, p, s); err != nil {
+		return RefValue{}, err
+	}
+	if len(name) == 0 || len(name) > SpannerMaxRefBytes {
+		return RefValue{}, ErrInvalidArgument
+	}
+	var out RefValue
+	var notFound bool
+	err := p.withCheckedTx(ctx, s, "metadata-read", true, false, func(tx pgx.Tx) error {
+		val, e := scanRefValue(ctx, tx, s.Repository, name, false)
+		if e != nil {
+			return e
+		}
+		if val == nil {
+			notFound = true
+			return nil
+		}
+		out = *val
+		return nil
+	})
+	if err != nil {
+		return RefValue{}, err
+	}
+	if notFound {
+		return RefValue{}, ErrNotFound
+	}
+	return out, nil
+}
+
+func encodeOutboxCursor(repo [16]byte, id EventID) string {
+	b := make([]byte, 0, 1+16+len(id))
+	b = append(b, 1)
+	b = append(b, repo[:]...)
+	b = append(b, id...)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func decodeOutboxCursor(repo [16]byte, cursor string) ([]byte, error) {
+	if cursor == "" {
+		return nil, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil || len(raw) < 1+16+1 || len(raw) > 1+16+MaxPublicationEventBytes || raw[0] != 1 || !bytes.Equal(raw[1:17], repo[:]) {
+		return nil, ErrInvalidArgument
+	}
+	return raw[17:], nil
+}
+
+// ListOutbox returns a bounded repository-scoped page of unacknowledged outbox
+// items ordered stably by event bytes using an opaque cursor.
+func (p *Postgres) ListOutbox(ctx context.Context, s Scope, q OutboxQuery) (OutboxPage, error) {
+	if err := validatePrincipalScope(ctx, p, s); err != nil {
+		return OutboxPage{}, err
+	}
+	if err := q.Validate(); err != nil {
+		return OutboxPage{}, err
+	}
+	afterEvent, err := decodeOutboxCursor(s.Repository, q.Cursor)
+	if err != nil {
+		return OutboxPage{}, err
+	}
+	var page OutboxPage
+	err = p.withCheckedTx(ctx, s, "metadata-read", false, true, func(tx pgx.Tx) error {
+		limit := int(q.Limit) + 1
+		var rows pgx.Rows
+		var e error
+		if afterEvent == nil {
+			rows, e = tx.Query(ctx, `SELECT event, changeset, publication FROM scion_metadata_support.outbox WHERE repository=$1 AND NOT acked ORDER BY event ASC LIMIT $2`, s.Repository[:], limit)
+		} else {
+			rows, e = tx.Query(ctx, `SELECT event, changeset, publication FROM scion_metadata_support.outbox WHERE repository=$1 AND NOT acked AND event > $2 ORDER BY event ASC LIMIT $3`, s.Repository[:], afterEvent, limit)
+		}
+		if e != nil {
+			return postgresSchemaError(ctx, e)
+		}
+		defer rows.Close()
+		items := make([]OutboxItem, 0, min(int(q.Limit), 64))
+		var next string
+		for rows.Next() {
+			var evtBytes, csBytes, pubBytes []byte
+			if se := rows.Scan(&evtBytes, &csBytes, &pubBytes); se != nil {
+				return postgresSchemaError(ctx, se)
+			}
+			csID, pe := model.ParseChangesetID(csBytes)
+			if pe != nil {
+				return ErrCorruptData
+			}
+			pub, pe := publicationFromRow(s.Repository, csID, pubBytes, evtBytes)
+			if pe != nil {
+				return pe
+			}
+			if len(items) == int(q.Limit) {
+				next = encodeOutboxCursor(s.Repository, items[len(items)-1].ID)
+				break
+			}
+			items = append(items, OutboxItem{ID: pub.Event, Publication: pub})
+		}
+		if re := rows.Err(); re != nil {
+			return postgresSchemaError(ctx, re)
+		}
+		page = OutboxPage{Items: items, NextCursor: next}
+		return nil
+	})
+	if err != nil {
+		return OutboxPage{}, err
+	}
+	return page, nil
+}
+
+// AckOutbox atomically and idempotently marks the existing repository outbox
+// item as acknowledged without deleting publication, mutation, or event state.
+func (p *Postgres) AckOutbox(ctx context.Context, s Scope, id EventID) error {
+	if err := validatePrincipalScope(ctx, p, s); err != nil {
+		return err
+	}
+	if len(id) == 0 || len(id) > MaxPublicationEventBytes {
+		return ErrInvalidArgument
+	}
+	var notFound bool
+	err := p.withCheckedTx(ctx, s, "ack-outbox", false, true, func(tx pgx.Tx) error {
+		var acked bool
+		e := tx.QueryRow(ctx, `SELECT acked FROM scion_metadata_support.outbox WHERE repository=$1 AND event=$2 FOR UPDATE`, s.Repository[:], []byte(id)).Scan(&acked)
+		if errors.Is(e, pgx.ErrNoRows) {
+			notFound = true
+			return nil
+		}
+		if e != nil {
+			return postgresSchemaError(ctx, e)
+		}
+		if acked {
+			return nil
+		}
+		ackTag, e := tx.Exec(ctx, `UPDATE scion_metadata_support.outbox SET acked=true WHERE repository=$1 AND event=$2`, s.Repository[:], []byte(id))
+		if e != nil {
+			return postgresSchemaError(ctx, e)
+		}
+		if ackTag.RowsAffected() != 1 {
+			return ErrFailedPrecondition
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if notFound {
+		return ErrNotFound
+	}
+	return nil
+}
+
+const refsDDL = `CREATE SCHEMA scion_metadata_refs;
+CREATE TABLE scion_metadata_refs.schema_version (
+ singleton boolean PRIMARY KEY CHECK(singleton), version integer NOT NULL, definition text NOT NULL);
+CREATE TABLE scion_metadata_refs.refs (
+ repository bytea NOT NULL CHECK(octet_length(repository)=16),
+ name bytea NOT NULL CHECK(octet_length(name) BETWEEN 1 AND 1024),
+ target bytea NOT NULL CHECK(octet_length(target)=35 AND substring(target from 1 for 3)=decode('000102','hex')),
+ generation bytea NOT NULL CHECK(octet_length(generation)=8),
+ PRIMARY KEY(repository, name));`
 
 const supportDDL = `CREATE SCHEMA scion_metadata_support;
 CREATE TABLE scion_metadata_support.schema_version (
