@@ -277,23 +277,41 @@ func objGrantWireGrant(issued IssuedGrant, sessionBinding [32]byte, token []byte
 	}
 }
 
-func objGrantMintToken(signerKey ed25519.PrivateKey, issued IssuedGrant, streamID, batchBinding, sessionBinding [32]byte) ([]byte, [32]byte, error) {
-	if len(signerKey) != ed25519.PrivateKeySize {
-		return nil, [32]byte{}, ErrObjectGrantUnavailable
-	}
-	b := make([]byte, 0, 192)
+func objGrantTokenPayload(issued IssuedGrant, streamID, batchBinding, sessionBinding [32]byte) []byte {
+	b := make([]byte, 0, len(objGrantTokenDomain)+5*32)
 	b = append(b, objGrantTokenDomain...)
 	b = append(b, issued.GrantID[:]...)
 	b = append(b, issued.ExactScopeBinding[:]...)
 	b = append(b, streamID[:]...)
 	b = append(b, batchBinding[:]...)
 	b = append(b, sessionBinding[:]...)
-	sig := ed25519.Sign(signerKey, b)
-	tok := append(b, sig...)
-	if len(tok) > MaxObjectGrantRetainedBatches {
-		return nil, [32]byte{}, ErrObjectGrantInvalid
+	return b
+}
+
+func objGrantMintToken(signerKey ed25519.PrivateKey, issued IssuedGrant, streamID, batchBinding, sessionBinding [32]byte) ([]byte, [32]byte, error) {
+	if len(signerKey) != ed25519.PrivateKeySize {
+		return nil, [32]byte{}, ErrObjectGrantUnavailable
 	}
+	payload := objGrantTokenPayload(issued, streamID, batchBinding, sessionBinding)
+	sig := ed25519.Sign(signerKey, payload)
+	tok := make([]byte, len(payload)+len(sig))
+	copy(tok, payload)
+	copy(tok[len(payload):], sig)
 	return tok, sha256.Sum256(tok), nil
+}
+
+func objGrantVerifyToken(pub ed25519.PublicKey, token []byte, issued IssuedGrant, streamID, batchBinding, sessionBinding [32]byte) bool {
+	if len(pub) != ed25519.PublicKeySize {
+		return false
+	}
+	payload := objGrantTokenPayload(issued, streamID, batchBinding, sessionBinding)
+	if len(token) != len(payload)+ed25519.SignatureSize {
+		return false
+	}
+	if !bytes.Equal(token[:len(payload)], payload) {
+		return false
+	}
+	return ed25519.Verify(pub, payload, token[len(payload):])
 }
 
 func objGrantVerifyDiscovery(ctx *commonv1.DiscoveryContext, repoBytes [16]byte) bool {
@@ -614,7 +632,12 @@ func objGrantAuthorizeChangesetOps(
 	if _, err := repoEngine.Evaluate(ctx, id, scope, polVer, RepositoryHistoryRead); err != nil {
 		return ErrObjectGrantDenied
 	}
-	for _, op := range snap.Operations {
+	for i, op := range snap.Operations {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		sel := PathSelector{Path: op.Path().Bytes()}
 		act := PathRead
 		if op.Tag() == model.Delete {
@@ -716,7 +739,7 @@ func (s *ObjectGrantService) verifyItemReachabilityAndSize(
 		if _, err := pathEngine.Evaluate(ctx, id, scope, head.Version, catRec.selection, PathList); err != nil {
 			return denied, nil
 		}
-		if catRec.manifestID != ([32]byte{}) && norm.pathSel.Root != catRec.selection.Root {
+		if norm.pathSel.Root != catRec.selection.Root || !bytes.Equal(norm.pathSel.Path, catRec.selection.Path) {
 			return denied, nil
 		}
 		sizeCap := min(s.cfg.ProjectionLogicalCap, MaxObjectGrantByteBudget)
@@ -821,10 +844,19 @@ func (s *ObjectGrantService) verifyItemReachabilityAndSize(
 		return denied, nil
 	}
 	hashed, err := model.HashChangeset(ctx, cs)
-	if err != nil || hashed != csID || cs.Snapshot().RepoID != scopeRepoBytes(scope) {
+	if err != nil {
+		if ctx.Err() != nil {
+			return denied, ctx.Err()
+		}
+		return denied, nil
+	}
+	if hashed != csID || cs.Snapshot().RepoID != scopeRepoBytes(scope) {
 		return denied, nil
 	}
 	if err := objGrantAuthorizeChangesetOps(ctx, repoEngine, pathEngine, id, scope, head.Version, cs); err != nil {
+		if ctx.Err() != nil {
+			return denied, ctx.Err()
+		}
 		return denied, nil
 	}
 	payloadSize := cs.PayloadSize()
@@ -873,6 +905,70 @@ func (s *ObjectGrantService) pruneExpiredStreamsLocked(nowMs int64, actorKey obj
 	return len(active)
 }
 
+func (s *ObjectGrantService) pruneAllExpiredStreamsLocked(nowMs int64) {
+	for id, st := range s.streams {
+		if nowMs < st.expiresAtMillis {
+			continue
+		}
+		delete(s.streams, id)
+		ak := objGrantActorSessionKey{scope: st.scope, principal: st.principal, sessionID: st.sessionID}
+		ids := s.actorIndex[ak]
+		active := ids[:0]
+		for _, existingID := range ids {
+			if existingID != id {
+				active = append(active, existingID)
+			}
+		}
+		if len(active) == 0 {
+			delete(s.actorIndex, ak)
+		} else {
+			s.actorIndex[ak] = active
+		}
+	}
+}
+
+func (s *ObjectGrantService) hasCapacityForNewStreamLocked(nowMs int64, actorKey objGrantActorSessionKey) bool {
+	if activeCount := s.pruneExpiredStreamsLocked(nowMs, actorKey); activeCount >= s.cfg.MaxSessionsPerActor {
+		return false
+	}
+	if len(s.streams) >= s.cfg.MaxRetainedStreams {
+		s.pruneAllExpiredStreamsLocked(nowMs)
+		if len(s.streams) >= s.cfg.MaxRetainedStreams {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *ObjectGrantService) rollbackInitialStream(streamID [32]byte, actorKey objGrantActorSessionKey, idemKey objGrantIdemKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.streams, streamID)
+	if ids, ok := s.actorIndex[actorKey]; ok {
+		kept := ids[:0]
+		for _, id := range ids {
+			if id != streamID {
+				kept = append(kept, id)
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.actorIndex, actorKey)
+		} else {
+			s.actorIndex[actorKey] = kept
+		}
+	}
+	if cur, ok := s.idempotency[idemKey]; ok && cur.streamID == streamID {
+		delete(s.idempotency, idemKey)
+		keptOrder := s.idemOrder[:0]
+		for _, k := range s.idemOrder {
+			if k != idemKey {
+				keptOrder = append(keptOrder, k)
+			}
+		}
+		s.idemOrder = keptOrder
+	}
+}
+
 func (s *ObjectGrantService) mintOutcomesForStream(
 	ctx context.Context,
 	scope RepositoryScope,
@@ -907,11 +1003,17 @@ func (s *ObjectGrantService) mintOutcomesForStream(
 			ExpectedPolicyVersion: &expPol,
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(err, ErrUnauthenticated) {
+				return nil, ErrUnauthenticated
+			}
 			if errors.Is(err, ErrPolicyConflict) || errors.Is(err, ErrPolicyRestartRequired) {
-				return objGrantFailureOutput(commonv1.GrantFailure_RESTART_REQUIRED), nil
+				return objGrantFailureOutput(commonv1.GrantFailure_RESTART_REQUIRED), ErrObjectGrantStale
 			}
 			if errors.Is(err, ErrPolicyFreshnessUnavailable) || errors.Is(err, ErrPolicyPersistence) {
-				return objGrantFailureOutput(commonv1.GrantFailure_UNAVAILABLE), nil
+				return objGrantFailureOutput(commonv1.GrantFailure_UNAVAILABLE), ErrObjectGrantUnavailable
 			}
 			outcomes[i] = &commonv1.ReadItemOutcome{
 				Index:   &idx,
@@ -921,7 +1023,7 @@ func (s *ObjectGrantService) mintOutcomesForStream(
 		}
 		tok, tokHash, err := objGrantMintToken(s.authority.signerKey, issued, st.streamID, st.batchBinding, sessionBinding)
 		if err != nil {
-			return objGrantFailureOutput(commonv1.GrantFailure_UNAVAILABLE), nil
+			return objGrantFailureOutput(commonv1.GrantFailure_UNAVAILABLE), ErrObjectGrantUnavailable
 		}
 		mintedRecords = append(mintedRecords, objGrantTokenRecord{
 			grant:           issued,
@@ -1182,11 +1284,7 @@ func (s *ObjectGrantService) handleInitialRead(
 		return s.mintOutcomesForStream(ctx, scope, actor, claims, reqID, audience, head, st)
 	}
 	actorKey := objGrantActorSessionKey{scope: scope, principal: claims.Principal, sessionID: claims.Session}
-	if activeCount := s.pruneExpiredStreamsLocked(nowMs, actorKey); activeCount >= s.cfg.MaxSessionsPerActor {
-		s.mu.Unlock()
-		return objGrantFailureOutput(commonv1.GrantFailure_RESOURCE_EXHAUSTED), ErrObjectGrantExhausted
-	}
-	if len(s.streams) >= s.cfg.MaxRetainedStreams {
+	if !s.hasCapacityForNewStreamLocked(nowMs, actorKey) {
 		s.mu.Unlock()
 		return objGrantFailureOutput(commonv1.GrantFailure_RESOURCE_EXHAUSTED), ErrObjectGrantExhausted
 	}
@@ -1213,13 +1311,9 @@ func (s *ObjectGrantService) handleInitialRead(
 		outcomes[i] = out
 	}
 
-	// Re-check policy head after external lookups before committing stream state.
-	latestHead, err := s.authority.store.CurrentPolicyHead(ctx, scope)
-	if err != nil {
-		return objGrantFailureOutput(commonv1.GrantFailure_UNAVAILABLE), ErrObjectGrantUnavailable
-	}
-	if latestHead.Version != head.Version || latestHead.Digest != head.Digest {
-		return objGrantFailureOutput(commonv1.GrantFailure_RESTART_REQUIRED), ErrObjectGrantStale
+	// Re-check policy head, revocation, and actor session after external lookups before committing stream state.
+	if failOut, err := s.recheckPostProbePolicyAndSession(ctx, scope, actor, head); err != nil {
+		return failOut, err
 	}
 
 	var streamID, batchBinding [32]byte
@@ -1271,7 +1365,7 @@ func (s *ObjectGrantService) handleInitialRead(
 		}
 		return s.mintOutcomesForStream(ctx, scope, actor, claims, reqID, audience, head, prevSt)
 	}
-	if activeCount := s.pruneExpiredStreamsLocked(nowMs, actorKey); activeCount >= s.cfg.MaxSessionsPerActor || len(s.streams) >= s.cfg.MaxRetainedStreams {
+	if !s.hasCapacityForNewStreamLocked(nowMs, actorKey) {
 		s.mu.Unlock()
 		return objGrantFailureOutput(commonv1.GrantFailure_RESOURCE_EXHAUSTED), ErrObjectGrantExhausted
 	}
@@ -1286,7 +1380,12 @@ func (s *ObjectGrantService) handleInitialRead(
 	s.idemOrder = append(s.idemOrder, idemKey)
 	s.mu.Unlock()
 
-	return s.mintOutcomesForStream(ctx, scope, actor, claims, reqID, audience, head, st)
+	out, mintErr := s.mintOutcomesForStream(ctx, scope, actor, claims, reqID, audience, head, st)
+	if mintErr != nil {
+		s.rollbackInitialStream(streamID, actorKey, idemKey)
+		return out, mintErr
+	}
+	return out, nil
 }
 
 func (s *ObjectGrantService) handleRenewRead(
@@ -1352,12 +1451,59 @@ func (s *ObjectGrantService) handleRenewRead(
 			continue
 		}
 		curOut, itemErr := s.verifyItemReachabilityAndSize(ctx, scope, claims, head, viewID, repoEngine, pathEngine, prev.selection)
-		if itemErr != nil || !curOut.allowed || curOut.logicalPayloadBytes != prev.logicalPayloadBytes {
+		if itemErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(itemErr, ErrObjectGrantUnavailable) {
+				return objGrantFailureOutput(commonv1.GrantFailure_UNAVAILABLE), ErrObjectGrantUnavailable
+			}
+			if errors.Is(itemErr, ErrObjectGrantExhausted) {
+				return objGrantFailureOutput(commonv1.GrantFailure_RESOURCE_EXHAUSTED), ErrObjectGrantExhausted
+			}
+			return objGrantFailureOutput(commonv1.GrantFailure_RESTART_REQUIRED), ErrObjectGrantStale
+		}
+		if !curOut.allowed || curOut.logicalPayloadBytes != prev.logicalPayloadBytes {
 			return objGrantFailureOutput(commonv1.GrantFailure_RESTART_REQUIRED), ErrObjectGrantStale
 		}
 	}
+	if failOut, err := s.recheckPostProbePolicyAndSession(ctx, scope, actor, head); err != nil {
+		return failOut, err
+	}
 
 	return s.mintOutcomesForStream(ctx, scope, actor, claims, reqID, audience, head, st)
+}
+
+func (s *ObjectGrantService) recheckPostProbePolicyAndSession(
+	ctx context.Context,
+	scope RepositoryScope,
+	actor VerifiedSession,
+	expected PolicyVersionRecord,
+) (*commonv1.IssueObjectGrantsOutput, error) {
+	latestHead, err := s.authority.store.CurrentPolicyHead(ctx, scope)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return objGrantFailureOutput(commonv1.GrantFailure_UNAVAILABLE), ErrObjectGrantUnavailable
+	}
+	if latestHead.Version != expected.Version || latestHead.Digest != expected.Digest {
+		return objGrantFailureOutput(commonv1.GrantFailure_RESTART_REQUIRED), ErrObjectGrantStale
+	}
+	revoked, err := s.authority.store.IsPolicyVersionRevoked(ctx, scope, latestHead.Version)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return objGrantFailureOutput(commonv1.GrantFailure_UNAVAILABLE), ErrObjectGrantUnavailable
+	}
+	if revoked {
+		return objGrantFailureOutput(commonv1.GrantFailure_RESTART_REQUIRED), ErrObjectGrantStale
+	}
+	if err := s.authority.checkActorSession(ctx, scope, actor); err != nil {
+		return nil, ErrUnauthenticated
+	}
+	return nil, nil
 }
 
 // VerifyObjectGrant enforces grants-v1 and security-v1 verification at serving
@@ -1424,13 +1570,19 @@ func (s *ObjectGrantService) VerifyObjectGrant(
 	if !found || !streamOK {
 		return VerifiedObjectGrant{}, ErrObjectGrantDenied
 	}
-	if tokRec.sessionBinding != expectedSessionBinding ||
+	if tokRec.grant.Audience != expectedAudience ||
+		tokRec.grant.Scope != scope ||
+		tokRec.sessionBinding != expectedSessionBinding ||
 		!bytes.Equal(rc.StreamSessionId, tokRec.streamSessionID[:]) ||
 		!bytes.Equal(rc.BatchBinding, tokRec.batchBinding[:]) ||
 		!bytes.Equal(grant.ExactScopeBinding, tokRec.grant.ExactScopeBinding[:]) ||
 		*grant.PolicyVersion != tokRec.grant.PolicyVersion ||
 		*grant.ExpiresUnixMillis != tokRec.grant.ExpiresAtMillis ||
 		!bytes.Equal(grant.EffectiveViewId, tokRec.grant.EffectiveViewID[:]) {
+		return VerifiedObjectGrant{}, ErrObjectGrantDenied
+	}
+	pub, pubOK := s.authority.signerKey.Public().(ed25519.PublicKey)
+	if !pubOK || !objGrantVerifyToken(pub, grant.OpaqueAuthorityToken, tokRec.grant, tokRec.streamSessionID, tokRec.batchBinding, tokRec.sessionBinding) {
 		return VerifiedObjectGrant{}, ErrObjectGrantDenied
 	}
 
@@ -1567,6 +1719,9 @@ func (s *ObjectGrantService) ReserveLogicalBytes(
 	}
 	if nowMs >= st.expiresAtMillis {
 		return nil, ErrObjectGrantStale
+	}
+	if st.consumedBytes+st.reservedBytes >= st.logicalByteBudget {
+		return nil, ErrObjectGrantExhausted
 	}
 	avail := st.logicalByteBudget - st.consumedBytes - st.reservedBytes
 	if amount > avail {

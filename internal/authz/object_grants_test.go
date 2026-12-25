@@ -22,11 +22,13 @@ import (
 	"canopy.local/canopy/internal/authz"
 	"canopy.local/canopy/internal/derived"
 	"canopy.local/canopy/internal/model"
+	"canopy.local/canopy/internal/storage/metadata"
 )
 
 type objGrantTestClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu            sync.Mutex
+	now           time.Time
+	failCountdown int
 }
 
 func newObjGrantTestClock(t time.Time) *objGrantTestClock { return &objGrantTestClock{now: t} }
@@ -34,6 +36,12 @@ func newObjGrantTestClock(t time.Time) *objGrantTestClock { return &objGrantTest
 func (c *objGrantTestClock) Now() (time.Time, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.failCountdown > 0 {
+		c.failCountdown--
+		if c.failCountdown == 0 {
+			return time.Time{}, errors.New("injected clock failure")
+		}
+	}
 	return c.now, nil
 }
 
@@ -112,6 +120,8 @@ type objGrantTestObjects struct {
 	mu         sync.Mutex
 	blobSizes  map[model.BlobID]uint64
 	changesets map[model.ChangesetID]model.Changeset
+	onBlobHook func()
+	blobErr    error
 	calls      atomic.Int64
 }
 
@@ -126,6 +136,16 @@ func (o *objGrantTestObjects) ResolveBlobSize(ctx context.Context, _ authz.Repos
 	o.calls.Add(1)
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	o.mu.Lock()
+	hook := o.onBlobHook
+	forcedErr := o.blobErr
+	o.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if forcedErr != nil {
+		return 0, forcedErr
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -1131,5 +1151,354 @@ func TestObjectGrantsQuotaIdempotencyAndConcurrencyRace(t *testing.T) {
 	}
 	if consumed, ok := env.service.ConsumedBytes(streamID); !ok || consumed != 24 {
 		t.Fatalf("expected ConsumedBytes=24, got %d (ok=%v)", consumed, ok)
+	}
+}
+
+func TestObjectGrantsRegressionProjectionSelectorsAudienceAndGlobalPrune(t *testing.T) {
+	env := newObjGrantTestEnv(t)
+	ctx := context.Background()
+	admin := env.mintActor(t, "admin", 9)
+	alice := env.mintActor(t, "alice", 1)
+	bob := env.mintActor(t, "bob", 2)
+
+	snap := authz.PolicySnapshot{
+		Repository: authz.RepositoryPolicy{
+			Scope:   env.scope,
+			Version: 0,
+			Roles: []authz.RepositoryRole{
+				{Name: "admin", Allow: []authz.RepositoryCapability{authz.RepositoryAdmin, authz.RepositoryRead, authz.RepositoryMetadataRead, authz.RepositoryHistoryRead}},
+				{Name: "reader", Allow: []authz.RepositoryCapability{authz.RepositoryRead, authz.RepositoryMetadataRead, authz.RepositoryHistoryRead}},
+			},
+			Members: []authz.RepositoryMember{
+				{Principal: admin.principal, Active: true, Roles: []string{"admin"}},
+				{Principal: alice.principal, Active: true, Roles: []string{"reader"}},
+				{Principal: bob.principal, Active: true, Roles: []string{"reader"}},
+			},
+		},
+		Paths: authz.PathPolicy{
+			Scope:   env.scope,
+			Version: 0,
+			Rules: []authz.PathRule{
+				{Principal: alice.principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList}},
+				{Principal: alice.principal, Selector: authz.PathSelector{Path: []byte("public")}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}},
+				{Principal: bob.principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList}},
+				{Principal: bob.principal, Selector: authz.PathSelector{Path: []byte("public")}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}},
+			},
+		},
+	}
+	if _, _, err := env.authority.BootstrapPolicy(ctx, env.scope, admin.session, snap); err != nil {
+		t.Fatal(err)
+	}
+	csID, blobs := env.buildCommit(t, map[string]struct {
+		tag  string
+		size uint64
+	}{
+		"public/sub/a.txt": {"pub-a", 10},
+		"other/b.txt":      {"other-b", 10},
+	})
+
+	// Build sub-path projection for "public" containing child directory "sub".
+	projPage, err := env.manifests.ProjectDirectory(ctx, env.scope, alice.session, authz.ProjectDirectoryRequest{
+		SourceRevision: csID,
+		Selection:      authz.PathSelector{Path: []byte("public")},
+		PageSize:       10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(projPage.Entries) != 1 || projPage.Entries[0].ChildProjectionID == ([32]byte{}) {
+		t.Fatalf("expected child directory projection handle for public/sub, got %+v", projPage.Entries)
+	}
+	projID := projPage.Reference.ProjectionId.GetValue()
+	childProjID := append([]byte(nil), projPage.Entries[0].ChildProjectionID[:]...)
+
+	// Mismatched PathSelector on sub-path manifest ("public" projection queried as "other")
+	// and on ChildProjectionID directory handle ("public/sub" queried with Root: true or "other") must be denied.
+	budget := uint64(4096)
+	badProjOut, err := env.service.IssueObjectGrants(ctx, env.scope, alice.session, &commonv1.IssueObjectGrantsInput{
+		Context:  env.discCtx(61),
+		Audience: []byte("node-A"),
+		Exchange: &commonv1.IssueObjectGrantsInput_Initial{
+			Initial: &commonv1.InitialRead{
+				RequestedLogicalByteBudget: &budget,
+				IdempotencyKey:             bytes.Repeat([]byte{'p'}, 16),
+				Selection: []*commonv1.ReadSelection{
+					{
+						Scope:  &commonv1.ReadScope{Identity: &commonv1.ReadScope_ProjectionId{ProjectionId: projID}},
+						Source: &commonv1.SourceAnchor{Source: &commonv1.SourceAnchor_ProjectionId{ProjectionId: projID}},
+						Path:   &commonv1.PathSelector{Selector: &commonv1.PathSelector_Path{Path: []byte("other")}},
+						Extent: &commonv1.ReadSelection_FullPayload{FullPayload: true},
+					},
+					{
+						Scope:  &commonv1.ReadScope{Identity: &commonv1.ReadScope_ProjectionId{ProjectionId: childProjID}},
+						Source: &commonv1.SourceAnchor{Source: &commonv1.SourceAnchor_ProjectionId{ProjectionId: childProjID}},
+						Path:   &commonv1.PathSelector{Selector: &commonv1.PathSelector_Root{Root: true}},
+						Extent: &commonv1.ReadSelection_FullPayload{FullPayload: true},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, o := range badProjOut.GetBatch().Outcomes {
+		if o.GetDenied().GetCode() != commonv1.GrantFailure_NOT_AVAILABLE {
+			t.Fatalf("mismatched projection selector idx %d got %+v, want NOT_AVAILABLE", i, o)
+		}
+	}
+	badChildPathOut, err := env.service.IssueObjectGrants(ctx, env.scope, alice.session, &commonv1.IssueObjectGrantsInput{
+		Context:  env.discCtx(61),
+		Audience: []byte("node-A"),
+		Exchange: &commonv1.IssueObjectGrantsInput_Initial{
+			Initial: &commonv1.InitialRead{
+				RequestedLogicalByteBudget: &budget,
+				IdempotencyKey:             bytes.Repeat([]byte{'u'}, 16),
+				Selection: []*commonv1.ReadSelection{{
+					Scope:  &commonv1.ReadScope{Identity: &commonv1.ReadScope_ProjectionId{ProjectionId: childProjID}},
+					Source: &commonv1.SourceAnchor{Source: &commonv1.SourceAnchor_ProjectionId{ProjectionId: childProjID}},
+					Path:   &commonv1.PathSelector{Selector: &commonv1.PathSelector_Path{Path: []byte("other")}},
+					Extent: &commonv1.ReadSelection_FullPayload{FullPayload: true},
+				}},
+			},
+		},
+	})
+	if err != nil || badChildPathOut.GetBatch().Outcomes[0].GetDenied().GetCode() != commonv1.GrantFailure_NOT_AVAILABLE {
+		t.Fatalf("mismatched child path got (%+v, %v), want NOT_AVAILABLE", badChildPathOut, err)
+	}
+	goodChildOut, err := env.service.IssueObjectGrants(ctx, env.scope, alice.session, &commonv1.IssueObjectGrantsInput{
+		Context:  env.discCtx(61),
+		Audience: []byte("node-A"),
+		Exchange: &commonv1.IssueObjectGrantsInput_Initial{
+			Initial: &commonv1.InitialRead{
+				RequestedLogicalByteBudget: &budget,
+				IdempotencyKey:             bytes.Repeat([]byte{'v'}, 16),
+				Selection: []*commonv1.ReadSelection{{
+					Scope:  &commonv1.ReadScope{Identity: &commonv1.ReadScope_ProjectionId{ProjectionId: childProjID}},
+					Source: &commonv1.SourceAnchor{Source: &commonv1.SourceAnchor_ProjectionId{ProjectionId: childProjID}},
+					Path:   &commonv1.PathSelector{Selector: &commonv1.PathSelector_Path{Path: []byte("public/sub")}},
+					Extent: &commonv1.ReadSelection_FullPayload{FullPayload: true},
+				}},
+			},
+		},
+	})
+	if err != nil || goodChildOut.GetBatch().Outcomes[0].GetValue() == nil {
+		t.Fatalf("exact ChildProjectionID selector should succeed, got (%+v, %v)", goodChildOut, err)
+	}
+
+	// Mutating wire Audience on a node-A grant+ReadContext to regional-1 must fail VerifyObjectGrant(regional-1).
+	goodBlobOut, err := env.service.IssueObjectGrants(ctx, env.scope, alice.session, &commonv1.IssueObjectGrantsInput{
+		Context:  env.discCtx(62),
+		Audience: []byte("node-A"),
+		Exchange: &commonv1.IssueObjectGrantsInput_Initial{
+			Initial: &commonv1.InitialRead{
+				RequestedLogicalByteBudget: &budget,
+				IdempotencyKey:             bytes.Repeat([]byte{'q'}, 16),
+				Selection: []*commonv1.ReadSelection{{
+					Scope:  objGrantBlobScope(blobs["public/sub/a.txt"]),
+					Source: &commonv1.SourceAnchor{Source: &commonv1.SourceAnchor_RevisionTid{RevisionTid: objGrantTestTIDBytes(csID.TypedID())}},
+					Path:   &commonv1.PathSelector{Selector: &commonv1.PathSelector_Path{Path: []byte("public/sub/a.txt")}},
+					Extent: &commonv1.ReadSelection_FullPayload{FullPayload: true},
+				}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutRC := goodBlobOut.GetBatch().Context
+	mutGrant := goodBlobOut.GetBatch().Outcomes[0].GetValue().Grant
+	mutScope := goodBlobOut.GetBatch().Outcomes[0].GetValue().Scope
+	mutRC.Audience = []byte("regional-1")
+	mutGrant.Audience = []byte("regional-1")
+	if _, err := env.service.VerifyObjectGrant(ctx, env.scope, alice.session, env.guardReg1, "regional-1", mutRC, mutScope, mutGrant); !errors.Is(err, authz.ErrObjectGrantDenied) {
+		t.Fatalf("mutated audience verification got %v, want ErrObjectGrantDenied", err)
+	}
+
+	// Global expired stream pruning prevents exhausted MaxRetainedStreams across different actors.
+	smallCfg := authz.DefaultObjectGrantConfig()
+	smallCfg.AllowedAudiences = map[string]struct{}{"node-A": {}}
+	smallCfg.MaxRetainedStreams = 1
+	smallCfg.MaxStreamLifetime = 20 * time.Second
+	smallSvc, err := authz.NewObjectGrantService(env.authority, env.trees, env.roots, env.manifests, env.objects, smallCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobSel := []*commonv1.ReadSelection{{
+		Scope:  objGrantBlobScope(blobs["public/sub/a.txt"]),
+		Source: &commonv1.SourceAnchor{Source: &commonv1.SourceAnchor_RevisionTid{RevisionTid: objGrantTestTIDBytes(csID.TypedID())}},
+		Path:   &commonv1.PathSelector{Selector: &commonv1.PathSelector_Path{Path: []byte("public/sub/a.txt")}},
+		Extent: &commonv1.ReadSelection_FullPayload{FullPayload: true},
+	}}
+	if _, err := smallSvc.IssueObjectGrants(ctx, env.scope, alice.session, &commonv1.IssueObjectGrantsInput{
+		Context:  env.discCtx(63),
+		Audience: []byte("node-A"),
+		Exchange: &commonv1.IssueObjectGrantsInput_Initial{
+			Initial: &commonv1.InitialRead{RequestedLogicalByteBudget: &budget, IdempotencyKey: bytes.Repeat([]byte{'r'}, 16), Selection: blobSel},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := smallSvc.IssueObjectGrants(ctx, env.scope, bob.session, &commonv1.IssueObjectGrantsInput{
+		Context:  env.discCtx(64),
+		Audience: []byte("node-A"),
+		Exchange: &commonv1.IssueObjectGrantsInput_Initial{
+			Initial: &commonv1.InitialRead{RequestedLogicalByteBudget: &budget, IdempotencyKey: bytes.Repeat([]byte{'s'}, 16), Selection: blobSel},
+		},
+	}); !errors.Is(err, authz.ErrObjectGrantExhausted) {
+		t.Fatalf("bob before expiry got %v, want ErrObjectGrantExhausted", err)
+	}
+	env.clock.Advance(31 * time.Second)
+	alice = env.mintActor(t, "alice", 1)
+	bob = env.mintActor(t, "bob", 2)
+	if _, err := smallSvc.IssueObjectGrants(ctx, env.scope, bob.session, &commonv1.IssueObjectGrantsInput{
+		Context:  env.discCtx(65),
+		Audience: []byte("node-A"),
+		Exchange: &commonv1.IssueObjectGrantsInput_Initial{
+			Initial: &commonv1.InitialRead{RequestedLogicalByteBudget: &budget, IdempotencyKey: bytes.Repeat([]byte{'t'}, 16), Selection: blobSel},
+		},
+	}); err != nil {
+		t.Fatalf("bob after alice stream expired should prune globally and succeed, got %v", err)
+	}
+}
+
+func TestObjectGrantsRegressionPostProbeRevocationRollbackAndRenewErrors(t *testing.T) {
+	env := newObjGrantTestEnv(t)
+	ctx := context.Background()
+	admin := env.mintActor(t, "admin", 9)
+	alice := env.mintActor(t, "alice", 1)
+
+	snap := authz.PolicySnapshot{
+		Repository: authz.RepositoryPolicy{
+			Scope:   env.scope,
+			Version: 0,
+			Roles: []authz.RepositoryRole{
+				{Name: "admin", Allow: []authz.RepositoryCapability{authz.RepositoryAdmin, authz.RepositoryRead, authz.RepositoryMetadataRead, authz.RepositoryHistoryRead}},
+				{Name: "reader", Allow: []authz.RepositoryCapability{authz.RepositoryRead, authz.RepositoryMetadataRead, authz.RepositoryHistoryRead}},
+			},
+			Members: []authz.RepositoryMember{
+				{Principal: admin.principal, Active: true, Roles: []string{"admin"}},
+				{Principal: alice.principal, Active: true, Roles: []string{"reader"}},
+			},
+		},
+		Paths: authz.PathPolicy{
+			Scope:   env.scope,
+			Version: 0,
+			Rules: []authz.PathRule{
+				{Principal: alice.principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList}},
+				{Principal: alice.principal, Selector: authz.PathSelector{Path: []byte("file.txt")}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}},
+			},
+		},
+	}
+	if _, _, err := env.authority.BootstrapPolicy(ctx, env.scope, admin.session, snap); err != nil {
+		t.Fatal(err)
+	}
+	csID, blobs := env.buildCommit(t, map[string]struct {
+		tag  string
+		size uint64
+	}{"file.txt": {"f1", 50}})
+	budget := uint64(50)
+	blobSel := []*commonv1.ReadSelection{{
+		Scope:  objGrantBlobScope(blobs["file.txt"]),
+		Source: &commonv1.SourceAnchor{Source: &commonv1.SourceAnchor_RevisionTid{RevisionTid: objGrantTestTIDBytes(csID.TypedID())}},
+		Path:   &commonv1.PathSelector{Selector: &commonv1.PathSelector_Path{Path: []byte("file.txt")}},
+		Extent: &commonv1.ReadSelection_FullPayload{FullPayload: true},
+	}}
+
+	// 1. Mid-mint failure (clock fails inside IssueGrant after stream insertion) must return non-nil error
+	// and roll back stream + idempotency key cleanly.
+	idemKey := bytes.Repeat([]byte{'m'}, 16)
+	env.objects.mu.Lock()
+	env.objects.onBlobHook = func() {
+		env.clock.mu.Lock()
+		env.clock.failCountdown = 3
+		env.clock.mu.Unlock()
+		env.objects.mu.Lock()
+		env.objects.onBlobHook = nil
+		env.objects.mu.Unlock()
+	}
+	env.objects.mu.Unlock()
+
+	if failOut, err := env.service.IssueObjectGrants(ctx, env.scope, alice.session, &commonv1.IssueObjectGrantsInput{
+		Context:  env.discCtx(70),
+		Audience: []byte("node-A"),
+		Exchange: &commonv1.IssueObjectGrantsInput_Initial{
+			Initial: &commonv1.InitialRead{RequestedLogicalByteBudget: &budget, IdempotencyKey: idemKey, Selection: blobSel},
+		},
+	}); !errors.Is(err, authz.ErrObjectGrantUnavailable) || failOut.GetFailure().GetCode() != commonv1.GrantFailure_UNAVAILABLE {
+		t.Fatalf("mid-mint clock failure got (%+v, %v), want UNAVAILABLE + ErrObjectGrantUnavailable", failOut, err)
+	}
+
+	// Retry with same idempotency key after transient failure succeeds because failed stream was rolled back.
+	okOut, err := env.service.IssueObjectGrants(ctx, env.scope, alice.session, &commonv1.IssueObjectGrantsInput{
+		Context:  env.discCtx(71),
+		Audience: []byte("node-A"),
+		Exchange: &commonv1.IssueObjectGrantsInput_Initial{
+			Initial: &commonv1.InitialRead{RequestedLogicalByteBudget: &budget, IdempotencyKey: idemKey, Selection: blobSel},
+		},
+	})
+	if err != nil || okOut.GetBatch() == nil {
+		t.Fatalf("retry after rolled-back mint failed: (%+v, %v)", okOut, err)
+	}
+
+	// 2. handleRenewRead preserves ErrObjectGrantUnavailable and ctx.Err() instead of masking as ErrObjectGrantStale.
+	rc := okOut.GetBatch().Context
+	renewReq := &commonv1.IssueObjectGrantsInput{
+		Context:  env.discCtx(72),
+		Audience: []byte("node-A"),
+		Exchange: &commonv1.IssueObjectGrantsInput_Renew{
+			Renew: &commonv1.RenewRead{
+				StreamSessionId:       rc.StreamSessionId,
+				BatchBinding:          rc.BatchBinding,
+				EffectiveViewId:       rc.EffectiveViewId,
+				ExpectedPolicyVersion: rc.PolicyVersion,
+				Selection:             blobSel,
+			},
+		},
+	}
+	env.objects.mu.Lock()
+	env.objects.blobErr = metadata.ErrUnavailable
+	env.objects.mu.Unlock()
+	if unavailOut, err := env.service.IssueObjectGrants(ctx, env.scope, alice.session, renewReq); !errors.Is(err, authz.ErrObjectGrantUnavailable) || unavailOut.GetFailure().GetCode() != commonv1.GrantFailure_UNAVAILABLE {
+		t.Fatalf("renew on unavailable object store got (%+v, %v), want UNAVAILABLE + ErrObjectGrantUnavailable", unavailOut, err)
+	}
+	env.objects.mu.Lock()
+	env.objects.blobErr = nil
+	env.objects.mu.Unlock()
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	env.objects.mu.Lock()
+	env.objects.onBlobHook = func() {
+		cancel()
+		env.objects.mu.Lock()
+		env.objects.onBlobHook = nil
+		env.objects.mu.Unlock()
+	}
+	env.objects.mu.Unlock()
+	if _, err := env.service.IssueObjectGrants(cancelCtx, env.scope, alice.session, renewReq); !errors.Is(err, context.Canceled) {
+		t.Fatalf("renew canceled mid-probe got %v, want context.Canceled", err)
+	}
+
+	// 3. Post-probe policy revocation during InitialRead returns RESTART_REQUIRED + ErrObjectGrantStale.
+	env.objects.mu.Lock()
+	env.objects.onBlobHook = func() {
+		_, _ = env.authority.RevokePolicyVersion(ctx, env.scope, admin.session, 0, "compromised")
+		env.objects.mu.Lock()
+		env.objects.onBlobHook = nil
+		env.objects.mu.Unlock()
+	}
+	env.objects.mu.Unlock()
+	if revOut, err := env.service.IssueObjectGrants(ctx, env.scope, alice.session, &commonv1.IssueObjectGrantsInput{
+		Context:  env.discCtx(73),
+		Audience: []byte("node-A"),
+		Exchange: &commonv1.IssueObjectGrantsInput_Initial{
+			Initial: &commonv1.InitialRead{
+				RequestedLogicalByteBudget: &budget,
+				IdempotencyKey:             bytes.Repeat([]byte{'n'}, 16),
+				Selection:                  blobSel,
+			},
+		},
+	}); !errors.Is(err, authz.ErrObjectGrantStale) || revOut.GetFailure().GetCode() != commonv1.GrantFailure_RESTART_REQUIRED {
+		t.Fatalf("post-probe policy revocation got (%+v, %v), want RESTART_REQUIRED + ErrObjectGrantStale", revOut, err)
 	}
 }
