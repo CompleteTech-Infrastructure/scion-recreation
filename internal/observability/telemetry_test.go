@@ -2,8 +2,10 @@ package observability
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -448,5 +450,230 @@ func TestFakeComponentHealthAndTraceFlow(t *testing.T) {
 	}
 	if len(s.Metrics) != 3 || counts[NodeCache][Unavailable] != 1 || counts[NodeCache][Success] != 1 || counts[Authority][Success] != 1 {
 		t.Fatalf("unexpected metric accounting: %+v", s.Metrics)
+	}
+}
+
+func TestComponentMonitorLiveTracingAndHealth(t *testing.T) {
+	r := recorder(t, 16)
+	if m, err := r.Instrument(Component("/hidden/secret")); m != nil || err != ErrInvalidDimension {
+		t.Fatalf("invalid component instrumented: %v %v", m, err)
+	}
+	authority, err := r.Instrument(Authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := r.Instrument(NodeCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqBytes := []byte("request-00000001")
+	ctx := WithRequestID(context.Background(), reqBytes)
+	// Mutating caller slice after WithRequestID must not alter recorded correlation.
+	reqBytes[0] ^= 0xff
+
+	secretErr := errors.New("Bearer FAKE_TOKEN_9911 /hidden/user-123/secret")
+	if err := cache.Observe(ctx, Cache, func(context.Context) error { return secretErr }); !errors.Is(err, secretErr) {
+		t.Fatalf("Observe did not return original error: %v", err)
+	}
+	if err := authority.Observe(ctx, Read, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := authority.Observe(ctx, Write, func(context.Context) error { return context.DeadlineExceeded }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if err := authority.Observe(ctx, Validate, func(context.Context) error { return context.Canceled }); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := authority.Observe(ctx, Query, nil); err != ErrInvalidDimension {
+		t.Fatalf("nil Observe fn: %v", err)
+	}
+
+	// Non-16-byte IDs in WithRequestID must be flagged invalid without leaking bytes.
+	badID := []byte("Bearer FAKE_CTX_SECRET_TOKEN_777")
+	badCtx := WithRequestID(context.Background(), badID)
+	span := cache.Start(badCtx, Cache)
+	if err := span.Finish(Success); err != nil {
+		t.Fatal(err)
+	}
+	// Idempotent Finish must not record a second trace or metric.
+	if err := span.Finish(Internal); err != nil {
+		t.Fatal(err)
+	}
+	badSpan := cache.Start(context.Background(), Cache)
+	if err := badSpan.Finish(""); err != ErrInvalidDimension {
+		t.Fatalf("empty outcome accepted: %v", err)
+	}
+	if err := badSpan.Finish(Success); err != ErrInvalidDimension {
+		t.Fatalf("repeated Finish changed result: %v", err)
+	}
+
+	// ProbeHealth checks live health probes and error/context handling.
+	if state, err := cache.ProbeHealth(context.Background(), func(context.Context) (Health, error) { return Healthy, nil }); err != nil || state != Healthy {
+		t.Fatalf("healthy probe: %v %v", state, err)
+	}
+	if state, err := cache.ProbeHealth(context.Background(), func(context.Context) (Health, error) { return Healthy, secretErr }); !errors.Is(err, secretErr) || state != Degraded {
+		t.Fatalf("error probe not clamped to Degraded: %v %v", state, err)
+	}
+	if state, err := cache.ProbeHealth(context.Background(), func(context.Context) (Health, error) { return Down, secretErr }); !errors.Is(err, secretErr) || state != Down {
+		t.Fatalf("down probe: %v %v", state, err)
+	}
+	if state, err := cache.ProbeHealth(context.Background(), func(context.Context) (Health, error) { return Health(255), nil }); err != ErrInvalidDimension || state != Unknown {
+		t.Fatalf("invalid probe state accepted: %v %v", state, err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if state, err := authority.ProbeHealth(canceled, func(context.Context) (Health, error) {
+		t.Fatal("probe callback called on canceled context")
+		return Healthy, nil
+	}); !errors.Is(err, context.Canceled) || state != Degraded {
+		t.Fatalf("canceled probe: %v %v", state, err)
+	}
+
+	b, s := emitted(t, r)
+	labels(t, s)
+	if bytes.Contains(b, []byte("FAKE_TOKEN_9911")) || bytes.Contains(b, []byte("FAKE_CTX_SECRET_TOKEN_777")) || bytes.Contains(b, []byte("/hidden/")) || bytes.Contains(b, []byte("request-00000001")) {
+		t.Fatalf("sensitive data leaked in ExportJSON: %s", b)
+	}
+	if len(s.Traces) != 6 {
+		t.Fatalf("unexpected trace count: %d (%+v)", len(s.Traces), s.Traces)
+	}
+	wantTraces := []struct {
+		c Component
+		o Operation
+		s Outcome
+	}{
+		{NodeCache, Cache, Internal},
+		{Authority, Read, Success},
+		{Authority, Write, DeadlineExceeded},
+		{Authority, Validate, Unavailable},
+		{Authority, Query, InvalidArgument},
+		{NodeCache, Cache, Success},
+	}
+	for i, w := range wantTraces {
+		if s.Traces[i].Component != w.c || s.Traces[i].Operation != w.o || s.Traces[i].Outcome != w.s {
+			t.Fatalf("trace[%d] = %+v, want %+v", i, s.Traces[i], w)
+		}
+	}
+	if s.Traces[0].Correlation == "" || s.Traces[0].Correlation != s.Traces[1].Correlation || s.Traces[0].Correlation != s.Traces[2].Correlation || s.Traces[0].Correlation != s.Traces[3].Correlation || s.Traces[5].Correlation != "" {
+		t.Fatalf("unexpected trace correlations: %+v", s.Traces)
+	}
+	if s.InvalidRequestIDs != 1 || s.InvalidEvents != 3 {
+		t.Fatalf("unexpected diagnostics: invalidIDs=%d invalidEvents=%d", s.InvalidRequestIDs, s.InvalidEvents)
+	}
+}
+
+func TestReadOnlyViewAndNilSafety(t *testing.T) {
+	var nilRec *Recorder
+	if nilRec.Record(Authority, Read, Success, 0, nil) != ErrUninitialized || nilRec.SetHealth(Authority, Healthy) != ErrUninitialized {
+		t.Fatal("nil Recorder accepted writes")
+	}
+	if _, err := nilRec.ExportJSON(); err != ErrUninitialized {
+		t.Fatalf("nil ExportJSON: %v", err)
+	}
+	if snap := nilRec.Snapshot(); snap.Health[0] != (ComponentHealth{Authority, Unknown}) || len(snap.Metrics) != 0 {
+		t.Fatalf("unexpected nil Snapshot: %+v", snap)
+	}
+	if m, err := nilRec.Instrument(Authority); m != nil || err != ErrUninitialized {
+		t.Fatalf("nil Instrument: %v %v", m, err)
+	}
+	if v, err := NewReadOnlyView(nilRec); v != nil || err != ErrUninitialized {
+		t.Fatalf("nil ReadOnlyView: %v %v", v, err)
+	}
+	var zero Recorder
+	if v, err := NewReadOnlyView(&zero); v != nil || err != ErrUninitialized {
+		t.Fatalf("zero ReadOnlyView: %v %v", v, err)
+	}
+	var nilSpan *Span
+	if nilSpan.Finish(Success) != ErrUninitialized || nilSpan.FinishErr(nil) != ErrUninitialized {
+		t.Fatal("nil Span accepted Finish")
+	}
+	var nilMon *ComponentMonitor
+	if nilMon.SetHealth(Healthy) != ErrUninitialized || nilMon.Record(Read, Success, 0, nil) != ErrUninitialized || nilMon.Observe(context.Background(), Read, func(context.Context) error { return nil }) != ErrUninitialized {
+		t.Fatal("nil ComponentMonitor accepted writes")
+	}
+	if _, err := nilMon.ProbeHealth(context.Background(), func(context.Context) (Health, error) { return Healthy, nil }); err != ErrUninitialized {
+		t.Fatalf("nil ProbeHealth: %v", err)
+	}
+	if err := nilMon.Start(context.Background(), Read).Finish(Success); err != ErrUninitialized {
+		t.Fatalf("nil monitor Start/Finish: %v", err)
+	}
+	var nilView *ReadOnlyView
+	if _, err := nilView.ExportJSON(); err != ErrUninitialized {
+		t.Fatalf("nil ReadOnlyView.ExportJSON: %v", err)
+	}
+	if _, err := nilView.Health(Authority); err != ErrUninitialized {
+		t.Fatalf("nil ReadOnlyView.Health: %v", err)
+	}
+
+	r := recorder(t, 4)
+	mon, err := r.Instrument(Derived)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mon.ProbeHealth(context.Background(), func(context.Context) (Health, error) { return Degraded, nil }); err != nil {
+		t.Fatal(err)
+	}
+	view, err := NewReadOnlyView(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := view.Health(Derived)
+	if err != nil || h != (ComponentHealth{Derived, Degraded}) {
+		t.Fatalf("ReadOnlyView.Health = %+v, %v", h, err)
+	}
+	if _, err := view.Health(Component("bad")); err != ErrInvalidDimension {
+		t.Fatalf("invalid ReadOnlyView.Health: %v", err)
+	}
+	// Read-only query errors must not mutate recorder diagnostics.
+	if s := view.Snapshot(); s.InvalidEvents != 0 || s.Health[1].State != Degraded {
+		t.Fatalf("ReadOnlyView mutated recorder: %+v", s)
+	}
+	if _, err := view.ExportJSON(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentComponentInstrumentationAndReadOnlyView(t *testing.T) {
+	r := recorder(t, 32)
+	mon, err := r.Instrument(Authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := NewReadOnlyView(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithRequestID(context.Background(), []byte("request-00000001"))
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				if err := mon.Observe(ctx, Read, func(context.Context) error { return nil }); err != nil {
+					t.Error(err)
+				}
+				if _, err := mon.ProbeHealth(context.Background(), func(context.Context) (Health, error) { return Healthy, nil }); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			s := view.Snapshot()
+			labels(t, s)
+			if _, err := view.Health(Authority); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	wg.Wait()
+	s := view.Snapshot()
+	if len(s.Metrics) != 1 || s.Metrics[0].Count != 1600 || s.DroppedTraces != 1600-32 {
+		t.Fatalf("unexpected concurrent instrumented snapshot: %+v", s.Metrics)
 	}
 }

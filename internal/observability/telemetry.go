@@ -3,6 +3,7 @@
 package observability
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -182,6 +183,13 @@ func add(a, b uint64) uint64 {
 // Callers must not attach paths, users, authorization or error text: the API has
 // no such fields. Unknown dimensions fail with a constant error and no trace.
 func (r *Recorder) Record(component Component, operation Operation, outcome Outcome, latency time.Duration, requestID []byte) error {
+	if r == nil {
+		return ErrUninitialized
+	}
+	return r.recordWithIDStatus(component, operation, outcome, latency, requestID, false)
+}
+
+func (r *Recorder) recordWithIDStatus(component Component, operation Operation, outcome Outcome, latency time.Duration, requestID []byte, forceInvalidID bool) error {
 	c, o, s := index(component, components[:]), index(operation, operations[:]), index(outcome, outcomes[:])
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -196,7 +204,9 @@ func (r *Recorder) Record(component Component, operation Operation, outcome Outc
 		latency = 0
 	}
 	correlation := ""
-	if len(requestID) == 16 {
+	if forceInvalidID {
+		r.invalidIDs = add(r.invalidIDs, 1)
+	} else if len(requestID) == 16 {
 		h := hmac.New(sha256.New, r.key[:])
 		h.Write(requestID)
 		correlation = hex.EncodeToString(h.Sum(nil)[:16])
@@ -229,6 +239,9 @@ func (r *Recorder) Record(component Component, operation Operation, outcome Outc
 // SetHealth records a caller-observed signal, not an autonomous diagnosis. It
 // authorizes no remediation. Unknown is the initial state; invalid input fails.
 func (r *Recorder) SetHealth(component Component, state Health) error {
+	if r == nil {
+		return ErrUninitialized
+	}
 	c := index(component, components[:])
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -246,16 +259,27 @@ func (r *Recorder) SetHealth(component Component, state Health) error {
 // Snapshot returns an independent, read-only-by-convention copy, with metrics in
 // fixed domain order and retained traces oldest first. It exposes no key/raw IDs.
 func (r *Recorder) Snapshot() Snapshot {
+	var s Snapshot
+	for i, c := range components {
+		s.Health[i] = ComponentHealth{Component: c, State: Unknown}
+	}
+	if r == nil {
+		return s
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := Snapshot{Metrics: make([]Metric, 0, MetricDimensions), Traces: make([]Trace, r.size), DroppedTraces: r.dropped, InvalidEvents: r.invalid, InvalidRequestIDs: r.invalidIDs}
+	s.Metrics = make([]Metric, 0, MetricDimensions)
+	s.Traces = make([]Trace, r.size)
+	s.DroppedTraces = r.dropped
+	s.InvalidEvents = r.invalid
+	s.InvalidRequestIDs = r.invalidIDs
 	for _, m := range r.metrics {
 		if m.Count != 0 {
 			s.Metrics = append(s.Metrics, m)
 		}
 	}
-	for i, c := range components {
-		s.Health[i] = ComponentHealth{c, r.health[i]}
+	for i := range components {
+		s.Health[i].State = r.health[i]
 	}
 	if r.size != 0 {
 		for i := range s.Traces {
@@ -267,4 +291,269 @@ func (r *Recorder) Snapshot() Snapshot {
 
 // ExportJSON emits only the sanitized snapshot schema. Access control and secure
 // transport/storage for telemetry readers belong to the eventual adopting service.
-func (r *Recorder) ExportJSON() ([]byte, error) { return json.Marshal(r.Snapshot()) }
+func (r *Recorder) ExportJSON() ([]byte, error) {
+	if r == nil {
+		return nil, ErrUninitialized
+	}
+	return json.Marshal(r.Snapshot())
+}
+
+type requestIDKey struct{}
+
+type contextCorrelation struct {
+	valid   bool
+	invalid bool
+	id      [16]byte
+}
+
+// WithRequestID attaches an optional 16-byte correlation selector to ctx.
+// Non-16-byte inputs are flagged as invalid without copying or retaining any
+// caller bytes in the context.
+func WithRequestID(ctx context.Context, requestID []byte) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var c contextCorrelation
+	if len(requestID) == 16 {
+		c.valid = true
+		copy(c.id[:], requestID)
+	} else if len(requestID) != 0 {
+		c.invalid = true
+	}
+	return context.WithValue(ctx, requestIDKey{}, c)
+}
+
+func correlationFromContext(ctx context.Context) contextCorrelation {
+	if ctx == nil {
+		return contextCorrelation{}
+	}
+	c, _ := ctx.Value(requestIDKey{}).(contextCorrelation)
+	return c
+}
+
+// OutcomeFromError maps a Go error to the closed Outcome vocabulary without
+// retaining or inspecting error strings.
+func OutcomeFromError(err error) Outcome {
+	if err == nil {
+		return Success
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return DeadlineExceeded
+	}
+	if errors.Is(err, context.Canceled) {
+		return Unavailable
+	}
+	return Internal
+}
+
+// Span tracks one live in-process operation for bounded latency and trace
+// recording. Calling Finish more than once is idempotent.
+type Span struct {
+	mu          sync.Mutex
+	recorder    *Recorder
+	component   Component
+	operation   Operation
+	started     time.Time
+	correlation contextCorrelation
+	done        bool
+	err         error
+}
+
+// Start begins a live trace span using optional correlation attached via
+// WithRequestID. Finish or FinishErr must be called when the operation completes.
+func (r *Recorder) Start(ctx context.Context, component Component, operation Operation) *Span {
+	return &Span{
+		recorder:    r,
+		component:   component,
+		operation:   operation,
+		started:     time.Now(),
+		correlation: correlationFromContext(ctx),
+	}
+}
+
+// Finish completes the span with an explicit allowlisted Outcome.
+func (s *Span) Finish(outcome Outcome) error {
+	if s == nil {
+		return ErrUninitialized
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		return s.err
+	}
+	s.done = true
+	if s.recorder == nil {
+		s.err = ErrUninitialized
+		return s.err
+	}
+	var id []byte
+	if s.correlation.valid {
+		id = s.correlation.id[:]
+	}
+	s.err = s.recorder.recordWithIDStatus(s.component, s.operation, outcome, time.Since(s.started), id, s.correlation.invalid)
+	return s.err
+}
+
+// FinishErr completes the span by classifying err into the closed Outcome
+// vocabulary via OutcomeFromError without retaining err text.
+func (s *Span) FinishErr(err error) error {
+	return s.Finish(OutcomeFromError(err))
+}
+
+// ComponentMonitor binds one validated Component to a Recorder for live
+// health reporting and operation tracing.
+type ComponentMonitor struct {
+	recorder  *Recorder
+	component Component
+}
+
+// Instrument returns a monitor bound to one allowlisted Component.
+func (r *Recorder) Instrument(component Component) (*ComponentMonitor, error) {
+	if r == nil {
+		return nil, ErrUninitialized
+	}
+	c := index(component, components[:])
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.ready {
+		return nil, ErrUninitialized
+	}
+	if c < 0 {
+		r.invalid = add(r.invalid, 1)
+		return nil, ErrInvalidDimension
+	}
+	return &ComponentMonitor{recorder: r, component: components[c]}, nil
+}
+
+// SetHealth records a validated health state for this monitor's component.
+func (m *ComponentMonitor) SetHealth(state Health) error {
+	if m == nil || m.recorder == nil {
+		return ErrUninitialized
+	}
+	return m.recorder.SetHealth(m.component, state)
+}
+
+// ProbeHealth evaluates a bounded read-only health check and updates this
+// component's health gauge without emitting error text or unbounded labels.
+func (m *ComponentMonitor) ProbeHealth(ctx context.Context, check func(context.Context) (Health, error)) (Health, error) {
+	if m == nil || m.recorder == nil {
+		return Unknown, ErrUninitialized
+	}
+	if check == nil {
+		return Unknown, ErrInvalidDimension
+	}
+	if ctx == nil {
+		if err := m.SetHealth(Degraded); err != nil {
+			return Unknown, err
+		}
+		return Degraded, ErrInvalidDimension
+	}
+	if err := ctx.Err(); err != nil {
+		if setErr := m.SetHealth(Degraded); setErr != nil {
+			return Unknown, setErr
+		}
+		return Degraded, err
+	}
+	state, err := check(ctx)
+	if err != nil {
+		if state != Down {
+			state = Degraded
+		}
+		if setErr := m.SetHealth(state); setErr != nil {
+			return Unknown, setErr
+		}
+		return state, err
+	}
+	if setErr := m.SetHealth(state); setErr != nil {
+		return Unknown, setErr
+	}
+	return state, nil
+}
+
+// Record records one completed operation for this monitor's component.
+func (m *ComponentMonitor) Record(operation Operation, outcome Outcome, latency time.Duration, requestID []byte) error {
+	if m == nil || m.recorder == nil {
+		return ErrUninitialized
+	}
+	return m.recorder.Record(m.component, operation, outcome, latency, requestID)
+}
+
+// Start begins a live span bound to this monitor's component.
+func (m *ComponentMonitor) Start(ctx context.Context, operation Operation) *Span {
+	if m == nil || m.recorder == nil {
+		return &Span{operation: operation, started: time.Now(), correlation: correlationFromContext(ctx)}
+	}
+	return m.recorder.Start(ctx, m.component, operation)
+}
+
+// Observe executes fn within a live span, recording its latency and classified
+// outcome while never retaining raw error messages or payloads.
+func (m *ComponentMonitor) Observe(ctx context.Context, operation Operation, fn func(context.Context) error) error {
+	if m == nil || m.recorder == nil {
+		return ErrUninitialized
+	}
+	if fn == nil {
+		_ = m.recorder.Record(m.component, operation, InvalidArgument, 0, nil)
+		return ErrInvalidDimension
+	}
+	span := m.Start(ctx, operation)
+	err := fn(ctx)
+	if recErr := span.FinishErr(err); recErr != nil && err == nil {
+		return recErr
+	}
+	return err
+}
+
+// ReadOnlyView exposes sanitized snapshots and health queries for read-only
+// health agents without permitting event or health mutation.
+type ReadOnlyView struct {
+	recorder *Recorder
+}
+
+// NewReadOnlyView returns a read-only telemetry reader for an initialized Recorder.
+func NewReadOnlyView(r *Recorder) (*ReadOnlyView, error) {
+	if r == nil {
+		return nil, ErrUninitialized
+	}
+	r.mu.Lock()
+	ready := r.ready
+	r.mu.Unlock()
+	if !ready {
+		return nil, ErrUninitialized
+	}
+	return &ReadOnlyView{recorder: r}, nil
+}
+
+// Snapshot returns an independent sanitized snapshot.
+func (v *ReadOnlyView) Snapshot() Snapshot {
+	if v == nil || v.recorder == nil {
+		return (&Recorder{}).Snapshot()
+	}
+	return v.recorder.Snapshot()
+}
+
+// ExportJSON returns the sanitized snapshot encoded as JSON.
+func (v *ReadOnlyView) ExportJSON() ([]byte, error) {
+	if v == nil || v.recorder == nil {
+		return nil, ErrUninitialized
+	}
+	return v.recorder.ExportJSON()
+}
+
+// Health returns the current health reading for one allowlisted Component
+// without mutating recorder diagnostics on invalid queries.
+func (v *ReadOnlyView) Health(component Component) (ComponentHealth, error) {
+	if v == nil || v.recorder == nil {
+		return ComponentHealth{}, ErrUninitialized
+	}
+	c := index(component, components[:])
+	if c < 0 {
+		return ComponentHealth{}, ErrInvalidDimension
+	}
+	v.recorder.mu.Lock()
+	defer v.recorder.mu.Unlock()
+	if !v.recorder.ready {
+		return ComponentHealth{}, ErrUninitialized
+	}
+	return ComponentHealth{Component: components[c], State: v.recorder.health[c]}, nil
+}
