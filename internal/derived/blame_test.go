@@ -3,10 +3,12 @@ package derived
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
@@ -638,5 +640,145 @@ func TestBlameIndexEmptyBinarySymlinkDeleteReaddAuthzAndCorruption(t *testing.T)
 		if e != nil {
 			t.Fatalf("concurrent blame worker %d failed: %v", i, e)
 		}
+	}
+}
+
+func TestBlameIndexDeleteReaddTightHistoryBudgetStepChainingAndImmutability(t *testing.T) {
+	ctx := context.Background()
+	repo := [16]byte{0x63}
+	scope := metadata.Scope{Repository: repo, Principal: "alice", Session: "sess-bl-3", PolicyVersion: 1}
+
+	treeStore := newPathHistoryTestStore()
+	blobStore := &blameTestBlobStore{}
+	auth := &blameTestAuth{allowed: map[string]bool{"alice": true}}
+
+	histIdx, err := OpenPathHistoryIndex(ctx, filepath.Join(t.TempDir(), "h"), treeStore, auth, pathHistoryTestLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer histIdx.Close()
+
+	// Tight MaxHistoryEntries=2: only 2 steps in current lifetime even if deleted prior lifetime had 4 steps.
+	limits := blameTestIndexLimits()
+	limits.MaxHistoryEntries = 2
+	blameDir := filepath.Join(t.TempDir(), "b")
+	blIdx, err := OpenBlameIndex(ctx, blameDir, histIdx, blobStore, auth, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blIdx.Close()
+
+	p := pathHistoryTestPath(t, []byte("longlife.txt"))
+	bOld1 := blobStore.add(t, []byte("old1\n"))
+	bOld2 := blobStore.add(t, []byte("old2\n"))
+	bOld3 := blobStore.add(t, []byte("old3\n"))
+	bNew1 := blobStore.add(t, []byte("new1\n"))
+	bNew2 := blobStore.add(t, []byte("new1\nnew2\n"))
+
+	c0ID, _, r0, res0, _ := pathHistoryApplyAndCommit(t, ctx, scope, treeStore, histIdx, EmptyTreePageID(), nil, model.ChangesetInput{
+		RepoID: repo, Message: []byte("root"),
+	})
+	c1ID, _, r1, res1, _ := pathHistoryApplyAndCommit(t, ctx, scope, treeStore, histIdx, r0, &res0, model.ChangesetInput{
+		RepoID: repo, Parents: []model.ChangesetID{c0ID}, Message: []byte("old1"),
+		Operations: []model.Operation{pathHistoryTestOp(t, p.Bytes(), model.SetRegular, &bOld1)},
+	})
+	c2ID, _, r2, res2, _ := pathHistoryApplyAndCommit(t, ctx, scope, treeStore, histIdx, r1, &res1, model.ChangesetInput{
+		RepoID: repo, Parents: []model.ChangesetID{c1ID}, Message: []byte("old2"),
+		Operations: []model.Operation{pathHistoryTestOp(t, p.Bytes(), model.SetRegular, &bOld2)},
+	})
+	c3ID, _, r3, res3, _ := pathHistoryApplyAndCommit(t, ctx, scope, treeStore, histIdx, r2, &res2, model.ChangesetInput{
+		RepoID: repo, Parents: []model.ChangesetID{c2ID}, Message: []byte("old3"),
+		Operations: []model.Operation{pathHistoryTestOp(t, p.Bytes(), model.SetRegular, &bOld3)},
+	})
+	c4ID, _, r4, res4, _ := pathHistoryApplyAndCommit(t, ctx, scope, treeStore, histIdx, r3, &res3, model.ChangesetInput{
+		RepoID: repo, Parents: []model.ChangesetID{c3ID}, Message: []byte("del"),
+		Operations: []model.Operation{pathHistoryTestOp(t, p.Bytes(), model.Delete, nil)},
+	})
+	c5ID, _, r5, res5, _ := pathHistoryApplyAndCommit(t, ctx, scope, treeStore, histIdx, r4, &res4, model.ChangesetInput{
+		RepoID: repo, Parents: []model.ChangesetID{c4ID}, Message: []byte("readd"),
+		Operations: []model.Operation{pathHistoryTestOp(t, p.Bytes(), model.SetRegular, &bNew1)},
+	})
+	c6ID, _, _, _, _ := pathHistoryApplyAndCommit(t, ctx, scope, treeStore, histIdx, r5, &res5, model.ChangesetInput{
+		RepoID: repo, Parents: []model.ChangesetID{c5ID}, Message: []byte("mod"),
+		Operations: []model.Operation{pathHistoryTestOp(t, p.Bytes(), model.SetRegular, &bNew2)},
+	})
+
+	// Current lifetime is [c6, c5] (2 steps <= MaxHistoryEntries=2); deleted [c4..c1] must not cause ErrLineOriginBudget.
+	got, u, err := blIdx.IndexBlame(ctx, scope, c6ID, p)
+	want := []LineOriginSpan{{0, 1, c5ID}, {1, 2, c6ID}}
+	if err != nil || u.HistorySteps != 2 || !reflect.DeepEqual(got.Spans, want) {
+		t.Fatalf("delete/readd tight history budget failed: got=%+v u=%+v err=%v", got, u, err)
+	}
+
+	// Verify full 32-byte path hash filename in entries/ and cloned Spans immutability.
+	rel := blameRecordRel(repo, c6ID, p)
+	if !strings.HasSuffix(rel, "_"+func() string {
+		sum := sha256.Sum256(p.Bytes())
+		return strings.ToLower(strings.TrimSpace(string(func() []byte {
+			const hx = "0123456789abcdef"
+			out := make([]byte, 64)
+			for i, b := range sum {
+				out[i*2], out[i*2+1] = hx[b>>4], hx[b&0x0f]
+			}
+			return out
+		}())))
+	}()) {
+		t.Fatalf("expected full 32-byte (64 hex) path hash in filename, got %q", rel)
+	}
+	got.Spans[0].Origin = c0ID
+	again, _, err := blIdx.IndexBlame(ctx, scope, c6ID, p)
+	if err != nil || !reflect.DeepEqual(again.Spans, want) {
+		t.Fatalf("IndexBlame returned aliased Spans slice: %+v", again.Spans)
+	}
+
+	// Step-chaining continuity check: mismatched Before != prev.After fails closed with ErrLineOriginInput.
+	histDir2 := filepath.Join(t.TempDir(), "h2")
+	histIdx2, err := OpenPathHistoryIndex(ctx, histDir2, treeStore, auth, pathHistoryTestLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer histIdx2.Close()
+	blIdx2, err := OpenBlameIndex(ctx, filepath.Join(t.TempDir(), "b2"), histIdx2, blobStore, auth, blameTestIndexLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blIdx2.Close()
+	if _, err := histIdx2.IndexChangeset(ctx, scope, mustChangeset(t, model.ChangesetInput{RepoID: repo, Message: []byte("root")}), res0, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, cs1, _, _, _ := pathHistoryApplyAndCommit(t, ctx, scope, treeStore, histIdx2, r0, &res0, model.ChangesetInput{
+		RepoID: repo, Parents: []model.ChangesetID{c0ID}, Message: []byte("old1"),
+		Operations: []model.Operation{pathHistoryTestOp(t, p.Bytes(), model.SetRegular, &bOld1)},
+	})
+	_ = cs1
+	// Persist a discontinuous cBad record directly via pathHistoryEncodeRecord where Before != c1.After.
+	cBadCS := mustChangeset(t, model.ChangesetInput{
+		RepoID: repo, Parents: []model.ChangesetID{c1ID}, Message: []byte("gap"),
+		Operations: []model.Operation{pathHistoryTestOp(t, p.Bytes(), model.SetRegular, &bOld3)},
+	})
+	cBadID, _ := model.HashChangeset(ctx, cBadCS)
+	if _, err := histIdx2.writeRecordCompareIfAbsent(pathHistoryCommitRecord{
+		repo:        repo,
+		changeset:   cBadID,
+		hasParent:   true,
+		firstParent: c1ID,
+		treeID:      r2,
+		steps: []PathHistoryStep{{
+			Repository:    repo,
+			Changeset:     cBadID,
+			FirstParent:   c1ID,
+			Path:          p,
+			Before:        pathHistoryTestOp(t, p.Bytes(), model.SetRegular, &bOld2), // disagrees with c1 After (bOld1)!
+			After:         pathHistoryTestOp(t, p.Bytes(), model.SetRegular, &bOld3),
+			BeforePresent: true,
+			AfterPresent:  true,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := blIdx2.QueryBlame(ctx, scope, BlameQuery{
+		Source: cBadID, Path: p, MaxSpans: 8, ExpectedPolicyVersion: scope.PolicyVersion,
+	}); !errors.Is(err, ErrLineOriginInput) {
+		t.Fatalf("discontinuous lifetime step expected ErrLineOriginInput, got %v", err)
 	}
 }

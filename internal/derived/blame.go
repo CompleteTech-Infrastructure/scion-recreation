@@ -509,7 +509,7 @@ func (idx *BlameIndex) cleanupTemp() error {
 func blameRecordRel(repo [16]byte, cs model.ChangesetID, path model.Path) string {
 	rawCS, _ := cs.TypedID().MarshalBinary()
 	pathSum := sha256.Sum256(path.Bytes())
-	return filepath.Join("entries", hex.EncodeToString(repo[:])+"_"+hex.EncodeToString(rawCS)+"_"+hex.EncodeToString(pathSum[:16]))
+	return filepath.Join("entries", hex.EncodeToString(repo[:])+"_"+hex.EncodeToString(rawCS)+"_"+hex.EncodeToString(pathSum[:]))
 }
 
 func blameCountTextStats(data []byte) (lineCount uint64, hasFinalNewline bool, empty bool) {
@@ -788,7 +788,8 @@ func (idx *BlameIndex) collectLifetime(
 ) ([]PathHistoryStep, error) {
 	var all []PathHistoryStep
 	var cursor string
-	for {
+	foundStart := false
+	for !foundStart {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -803,31 +804,31 @@ func (idx *BlameIndex) collectLifetime(
 			return nil, err
 		}
 		for _, step := range pg.Entries {
+			used.HistorySteps++
+			if len(all) == 0 && !step.AfterPresent {
+				return nil, ErrLineOriginAbsent
+			}
 			if uint64(len(all)) == idx.limits.MaxHistoryEntries {
 				return nil, ErrLineOriginBudget
 			}
 			all = append(all, step)
+			if !step.BeforePresent && step.AfterPresent {
+				foundStart = true
+				break
+			}
 		}
-		used.HistorySteps += uint64(len(pg.Entries))
-		if pg.NextCursor == "" {
+		if foundStart || pg.NextCursor == "" {
 			break
 		}
 		cursor = pg.NextCursor
 	}
-	if len(all) == 0 || !all[0].AfterPresent {
+	if len(all) == 0 {
 		return nil, ErrLineOriginAbsent
 	}
-	startIdx := -1
-	for i, ev := range all {
-		if !ev.BeforePresent && ev.AfterPresent {
-			startIdx = i
-			break
-		}
-	}
-	if startIdx == -1 {
+	if !foundStart {
 		return nil, ErrLineOriginInput
 	}
-	return all[:startIdx+1], nil
+	return all, nil
 }
 
 func blameSliceResult(res BlameResult, r *BlameLineRange, maxSpans uint64) (BlameResult, error) {
@@ -906,6 +907,9 @@ func (idx *BlameIndex) computeOrLoad(
 		return bad(err)
 	} else if ok {
 		used.CacheHit = true
+		if cached.Spans != nil {
+			cached.Spans = append([]LineOriginSpan(nil), cached.Spans...)
+		}
 		return cached, *used, nil
 	}
 
@@ -917,12 +921,20 @@ func (idx *BlameIndex) computeOrLoad(
 		return bad(ErrLineOriginBudget)
 	}
 
-	// Validate every state in the current lifetime is regular or executable text.
-	for _, ev := range lifetime {
+	// Validate every state in the current lifetime is regular or executable text
+	// and verify strict Before == prev.After continuity across steps.
+	for i, ev := range lifetime {
 		if !ev.AfterPresent || (ev.After.Tag() != model.SetRegular && ev.After.Tag() != model.SetExecutable) {
 			return bad(ErrLineOriginInput)
 		}
 		if _, ok := ev.After.Target(); !ok {
+			return bad(ErrLineOriginInput)
+		}
+		if i < len(lifetime)-1 {
+			if !ev.BeforePresent || ev.Before != lifetime[i+1].After {
+				return bad(ErrLineOriginInput)
+			}
+		} else if ev.BeforePresent {
 			return bad(ErrLineOriginInput)
 		}
 	}
@@ -1054,6 +1066,9 @@ func (idx *BlameIndex) computeOrLoad(
 		if err := idx.writeCompareIfAbsent(curRes); err != nil {
 			return bad(err)
 		}
+	}
+	if curRes.Spans != nil {
+		curRes.Spans = append([]LineOriginSpan(nil), curRes.Spans...)
 	}
 	return curRes, *used, nil
 }
