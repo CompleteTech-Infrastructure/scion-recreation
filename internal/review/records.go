@@ -1007,15 +1007,15 @@ func (s *RecordStore) ResolveThread(ctx context.Context, in ResolveThreadInput) 
 	if !ok || ps.Identity != tr.Patchset || ps.Source != tr.RangeAnchor.Source {
 		return ThreadRecord{}, ErrCorruptData
 	}
+	ts, err := s.recheckCommitAuth(ctx, in.Scope, ActionResolveThread, &ps.Source, nil)
+	if err != nil {
+		return ThreadRecord{}, err
+	}
 	if tr.Version != in.ExpectedVersion {
 		return ThreadRecord{}, ErrVersionConflict
 	}
 	if tr.Version == math.MaxUint64 {
 		return ThreadRecord{}, ErrResourceExhausted
-	}
-	ts, err := s.recheckCommitAuth(ctx, in.Scope, ActionResolveThread, &ps.Source, nil)
-	if err != nil {
-		return ThreadRecord{}, err
 	}
 	tr.Metadata = makeRecordMetadata(in.Scope, ts)
 	tr.Version++
@@ -1305,6 +1305,15 @@ func (s *RecordStore) GetPatchset(ctx context.Context, scope RequestScope, chang
 	return out, nil
 }
 
+func (s *RecordStore) authorizePatchsetRead(ctx context.Context, scope RequestScope, ps Patchset) error {
+	var basePtr *SourceRevision
+	if ps.HasBase {
+		b := ps.Base
+		basePtr = &b
+	}
+	return s.postReadAuthorize(ctx, scope, &ps.Source, basePtr)
+}
+
 // ListPatchsets returns authorized patchsets for changeRequestID ordered by PatchsetID.
 func (s *RecordStore) ListPatchsets(ctx context.Context, scope RequestScope, changeRequestID string, q ListQuery) ([]Patchset, string, error) {
 	if !validID(changeRequestID) || q.validate() != nil || q.PatchsetID != "" {
@@ -1323,6 +1332,7 @@ func (s *RecordStore) ListPatchsets(ctx context.Context, scope RequestScope, cha
 		rs.mu.Unlock()
 		return nil, "", ErrNotFound
 	}
+	curPS := st.cr.CurrentPatchset.clone()
 	all := make([]Patchset, 0, len(st.patchsets))
 	for _, ps := range st.patchsets {
 		if q.Cursor != "" && ps.Identity.PatchsetID <= q.Cursor {
@@ -1332,17 +1342,15 @@ func (s *RecordStore) ListPatchsets(ctx context.Context, scope RequestScope, cha
 	}
 	rs.mu.Unlock()
 
+	if err := s.authorizePatchsetRead(ctx, scope, curPS); err != nil {
+		return nil, "", err
+	}
 	sort.Slice(all, func(i, j int) bool {
 		return all[i].Identity.PatchsetID < all[j].Identity.PatchsetID
 	})
 	visible := make([]Patchset, 0, len(all))
 	for _, ps := range all {
-		var basePtr *SourceRevision
-		if ps.HasBase {
-			b := ps.Base
-			basePtr = &b
-		}
-		if err := s.postReadAuthorize(ctx, scope, &ps.Source, basePtr); err != nil {
+		if err := s.authorizePatchsetRead(ctx, scope, ps); err != nil {
 			if ctx.Err() != nil {
 				return nil, "", ctx.Err()
 			}
@@ -1371,11 +1379,15 @@ func (s *RecordStore) ListThreads(ctx context.Context, scope RequestScope, chang
 		rs.mu.Unlock()
 		return nil, "", ErrNotFound
 	}
+	curPS := st.cr.CurrentPatchset.clone()
+	var filterPS Patchset
 	if q.PatchsetID != "" {
-		if _, ok := st.patchsets[q.PatchsetID]; !ok {
+		ps, ok := st.patchsets[q.PatchsetID]
+		if !ok {
 			rs.mu.Unlock()
 			return nil, "", ErrNotFound
 		}
+		filterPS = ps.clone()
 	}
 	all := make([]ThreadRecord, 0, len(st.threads))
 	for _, tr := range st.threads {
@@ -1389,6 +1401,14 @@ func (s *RecordStore) ListThreads(ctx context.Context, scope RequestScope, chang
 	}
 	rs.mu.Unlock()
 
+	if err := s.authorizePatchsetRead(ctx, scope, curPS); err != nil {
+		return nil, "", err
+	}
+	if q.PatchsetID != "" {
+		if err := s.authorizePatchsetRead(ctx, scope, filterPS); err != nil {
+			return nil, "", err
+		}
+	}
 	sort.Slice(all, func(i, j int) bool {
 		return all[i].ThreadID < all[j].ThreadID
 	})
@@ -1424,11 +1444,15 @@ func (s *RecordStore) ListApprovals(ctx context.Context, scope RequestScope, cha
 		rs.mu.Unlock()
 		return nil, "", ErrNotFound
 	}
+	curPS := st.cr.CurrentPatchset.clone()
+	var filterPS Patchset
 	if q.PatchsetID != "" {
-		if _, ok := st.patchsets[q.PatchsetID]; !ok {
+		ps, ok := st.patchsets[q.PatchsetID]
+		if !ok {
 			rs.mu.Unlock()
 			return nil, "", ErrNotFound
 		}
+		filterPS = ps.clone()
 	}
 	all := make([]ApprovalRecord, 0, len(st.approvals))
 	for _, ar := range st.approvals {
@@ -1442,6 +1466,14 @@ func (s *RecordStore) ListApprovals(ctx context.Context, scope RequestScope, cha
 	}
 	rs.mu.Unlock()
 
+	if err := s.authorizePatchsetRead(ctx, scope, curPS); err != nil {
+		return nil, "", err
+	}
+	if q.PatchsetID != "" {
+		if err := s.authorizePatchsetRead(ctx, scope, filterPS); err != nil {
+			return nil, "", err
+		}
+	}
 	sort.Slice(all, func(i, j int) bool {
 		return all[i].ApprovalID < all[j].ApprovalID
 	})

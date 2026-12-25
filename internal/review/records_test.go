@@ -700,6 +700,60 @@ func TestRecordStorePaginationFilteringAndBoundaryFailures(t *testing.T) {
 		t.Fatalf("ListApprovals hidden filter mismatch: %+v next=%q err=%v", apVis, apNext, err)
 	}
 
+	// Empty hidden PatchsetID filter (0 threads/approvals) and hidden PatchsetID with records
+	// MUST both return ErrNotFound rather than (nil, "", nil) existence oracle.
+	csHideEmpty := pubs.add(repo, 4, "phe")
+	auth.mu.Lock()
+	auth.hiddenSource = nil
+	auth.mu.Unlock()
+	if _, err := s.AddPatchset(context.Background(), AddPatchsetInput{
+		Scope:           scope,
+		ChangeRequestID: "cr-f",
+		PatchsetID:      "ps-4-empty-hide",
+		ExpectedVersion: 2,
+		Source:          SourceRevision{Repository: repo, Changeset: csHideEmpty},
+		MutationKey:     "k-f-4",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	auth.mu.Lock()
+	auth.hiddenSource = map[model.ChangesetID]bool{csHide: true, csHideEmpty: true}
+	auth.mu.Unlock()
+	for _, hiddenPS := range []string{"ps-2", "ps-4-empty-hide"} {
+		if _, _, err := s.ListThreads(context.Background(), scope, "cr-f", ListQuery{PatchsetID: hiddenPS, Limit: 10}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("ListThreads hidden PatchsetID=%s leaked existence: %v", hiddenPS, err)
+		}
+		if _, _, err := s.ListApprovals(context.Background(), scope, "cr-f", ListQuery{PatchsetID: hiddenPS, Limit: 10}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("ListApprovals hidden PatchsetID=%s leaked existence: %v", hiddenPS, err)
+		}
+	}
+
+	// ResolveThread against hidden ps.Source with mismatched ExpectedVersion MUST fail ErrPermissionDenied
+	// BEFORE checking version (no version-conflict probe oracle).
+	if _, err := s.ResolveThread(context.Background(), ResolveThreadInput{
+		Scope:           scope,
+		ThreadID:        "th-hide",
+		ExpectedVersion: 999,
+		Resolved:        true,
+		MutationKey:     "k-resolve-hidden-src",
+	}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("ResolveThread on hidden source with wrong version did not fail ErrPermissionDenied: %v", err)
+	}
+
+	// Hidden CurrentPatchset MUST return ErrNotFound across ListPatchsets, ListThreads, ListApprovals.
+	auth.mu.Lock()
+	auth.hiddenSource = map[model.ChangesetID]bool{csHideEmpty: true} // ps-4-empty-hide is CurrentPatchset
+	auth.mu.Unlock()
+	if _, _, err := s.ListPatchsets(context.Background(), scope, "cr-f", ListQuery{Limit: 10}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ListPatchsets hidden CurrentPatchset leaked: %v", err)
+	}
+	if _, _, err := s.ListThreads(context.Background(), scope, "cr-f", ListQuery{Limit: 10}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ListThreads hidden CurrentPatchset leaked: %v", err)
+	}
+	if _, _, err := s.ListApprovals(context.Background(), scope, "cr-f", ListQuery{Limit: 10}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ListApprovals hidden CurrentPatchset leaked: %v", err)
+	}
+
 	// Reject malformed inputs, mismatched PublicationID, cross-repo SourceRevision, and canceled ctx.
 	auth.mu.Lock()
 	auth.hiddenSource = nil
