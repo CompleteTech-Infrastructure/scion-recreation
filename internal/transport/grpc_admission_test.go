@@ -1175,6 +1175,13 @@ func TestGRPCAdmissionCrossGateIsolation(t *testing.T) {
 	}
 }
 
+type testCtxStreamWrapper struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (w testCtxStreamWrapper) Context() context.Context { return w.ctx }
+
 func TestGRPCAdmissionPolicyOverrideAndUploadOnlyDefense(t *testing.T) {
 	f := newGRPCAuthFixture(t)
 	adm, err := authz.NewAdmission(authz.DefaultAdmissionLimits())
@@ -1238,14 +1245,26 @@ func TestGRPCAdmissionPolicyOverrideAndUploadOnlyDefense(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var innerCalls atomic.Int64
-	admSrv, err := gate.NewServer(WithInnerUnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if _, ok := AdmittedSessionFromContext(ctx); !ok {
-			t.Fatal("inner unary interceptor ran before AdmissionGate established AdmittedSession")
-		}
-		innerCalls.Add(1)
-		return handler(ctx, req)
-	}))
+	var innerCalls, innerStreamCalls atomic.Int64
+	type wrappedStreamKey struct{}
+	admSrv, err := gate.NewServer(
+		WithInnerUnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			if _, ok := AdmittedSessionFromContext(ctx); !ok {
+				t.Fatal("inner unary interceptor ran before AdmissionGate established AdmittedSession")
+			}
+			innerCalls.Add(1)
+			return handler(ctx, req)
+		}),
+		WithInnerStreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			if _, ok := AdmittedSessionFromContext(ss.Context()); !ok {
+				t.Fatal("inner stream interceptor ran before AdmissionGate established AdmittedSession")
+			}
+			innerStreamCalls.Add(1)
+			// Wrap ServerStream in a concrete middleware type with extended context;
+			// WrapServiceDesc must NOT double-wrap into a second admittedServerStream.
+			return handler(srv, testCtxStreamWrapper{ServerStream: ss, ctx: context.WithValue(ss.Context(), wrappedStreamKey{}, true)})
+		}),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1270,14 +1289,36 @@ func TestGRPCAdmissionPolicyOverrideAndUploadOnlyDefense(t *testing.T) {
 		admSrv.Stop()
 		<-done
 	}()
-	if _, err := objectsv1.NewObjectServiceClient(cc).Capabilities(context.Background(), validCapabilitiesRequest()); status.Code(err) != codes.Unauthenticated || innerCalls.Load() != 0 {
+	client := objectsv1.NewObjectServiceClient(cc)
+	if _, err := client.Capabilities(context.Background(), validCapabilitiesRequest()); status.Code(err) != codes.Unauthenticated || innerCalls.Load() != 0 {
 		t.Fatalf("unauthenticated call reached inner interceptor: err=%v innerCalls=%d", err, innerCalls.Load())
+	}
+	noAuthStream, err := client.GetObjects(context.Background(), &objectsv1.GetObjectsRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{1}, 16)},
+	})
+	if err == nil {
+		_, err = noAuthStream.Recv()
+	}
+	if status.Code(err) != codes.Unauthenticated || innerStreamCalls.Load() != 0 {
+		t.Fatalf("unauthenticated stream reached inner interceptor: err=%v innerStreamCalls=%d", err, innerStreamCalls.Load())
 	}
 	ctxAuth, err := AppendSessionMetadata(context.Background(), f.cred, f.proof)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := objectsv1.NewObjectServiceClient(cc).Capabilities(ctxAuth, validCapabilitiesRequest()); err != nil || objSrv.calls.Load() != 1 || innerCalls.Load() != 1 {
+	if _, err := client.Capabilities(ctxAuth, validCapabilitiesRequest()); err != nil || objSrv.calls.Load() != 1 || innerCalls.Load() != 1 {
 		t.Fatalf("AdmittedServer Capabilities failed: err=%v calls=%d inner=%d", err, objSrv.calls.Load(), innerCalls.Load())
+	}
+	streamOK, err := client.GetObjects(ctxAuth, &objectsv1.GetObjectsRequest{
+		Transport: &objectsv1.RequestContext{ApiVersion: 1, RequestId: bytes.Repeat([]byte{2}, 16)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := streamOK.Recv(); err != nil {
+		t.Fatalf("AdmittedServer GetObjects with wrapped inner stream interceptor failed: %v", err)
+	}
+	if objSrv.calls.Load() != 2 || innerStreamCalls.Load() != 1 {
+		t.Fatalf("AdmittedServer GetObjects counts wrong: calls=%d innerStream=%d", objSrv.calls.Load(), innerStreamCalls.Load())
 	}
 }

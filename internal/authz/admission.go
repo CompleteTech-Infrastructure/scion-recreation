@@ -386,7 +386,7 @@ func (a *Admission) acquireLocked(ctx context.Context, principal PrincipalID, se
 		}
 		return p, nil
 	}
-	if uint64(len(a.queue)) >= a.limits.Waiters || count >= a.limits.PerPrincipalWaiters {
+	if uint64(len(a.queue)) >= a.limits.Waiters || count >= a.limits.PerPrincipalWaiters || a.active+uint64(len(a.queue))+a.verifying >= a.limits.InFlight+a.limits.Waiters {
 		a.mu.Unlock()
 		return nil, ErrAdmissionLimit
 	}

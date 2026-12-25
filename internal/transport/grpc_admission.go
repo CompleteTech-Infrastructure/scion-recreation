@@ -59,8 +59,9 @@ type MethodPolicy struct {
 
 // SessionExtractor extracts internal identity and session proofs from incoming
 // gRPC context and metadata without mutating or trusting unverified claims.
-// Extractors run per-RPC on admission-bounded goroutines and must remain O(1)
-// non-blocking header parsing (never performing blocking I/O).
+// Extractors run per-RPC before AcquireSession's verifying cap (bounded per
+// connection by MaxConcurrentStreams) and must remain O(1) non-blocking header
+// parsing (never performing blocking I/O).
 type SessionExtractor func(ctx context.Context, md metadata.MD) (*authz.IdentityCredential, *authz.SessionProof, error)
 
 // GateConfig configures an AdmissionGate for gRPC servers.
@@ -92,9 +93,10 @@ type rpcAdmissionSlotKey struct{}
 // AdmittedSession holds the verified session and active request permit bound to
 // an admitted gRPC invocation.
 type AdmittedSession struct {
-	gate    *AdmissionGate
-	Permit  *authz.AdmissionPermit
-	Session authz.VerifiedSession
+	gate          *AdmissionGate
+	streamWrapped bool
+	Permit        *authz.AdmissionPermit
+	Session       authz.VerifiedSession
 }
 
 type rpcAdmissionSlot struct {
@@ -125,6 +127,10 @@ func ContextWithAdmittedSession(ctx context.Context, permit *authz.AdmissionPerm
 
 func contextWithGateAdmittedSession(ctx context.Context, gate *AdmissionGate, permit *authz.AdmissionPermit, session authz.VerifiedSession) context.Context {
 	return context.WithValue(ctx, admittedSessionContextKey{}, AdmittedSession{gate: gate, Permit: permit, Session: session})
+}
+
+func contextWithGateAdmittedStream(ctx context.Context, gate *AdmissionGate, permit *authz.AdmissionPermit, session authz.VerifiedSession) context.Context {
+	return context.WithValue(ctx, admittedSessionContextKey{}, AdmittedSession{gate: gate, streamWrapped: true, Permit: permit, Session: session})
 }
 
 // AdmittedSessionFromContext returns the authenticated session and admission
@@ -669,10 +675,8 @@ func (g *AdmissionGate) WrapServiceDesc(desc *grpc.ServiceDesc) *grpc.ServiceDes
 				ClientStreams: sd.ClientStreams,
 				Handler: func(srv any, ss grpc.ServerStream) error {
 					ctx := ss.Context()
-					if admitted, ok := ctx.Value(admittedSessionContextKey{}).(AdmittedSession); ok && admitted.Permit != nil && admitted.gate == g {
-						if wrappedStream, ok := ss.(*admittedServerStream); ok && wrappedStream.gate == g {
-							return orig(srv, ss)
-						}
+					if admitted, ok := ctx.Value(admittedSessionContextKey{}).(AdmittedSession); ok && admitted.Permit != nil && admitted.gate == g && admitted.streamWrapped {
+						return orig(srv, ss)
 					}
 					if !hasPolicy {
 						return status.Error(codes.Unimplemented, "unimplemented")
@@ -698,7 +702,7 @@ func (g *AdmissionGate) WrapServiceDesc(desc *grpc.ServiceDesc) *grpc.ServiceDes
 						}
 						defer permit.Release()
 					}
-					ctx = contextWithGateAdmittedSession(ctx, g, permit, vs)
+					ctx = contextWithGateAdmittedStream(ctx, g, permit, vs)
 					return orig(srv, &admittedServerStream{
 						ServerStream: ss,
 						ctx:          ctx,
@@ -737,6 +741,9 @@ func (s *admittedServerStream) SendMsg(m any) error {
 }
 
 func (s *admittedServerStream) RecvMsg(m any) error {
+	if _, alreadyTarget := m.(*admittedWireTarget); alreadyTarget {
+		return s.ServerStream.RecvMsg(m)
+	}
 	pm := messageV2Of(m)
 	if pm == nil {
 		return status.Error(codes.InvalidArgument, "invalid request")
@@ -952,10 +959,8 @@ func (g *AdmissionGate) StreamServerInterceptor() grpc.StreamServerInterceptor {
 func (g *AdmissionGate) streamServerInterceptor(uploadOnly bool) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		ctx := ss.Context()
-		if admitted, ok := ctx.Value(admittedSessionContextKey{}).(AdmittedSession); ok && admitted.Permit != nil && admitted.gate == g {
-			if wrappedStream, ok := ss.(*admittedServerStream); ok && wrappedStream.gate == g {
-				return handler(srv, ss)
-			}
+		if admitted, ok := ctx.Value(admittedSessionContextKey{}).(AdmittedSession); ok && admitted.Permit != nil && admitted.gate == g && admitted.streamWrapped {
+			return handler(srv, ss)
 		}
 		if info == nil {
 			return status.Error(codes.Unimplemented, "unimplemented")
@@ -975,7 +980,7 @@ func (g *AdmissionGate) streamServerInterceptor(uploadOnly bool) grpc.StreamServ
 				return slot.err
 			}
 			if slot.permit != nil {
-				ctx = contextWithGateAdmittedSession(ctx, g, slot.permit, slot.session)
+				ctx = contextWithGateAdmittedStream(ctx, g, slot.permit, slot.session)
 				return handler(srv, &admittedServerStream{
 					ServerStream: ss,
 					ctx:          ctx,
@@ -991,7 +996,7 @@ func (g *AdmissionGate) streamServerInterceptor(uploadOnly bool) grpc.StreamServ
 			return err
 		}
 		defer permit.Release()
-		ctx = contextWithGateAdmittedSession(ctx, g, permit, vs)
+		ctx = contextWithGateAdmittedStream(ctx, g, permit, vs)
 		return handler(srv, &admittedServerStream{
 			ServerStream: ss,
 			ctx:          ctx,
