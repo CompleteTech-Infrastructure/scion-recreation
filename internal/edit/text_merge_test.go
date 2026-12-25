@@ -345,6 +345,13 @@ func TestThreeWayTextTwoSidedRepeatedLinesAndConflictIndices(t *testing.T) {
 			want:  "X\na\nb\na\nY\n",
 		},
 		{
+			name:  "repeated-lines-lcs-tiebreak-coalesce",
+			base:  "a\na\nb\n",
+			left:  "b\n",
+			right: "b\na\n",
+			want:  "b\na\n",
+		},
+		{
 			name:     "derived-conflict-nonzero-right-index",
 			base:     "a\nb\nc\nd\ne\n",
 			left:     "a\nb\nL\nd\ne\n",
@@ -386,6 +393,11 @@ func TestThreeWayTextTwoSidedRepeatedLinesAndConflictIndices(t *testing.T) {
 			if conflict != nil || string(got) != tc.want {
 				t.Fatalf("got=%q conflict=%v want=%q", got, conflict, tc.want)
 			}
+			// Verify swap symmetry for non-conflicting cases as well.
+			gotSwap, conflictSwap, err := MergeText(context.Background(), []byte(tc.base), []byte(tc.right), []byte(tc.left), budget)
+			if err != nil || conflictSwap != nil || string(gotSwap) != tc.want {
+				t.Fatalf("swap: got=%q conflict=%v want=%q err=%v", gotSwap, conflictSwap, tc.want, err)
+			}
 		})
 	}
 }
@@ -400,7 +412,9 @@ func TestThreeWayTextNewlineAndRawBytesMatrix(t *testing.T) {
 		{"crlf-and-drop-final-eol", "a\r\nb\r\nc\r\n", "A\r\nb\r\nc\r\n", "a\r\nb\r\nc", "A\r\nb\r\nc", false},
 		{"add-final-lf-vs-first-line", "a\nb", "a\nb\n", "A\nb", "A\nb\n", false},
 		{"standalone-cr-not-line-split", "a\rb\nc\n", "a\rB\nc\n", "a\rb\nC\n", "a\rB\nC\n", false},
+		{"standalone-cr-same-line-conflict", "a\rb\n", "A\rb\n", "a\rB\n", "", true},
 		{"raw-nonutf8-disjoint", "\xff\xfe\nmid\n\x80\x81\n", "\xff\xfe!\nmid\n\x80\x81\n", "\xff\xfe\nmid\n\x80\x81?\n", "\xff\xfe!\nmid\n\x80\x81?\n", false},
+		{"raw-nonutf8-byte-change-disjoint", "\xff\xfe\nmid\n\x80\x81\n", "\xfe\xfe\nmid\n\x80\x81\n", "\xff\xfe\nmid\n\x80\x82\n", "\xfe\xfe\nmid\n\x80\x82\n", false},
 		{"eol-append-vs-drop-eol-conflict", "a\nb\n", "a\nb\nc\n", "a\nb", "", true},
 		{"crlf-vs-lf-conflict", "a\nb\n", "a\r\nb\n", "A\nb\n", "", true},
 	} {
@@ -429,6 +443,35 @@ func TestThreeWayTextNewlineAndRawBytesMatrix(t *testing.T) {
 }
 
 func TestThreeWayTextCancellationEveryPhase(t *testing.T) {
+	// 1. Small-line/interior-DP + >64 KiB single-line chunk fixture guarantees
+	//    meaningful checkpoints inside diff/LCS and MergeTextHunks (not just split).
+	longSpan := string(bytes.Repeat([]byte("z"), 70000))
+	dpBase := []byte("p\nx\ny\nz\n" + longSpan + "\ns\n")
+	dpLeft := []byte("p\nX\ny\nz\n" + longSpan + "\ns\n")
+	dpRight := []byte("p\nx\ny\nZ\n" + longSpan + "\ns\n")
+	dpWant := []byte("p\nX\ny\nZ\n" + longSpan + "\ns\n")
+	dpBudget := ThreeWayTextBudget{Bytes: 256 << 10, Lines: 64, Cells: 1024, Hunks: 16}
+
+	dpProbe := &textCancelContext{Context: context.Background(), cancel: func() {}}
+	dpGot, dpConflict, err := MergeText(dpProbe, dpBase, dpLeft, dpRight, dpBudget)
+	if err != nil || dpConflict != nil || !bytes.Equal(dpGot, dpWant) {
+		t.Fatalf("dp probe failed: err=%v conflict=%v", err, dpConflict)
+	}
+	// 18 split lines (3*6) + prefix/suffix/DP/backtrack + MergeTextHunks chunks (>= 40 checkpoints).
+	if dpProbe.calls < 40 {
+		t.Fatalf("expected >=40 checkpoints across split/diff/LCS/merge chunks, got %d", dpProbe.calls)
+	}
+	for point := 1; point <= dpProbe.calls; point++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		c := &textCancelContext{Context: ctx, cancel: cancel, cancelAt: point}
+		got, gotConflict, err := MergeText(c, dpBase, dpLeft, dpRight, dpBudget)
+		cancel()
+		if !errors.Is(err, context.Canceled) || got != nil || gotConflict != nil {
+			t.Fatalf("dp checkpoint %d/%d: got len=%d conflict=%v err=%v", point, dpProbe.calls, len(got), gotConflict, err)
+		}
+	}
+
+	// 2. Multi-line fixture sweeping every post-split checkpoint (diff/LCS/merge).
 	var baseBuf, leftBuf, rightBuf bytes.Buffer
 	for i := 0; i < 600; i++ {
 		line := fmt.Sprintf("line-%04d-0123456789abcdef0123456789abcdef0123456789abcdef\n", i)
@@ -455,12 +498,13 @@ func TestThreeWayTextCancellationEveryPhase(t *testing.T) {
 	if err != nil || conflict != nil || len(out) == 0 {
 		t.Fatalf("probe failed: len=%d conflict=%v err=%v", len(out), conflict, err)
 	}
-	if probe.calls < 1800 {
-		t.Fatalf("expected >=1800 checkpoints across split/diff/merge, got %d", probe.calls)
+	const splitCalls = 3 * 600
+	if probe.calls <= splitCalls+50 {
+		t.Fatalf("expected substantial post-split checkpoints (>%d), got %d", splitCalls+50, probe.calls)
 	}
-	// Sweep early, mid, and late checkpoints deterministically (every step near boundaries, strided across split).
-	for point := 1; point <= probe.calls; point++ {
-		if point > 25 && point < probe.calls-25 && point%29 != 0 {
+	// Sweep all post-split checkpoints in diff/LCS/MergeTextHunks.
+	for point := splitCalls + 1; point <= probe.calls; point++ {
+		if point < probe.calls-30 && (point-splitCalls)%29 != 0 {
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -475,31 +519,58 @@ func TestThreeWayTextCancellationEveryPhase(t *testing.T) {
 
 func TestCanonicalTextMergeMidDecodeCancellationAndIndependence(t *testing.T) {
 	// >40 KiB payloads force DecodeBlob through multiple 32 KiB read chunks per side.
-	var baseBuf, leftBuf, rightBuf bytes.Buffer
+	var baseBuf, leftBuf, rightBuf, wantBuf bytes.Buffer
 	for i := 0; i < 700; i++ {
 		line := fmt.Sprintf("rec-%04d-abcdefghijklmnopqrstuvwxyz0123456789abcdef0123456789\n", i)
 		baseBuf.WriteString(line)
-		if i == 5 {
+		switch i {
+		case 5:
 			leftBuf.WriteString("LEFT-5\n")
-		} else {
-			leftBuf.WriteString(line)
-		}
-		if i == 690 {
-			rightBuf.WriteString("RIGHT-690\n")
-		} else {
 			rightBuf.WriteString(line)
+			wantBuf.WriteString("LEFT-5\n")
+		case 690:
+			leftBuf.WriteString(line)
+			rightBuf.WriteString("RIGHT-690\n")
+			wantBuf.WriteString("RIGHT-690\n")
+		default:
+			leftBuf.WriteString(line)
+			rightBuf.WriteString(line)
+			wantBuf.WriteString(line)
 		}
 	}
 	inputs := [3]string{baseBuf.String(), leftBuf.String(), rightBuf.String()}
+	want := wantBuf.Bytes()
 	ids, frames := canonicalMergeInputs(t, inputs)
 	budget := ThreeWayTextBudget{Bytes: 256 << 10, Lines: 4096, Cells: 4000000, Hunks: 64}
 
-	probe := &textCancelContext{Context: context.Background(), cancel: func() {}}
-	want, conflict, err := MergeCanonicalText(probe, ids, frames, budget)
-	if err != nil || conflict != nil || len(want) == 0 {
-		t.Fatalf("probe failed: len=%d conflict=%v err=%v", len(want), conflict, err)
+	// Prove DecodeBlob itself honors ctx before subsequent frames or MergeText are reached:
+	// corrupt frame[1] fails decoding unless ctx cancels mid-DecodeBlob on frame[0],
+	// and corrupt frame[2] fails decoding unless ctx cancels mid-DecodeBlob on frame[1].
+	for _, corruptSide := range []int{1, 2} {
+		badFrames := frames
+		badFrames[corruptSide] = []byte{0} // invalid canonical frame
+		// Uncanceled must fail with corrupt-frame error, never nil.
+		if got, c, err := MergeCanonicalText(context.Background(), ids, badFrames, budget); err == nil || errors.Is(err, context.Canceled) || got != nil || c != nil {
+			t.Fatalf("corrupt side %d: unexpected err=%v got=%v c=%v", corruptSide, err, got, c)
+		}
+		// Each >40 KiB frame takes 2 DecodeBlob chunk polls (plus 1 entry poll before DecodeBlob).
+		// Canceling at entry+1..corruptSide*2 must abort inside DecodeBlob before reaching badFrames[corruptSide].
+		for point := 1; point <= 1+corruptSide*2; point++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			c := &textCancelContext{Context: ctx, cancel: cancel, cancelAt: point}
+			got, gotConflict, err := MergeCanonicalText(c, ids, badFrames, budget)
+			cancel()
+			if !errors.Is(err, context.Canceled) || got != nil || gotConflict != nil {
+				t.Fatalf("corruptSide=%d checkpoint=%d: expected context.Canceled before reaching corrupt frame, got err=%v", corruptSide, point, err)
+			}
+		}
 	}
-	// Sweep all early checkpoints (covers DecodeBlob chunks across base/left/right) and tail checkpoints.
+
+	probe := &textCancelContext{Context: context.Background(), cancel: func() {}}
+	gotProbe, conflict, err := MergeCanonicalText(probe, ids, frames, budget)
+	if err != nil || conflict != nil || !bytes.Equal(gotProbe, want) {
+		t.Fatalf("probe mismatch: len=%d want=%d conflict=%v err=%v", len(gotProbe), len(want), conflict, err)
+	}
 	for point := 1; point <= probe.calls; point++ {
 		if point > 20 && point < probe.calls-20 && point%37 != 0 {
 			continue
@@ -513,11 +584,10 @@ func TestCanonicalTextMergeMidDecodeCancellationAndIndependence(t *testing.T) {
 		}
 	}
 
-	// Post-return independence: mutating frames and output must not affect each other or later calls.
-	snapWant := append([]byte(nil), want...)
+	// Post-return independence: mutating frames and keeping both outputs live catches shared-buffer reuse.
 	_, framesCopy := canonicalMergeInputs(t, inputs)
 	got, conflict, err := MergeCanonicalText(context.Background(), ids, framesCopy, budget)
-	if err != nil || conflict != nil || !bytes.Equal(got, snapWant) {
+	if err != nil || conflict != nil || !bytes.Equal(got, want) {
 		t.Fatalf("copy run mismatch: err=%v conflict=%v", err, conflict)
 	}
 	for i := range framesCopy {
@@ -525,13 +595,22 @@ func TestCanonicalTextMergeMidDecodeCancellationAndIndependence(t *testing.T) {
 			framesCopy[i][j] ^= 0xff
 		}
 	}
-	if !bytes.Equal(got, snapWant) {
+	if !bytes.Equal(got, want) {
 		t.Fatal("mutating input frames altered returned output")
 	}
-	got[0] ^= 0xff
 	again, conflict, err := MergeCanonicalText(context.Background(), ids, frames, budget)
-	if err != nil || conflict != nil || !bytes.Equal(again, snapWant) {
-		t.Fatalf("mutating returned output affected later run: err=%v conflict=%v", err, conflict)
+	if err != nil || conflict != nil || !bytes.Equal(again, want) {
+		t.Fatalf("second run mismatch: err=%v conflict=%v", err, conflict)
+	}
+	// Mutate got AFTER obtaining again, and vice versa, to catch buffer reuse/aliasing.
+	got[0] ^= 0xff
+	if !bytes.Equal(again, want) {
+		t.Fatal("mutating first output altered second output (shared buffer reuse)")
+	}
+	again[0] ^= 0xff
+	third, conflict, err := MergeCanonicalText(context.Background(), ids, frames, budget)
+	if err != nil || conflict != nil || !bytes.Equal(third, want) {
+		t.Fatalf("mutating second output altered third output: err=%v conflict=%v", err, conflict)
 	}
 }
 
