@@ -158,19 +158,33 @@ variable "pool_specs" {
     error_message = "pool_specs must declare all 6 independently scalable component pools."
   }
   validation {
+    condition = (
+      var.pool_specs["node_daemon"].tier == "node" &&
+      var.pool_specs["regional_cache"].tier == "regional" &&
+      var.pool_specs["authority"].tier == "authority" &&
+      var.pool_specs["query"].tier == "authority" &&
+      var.pool_specs["derived"].tier == "authority" &&
+      var.pool_specs["ingestion"].tier == "authority"
+    )
+    error_message = "Each pool must bind strictly to its designated Canopy tier (node_daemon=node, regional_cache=regional, control/authority pools=authority)."
+  }
+  validation {
     condition = alltrue([for p in values(var.pool_specs) : (
       contains(["authority", "regional", "node"], p.tier) &&
+      floor(p.min_replicas) == p.min_replicas && floor(p.max_replicas) == p.max_replicas &&
       p.min_replicas >= 1 && p.max_replicas >= p.min_replicas && p.max_replicas <= 128 &&
-      p.max_concurrency >= 1 && p.max_concurrency <= 1024 &&
-      p.queue_limit >= 1 && p.queue_limit <= 64 &&
-      can(cidrnetmask(p.subnet_cidr)) && length(p.audience) >= 1 && length(p.audience) <= 256 &&
-      can(regex("@sha256:[0-9a-f]{64}$", p.image))
+      floor(p.max_concurrency) == p.max_concurrency && p.max_concurrency >= 1 && p.max_concurrency <= 1024 &&
+      floor(p.queue_limit) == p.queue_limit && p.queue_limit >= 1 && p.queue_limit <= 64 &&
+      contains(["1", "2", "4", "8"], p.cpu) && contains(["1Gi", "2Gi", "4Gi", "8Gi", "16Gi"], p.memory) &&
+      can(cidrnetmask(p.subnet_cidr)) && can(regex("^(10\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)|172\\.(1[6-9]|2[0-9]|3[01])\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)|192\\.168\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))\\.0/24$", p.subnet_cidr)) &&
+      length(p.audience) >= 1 && length(p.audience) <= 256 &&
+      can(regex("@sha256:[0-9a-f]{64}$", p.image)) && !can(regex("(?i)(localhost|127\\.0\\.0\\.1|emulator)", p.image))
     )])
-    error_message = "Every pool requires bounded replicas (1..128), concurrency (1..1024), finite queue_limit (1..64), valid CIDR, 1..256B audience, and digest-pinned image."
+    error_message = "Every pool requires integer bounded replicas (1..128), concurrency (1..1024), finite queue_limit (1..64), bounded CPU/RAM, RFC1918 /24 subnet, 1..256B audience, and non-emulator digest-pinned image."
   }
   validation {
     condition     = length(distinct([for p in values(var.pool_specs) : p.audience])) == 6 && length(distinct([for p in values(var.pool_specs) : p.subnet_cidr])) == 6
-    error_message = "Each component pool must own a distinct serving audience and regional subnet CIDR."
+    error_message = "Each component pool must own a distinct serving audience and non-overlapping regional /24 subnet CIDR."
   }
 }
 
@@ -203,26 +217,26 @@ variable "network_limits" {
   }
   validation {
     condition = (
-      var.network_limits.max_topology_inflight >= 1 && var.network_limits.max_topology_inflight <= 4096 &&
-      var.network_limits.max_endpoint_inflight >= 1 && var.network_limits.max_endpoint_inflight <= 1024 &&
-      var.network_limits.max_concurrent_misses >= 1 && var.network_limits.max_concurrent_misses <= 256 &&
-      var.network_limits.max_waiters_per_miss >= 1 && var.network_limits.max_waiters_per_miss <= 64 &&
-      var.network_limits.max_total_pending_waiters >= var.network_limits.max_waiters_per_miss && var.network_limits.max_total_pending_waiters <= 256 &&
-      var.network_limits.max_upstream_requests_per_win >= 1 && var.network_limits.max_upstream_requests_per_win <= 10000 &&
-      var.network_limits.max_upstream_bytes_per_win >= 1 && var.network_limits.max_upstream_bytes_per_win <= 1073741824 &&
-      var.network_limits.max_inflight_upstream_bytes >= 1 && var.network_limits.max_inflight_upstream_bytes <= 134217728 &&
-      var.network_limits.budget_window_seconds >= 1 && var.network_limits.budget_window_seconds <= 60 &&
-      var.network_limits.upstream_timeout_seconds >= 1 && var.network_limits.upstream_timeout_seconds <= 15 &&
-      var.network_limits.admission_in_flight >= 1 && var.network_limits.admission_in_flight <= 8 &&
-      var.network_limits.admission_per_principal >= 1 && var.network_limits.admission_per_principal <= 8 &&
-      var.network_limits.admission_waiters >= 1 && var.network_limits.admission_waiters <= 64 &&
-      var.network_limits.admission_per_principal_waiters >= 1 && var.network_limits.admission_per_principal_waiters <= 8 &&
-      var.network_limits.admission_deadline_ms >= 1 && var.network_limits.admission_deadline_ms <= 30000 &&
-      var.network_limits.admission_retries >= 0 && var.network_limits.admission_retries <= 3 &&
-      var.network_limits.regional_rate_limit_rps >= 1 && var.network_limits.regional_rate_limit_rps <= 10000 &&
-      length(var.network_limits.allowed_egress_cidrs) > 0 && !contains(var.network_limits.allowed_egress_cidrs, "0.0.0.0/0")
+      floor(var.network_limits.max_topology_inflight) == var.network_limits.max_topology_inflight && var.network_limits.max_topology_inflight >= 1 && var.network_limits.max_topology_inflight <= 4096 &&
+      floor(var.network_limits.max_endpoint_inflight) == var.network_limits.max_endpoint_inflight && var.network_limits.max_endpoint_inflight >= 1 && var.network_limits.max_endpoint_inflight <= 1024 &&
+      floor(var.network_limits.max_concurrent_misses) == var.network_limits.max_concurrent_misses && var.network_limits.max_concurrent_misses >= 1 && var.network_limits.max_concurrent_misses <= 256 &&
+      floor(var.network_limits.max_waiters_per_miss) == var.network_limits.max_waiters_per_miss && var.network_limits.max_waiters_per_miss >= 1 && var.network_limits.max_waiters_per_miss <= 64 &&
+      floor(var.network_limits.max_total_pending_waiters) == var.network_limits.max_total_pending_waiters && var.network_limits.max_total_pending_waiters >= var.network_limits.max_waiters_per_miss && var.network_limits.max_total_pending_waiters <= 256 &&
+      floor(var.network_limits.max_upstream_requests_per_win) == var.network_limits.max_upstream_requests_per_win && var.network_limits.max_upstream_requests_per_win >= 1 && var.network_limits.max_upstream_requests_per_win <= 10000 &&
+      floor(var.network_limits.max_upstream_bytes_per_win) == var.network_limits.max_upstream_bytes_per_win && var.network_limits.max_upstream_bytes_per_win >= 1 && var.network_limits.max_upstream_bytes_per_win <= 1073741824 &&
+      floor(var.network_limits.max_inflight_upstream_bytes) == var.network_limits.max_inflight_upstream_bytes && var.network_limits.max_inflight_upstream_bytes >= 1 && var.network_limits.max_inflight_upstream_bytes <= 134217728 &&
+      floor(var.network_limits.budget_window_seconds) == var.network_limits.budget_window_seconds && var.network_limits.budget_window_seconds >= 1 && var.network_limits.budget_window_seconds <= 60 &&
+      floor(var.network_limits.upstream_timeout_seconds) == var.network_limits.upstream_timeout_seconds && var.network_limits.upstream_timeout_seconds >= 1 && var.network_limits.upstream_timeout_seconds <= 15 &&
+      floor(var.network_limits.admission_in_flight) == var.network_limits.admission_in_flight && var.network_limits.admission_in_flight >= 1 && var.network_limits.admission_in_flight <= 8 &&
+      floor(var.network_limits.admission_per_principal) == var.network_limits.admission_per_principal && var.network_limits.admission_per_principal >= 1 && var.network_limits.admission_per_principal <= 8 &&
+      floor(var.network_limits.admission_waiters) == var.network_limits.admission_waiters && var.network_limits.admission_waiters >= 1 && var.network_limits.admission_waiters <= 64 &&
+      floor(var.network_limits.admission_per_principal_waiters) == var.network_limits.admission_per_principal_waiters && var.network_limits.admission_per_principal_waiters >= 1 && var.network_limits.admission_per_principal_waiters <= 8 &&
+      floor(var.network_limits.admission_deadline_ms) == var.network_limits.admission_deadline_ms && var.network_limits.admission_deadline_ms >= 1000 && var.network_limits.admission_deadline_ms <= 30000 && var.network_limits.admission_deadline_ms % 1000 == 0 &&
+      floor(var.network_limits.admission_retries) == var.network_limits.admission_retries && var.network_limits.admission_retries >= 0 && var.network_limits.admission_retries <= 3 &&
+      floor(var.network_limits.regional_rate_limit_rps) == var.network_limits.regional_rate_limit_rps && var.network_limits.regional_rate_limit_rps >= 1 && var.network_limits.regional_rate_limit_rps <= 10000 &&
+      length(var.network_limits.allowed_egress_cidrs) > 0 && alltrue([for c in var.network_limits.allowed_egress_cidrs : can(cidrnetmask(c)) && contains(["199.36.153.4/30", "199.36.153.8/30"], c)])
     )
-    error_message = "Queues, bulkheads, budgets, deadlines, and egress CIDRs must be strictly bounded and forbid 0.0.0.0/0 egress."
+    error_message = "Queues, bulkheads, budgets, whole-second deadlines, and egress CIDRs must be strictly integer-bounded and restricted to Private/Restricted Google APIs."
   }
 }
 
@@ -243,15 +257,20 @@ variable "storage_config" {
   }
   validation {
     condition = (
-      var.storage_config.spanner_processing_units >= 100 && var.storage_config.spanner_processing_units <= 10000 &&
-      var.storage_config.spanner_max_concurrent >= 1 && var.storage_config.spanner_max_concurrent <= 256 &&
-      var.storage_config.spanner_session_pool >= 1 && var.storage_config.spanner_session_pool <= 64 &&
-      var.storage_config.spanner_max_retries >= 1 && var.storage_config.spanner_max_retries <= 32 &&
-      var.storage_config.gcs_max_concurrent >= 1 && var.storage_config.gcs_max_concurrent <= 1024 &&
-      var.storage_config.gcs_max_attempts >= 1 && var.storage_config.gcs_max_attempts <= 10 &&
-      var.storage_config.blob_retention_days >= 1 && var.storage_config.blob_retention_days <= 3650
+      floor(var.storage_config.spanner_processing_units) == var.storage_config.spanner_processing_units &&
+      ((var.storage_config.spanner_processing_units >= 100 && var.storage_config.spanner_processing_units <= 1000 && var.storage_config.spanner_processing_units % 100 == 0) ||
+       (var.storage_config.spanner_processing_units > 1000 && var.storage_config.spanner_processing_units <= 10000 && var.storage_config.spanner_processing_units % 1000 == 0)) &&
+      floor(var.storage_config.spanner_max_concurrent) == var.storage_config.spanner_max_concurrent && var.storage_config.spanner_max_concurrent >= 1 && var.storage_config.spanner_max_concurrent <= 256 &&
+      floor(var.storage_config.spanner_session_pool) == var.storage_config.spanner_session_pool && var.storage_config.spanner_session_pool >= 1 && var.storage_config.spanner_session_pool <= 64 &&
+      floor(var.storage_config.spanner_max_retries) == var.storage_config.spanner_max_retries && var.storage_config.spanner_max_retries >= 1 && var.storage_config.spanner_max_retries <= 32 &&
+      floor(var.storage_config.gcs_max_concurrent) == var.storage_config.gcs_max_concurrent && var.storage_config.gcs_max_concurrent >= 1 && var.storage_config.gcs_max_concurrent <= 1024 &&
+      floor(var.storage_config.gcs_max_attempts) == var.storage_config.gcs_max_attempts && var.storage_config.gcs_max_attempts >= 1 && var.storage_config.gcs_max_attempts <= 10 &&
+      floor(var.storage_config.blob_retention_days) == var.storage_config.blob_retention_days && var.storage_config.blob_retention_days >= 1 && var.storage_config.blob_retention_days <= 3650 &&
+      can(regex("^[0-9]+s$", var.storage_config.kms_rotation_seconds)) &&
+      tonumber(trimsuffix(var.storage_config.kms_rotation_seconds, "s")) >= 86400 &&
+      tonumber(trimsuffix(var.storage_config.kms_rotation_seconds, "s")) <= 7776000
     )
-    error_message = "Spanner and Cloud Storage adapter limits must stay within bounded non-zero operational ceilings."
+    error_message = "Spanner processing_units, adapter concurrency/retry ceilings, retention days, and KMS rotation must satisfy valid integer GCP/Canopy bounds."
   }
 }
 
@@ -369,17 +388,13 @@ resource "google_spanner_database_iam_member" "query_db_readonly" {
   member   = "serviceAccount:${google_service_account.pool["query"].email}"
 }
 
-resource "google_storage_bucket_iam_member" "authority_blobs" {
-  bucket = google_storage_bucket.blobs.name
-  role   = "roles/storage.objectUser"
-  member = "serviceAccount:${google_service_account.pool["authority"].email}"
+resource "google_storage_bucket_iam_binding" "authority_blobs" {
+  bucket  = google_storage_bucket.blobs.name
+  role    = "roles/storage.objectUser"
+  members = ["serviceAccount:${google_service_account.pool["authority"].email}"]
   lifecycle {
-    precondition {
-      condition     = !contains(["allUsers", "allAuthenticatedUsers"], google_service_account.pool["authority"].email)
-      error_message = "Public IAM principals (allUsers/allAuthenticatedUsers) are forbidden on blob storage."
-    }
     postcondition {
-      condition     = !contains(["allUsers", "allAuthenticatedUsers"], self.member)
+      condition     = !contains(self.members, "allUsers") && !contains(self.members, "allAuthenticatedUsers")
       error_message = "Public IAM principals (allUsers/allAuthenticatedUsers) are forbidden on blob storage."
     }
   }
@@ -421,12 +436,12 @@ resource "google_compute_firewall" "deny_default_egress" {
 }
 
 resource "google_compute_firewall" "deny_node_to_authority_bypass" {
-  name                    = "canopy-deny-node-to-authority-bypass"
-  network                 = google_compute_network.canopy.name
-  direction               = "EGRESS"
-  priority                = 900
-  target_service_accounts = [google_service_account.pool["node_daemon"].email]
-  destination_ranges      = concat([var.pool_specs["authority"].subnet_cidr, var.pool_specs["query"].subnet_cidr, var.pool_specs["derived"].subnet_cidr, var.pool_specs["ingestion"].subnet_cidr], var.network_limits.allowed_egress_cidrs)
+  name               = "canopy-deny-node-to-authority-bypass"
+  network            = google_compute_network.canopy.name
+  direction          = "EGRESS"
+  priority           = 900
+  target_tags        = ["canopy-pool-node-daemon"]
+  destination_ranges = concat([var.pool_specs["authority"].subnet_cidr, var.pool_specs["query"].subnet_cidr, var.pool_specs["derived"].subnet_cidr, var.pool_specs["ingestion"].subnet_cidr], var.network_limits.allowed_egress_cidrs)
   deny { protocol = "all" }
   lifecycle {
     precondition {
@@ -437,12 +452,12 @@ resource "google_compute_firewall" "deny_node_to_authority_bypass" {
 }
 
 resource "google_compute_firewall" "allow_to_regional_ingress" {
-  name                    = "canopy-allow-to-regional-ingress"
-  network                 = google_compute_network.canopy.name
-  direction               = "INGRESS"
-  priority                = 1000
-  source_service_accounts = [google_service_account.pool["node_daemon"].email, google_service_account.pool["query"].email, google_service_account.pool["derived"].email]
-  target_service_accounts = [google_service_account.pool["regional_cache"].email]
+  name          = "canopy-allow-to-regional-ingress"
+  network       = google_compute_network.canopy.name
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = [var.pool_specs["node_daemon"].subnet_cidr, var.pool_specs["query"].subnet_cidr, var.pool_specs["derived"].subnet_cidr]
+  target_tags   = ["canopy-pool-regional-cache"]
   allow {
     protocol = "tcp"
     ports    = ["443", "9443"]
@@ -450,12 +465,12 @@ resource "google_compute_firewall" "allow_to_regional_ingress" {
 }
 
 resource "google_compute_firewall" "allow_to_regional_egress" {
-  name                    = "canopy-allow-to-regional-egress"
-  network                 = google_compute_network.canopy.name
-  direction               = "EGRESS"
-  priority                = 1000
-  destination_ranges      = [var.pool_specs["regional_cache"].subnet_cidr]
-  target_service_accounts = [google_service_account.pool["node_daemon"].email, google_service_account.pool["query"].email, google_service_account.pool["derived"].email]
+  name               = "canopy-allow-to-regional-egress"
+  network            = google_compute_network.canopy.name
+  direction          = "EGRESS"
+  priority           = 1000
+  destination_ranges = [var.pool_specs["regional_cache"].subnet_cidr]
+  target_tags        = ["canopy-pool-node-daemon", "canopy-pool-query", "canopy-pool-derived"]
   allow {
     protocol = "tcp"
     ports    = ["443", "9443"]
@@ -463,12 +478,12 @@ resource "google_compute_firewall" "allow_to_regional_egress" {
 }
 
 resource "google_compute_firewall" "allow_to_authority_ingress" {
-  name                    = "canopy-allow-to-authority-ingress"
-  network                 = google_compute_network.canopy.name
-  direction               = "INGRESS"
-  priority                = 1000
-  source_service_accounts = [google_service_account.pool["regional_cache"].email, google_service_account.pool["ingestion"].email]
-  target_service_accounts = [google_service_account.pool["authority"].email]
+  name          = "canopy-allow-to-authority-ingress"
+  network       = google_compute_network.canopy.name
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = [var.pool_specs["regional_cache"].subnet_cidr, var.pool_specs["ingestion"].subnet_cidr]
+  target_tags   = ["canopy-pool-authority"]
   allow {
     protocol = "tcp"
     ports    = ["443", "9443"]
@@ -476,12 +491,12 @@ resource "google_compute_firewall" "allow_to_authority_ingress" {
 }
 
 resource "google_compute_firewall" "allow_to_authority_egress" {
-  name                    = "canopy-allow-to-authority-egress"
-  network                 = google_compute_network.canopy.name
-  direction               = "EGRESS"
-  priority                = 1000
-  destination_ranges      = [var.pool_specs["authority"].subnet_cidr]
-  target_service_accounts = [google_service_account.pool["regional_cache"].email, google_service_account.pool["ingestion"].email]
+  name               = "canopy-allow-to-authority-egress"
+  network            = google_compute_network.canopy.name
+  direction          = "EGRESS"
+  priority           = 1000
+  destination_ranges = [var.pool_specs["authority"].subnet_cidr]
+  target_tags        = ["canopy-pool-regional-cache", "canopy-pool-ingestion"]
   allow {
     protocol = "tcp"
     ports    = ["443", "9443"]
@@ -489,12 +504,12 @@ resource "google_compute_firewall" "allow_to_authority_egress" {
 }
 
 resource "google_compute_firewall" "allow_private_google_apis" {
-  name                    = "canopy-allow-private-google-apis"
-  network                 = google_compute_network.canopy.name
-  direction               = "EGRESS"
-  priority                = 1000
-  destination_ranges      = var.network_limits.allowed_egress_cidrs
-  target_service_accounts = [google_service_account.pool["authority"].email, google_service_account.pool["query"].email, google_service_account.pool["derived"].email]
+  name               = "canopy-allow-private-google-apis"
+  network            = google_compute_network.canopy.name
+  direction          = "EGRESS"
+  priority           = 1000
+  destination_ranges = var.network_limits.allowed_egress_cidrs
+  target_tags        = ["canopy-pool-authority", "canopy-pool-query", "canopy-pool-derived"]
   allow {
     protocol = "tcp"
     ports    = ["443"]
@@ -546,7 +561,7 @@ resource "google_cloud_run_v2_service" "pool" {
   template {
     service_account                  = google_service_account.pool[each.key].email
     max_instance_request_concurrency = each.value.max_concurrency
-    timeout                          = "${var.network_limits.admission_deadline_ms / 1000}s"
+    timeout                          = "${floor(var.network_limits.admission_deadline_ms / 1000)}s"
     scaling {
       min_instance_count = each.value.min_replicas
       max_instance_count = each.value.max_replicas
@@ -556,6 +571,7 @@ resource "google_cloud_run_v2_service" "pool" {
       network_interfaces {
         network    = google_compute_network.canopy.id
         subnetwork = google_compute_subnetwork.tier[each.key].id
+        tags       = ["canopy-pool-${replace(each.key, "_", "-")}"]
       }
     }
     containers {
@@ -564,21 +580,33 @@ resource "google_cloud_run_v2_service" "pool" {
         limits = { cpu = each.value.cpu, memory = each.value.memory }
       }
       dynamic "env" {
-        for_each = merge(local.pool_env_common, {
-          CANOPY_POOL_NAME            = each.key
-          CANOPY_TIER                 = each.value.tier
-          CANOPY_AUDIENCE             = each.value.audience
-          CANOPY_QUEUE_LIMIT          = tostring(each.value.queue_limit)
-          CANOPY_ENDPOINT_INFLIGHT    = tostring(var.network_limits.max_endpoint_inflight)
-          CANOPY_REGIONAL_MISSES      = each.key == "regional_cache" ? tostring(var.network_limits.max_concurrent_misses) : ""
-          CANOPY_SPANNER_DATABASE     = contains(["authority", "query", "derived"], each.key) ? google_spanner_database.metadata.id : ""
-          CANOPY_SPANNER_ENDPOINT     = contains(["authority", "query", "derived"], each.key) ? var.security_guards.spanner_endpoint : ""
-          CANOPY_SPANNER_MAX_OPS      = contains(["authority", "query", "derived"], each.key) ? tostring(var.storage_config.spanner_max_concurrent) : ""
-          CANOPY_SPANNER_SESSION_POOL = contains(["authority", "query", "derived"], each.key) ? tostring(var.storage_config.spanner_session_pool) : ""
-          CANOPY_GCS_BUCKET           = each.key == "authority" ? google_storage_bucket.blobs.name : ""
-          CANOPY_GCS_ENDPOINT         = each.key == "authority" ? var.security_guards.gcs_endpoint : ""
-          CANOPY_GCS_MAX_OPS          = each.key == "authority" ? tostring(var.storage_config.gcs_max_concurrent) : ""
-        })
+        for_each = merge(
+          local.pool_env_common,
+          {
+            CANOPY_POOL_NAME         = each.key
+            CANOPY_TIER              = each.value.tier
+            CANOPY_AUDIENCE          = each.value.audience
+            CANOPY_QUEUE_LIMIT       = tostring(each.value.queue_limit)
+            CANOPY_ENDPOINT_INFLIGHT = tostring(var.network_limits.max_endpoint_inflight)
+          },
+          each.key == "regional_cache" ? {
+            CANOPY_REGIONAL_MISSES         = tostring(var.network_limits.max_concurrent_misses)
+            CANOPY_REGIONAL_WAITERS        = tostring(var.network_limits.max_total_pending_waiters)
+            CANOPY_REGIONAL_UPSTREAM_REQS  = tostring(var.network_limits.max_upstream_requests_per_win)
+            CANOPY_REGIONAL_UPSTREAM_BYTES = tostring(var.network_limits.max_upstream_bytes_per_win)
+          } : {},
+          contains(["authority", "query", "derived"], each.key) ? {
+            CANOPY_SPANNER_DATABASE     = google_spanner_database.metadata.id
+            CANOPY_SPANNER_ENDPOINT     = var.security_guards.spanner_endpoint
+            CANOPY_SPANNER_MAX_OPS      = tostring(var.storage_config.spanner_max_concurrent)
+            CANOPY_SPANNER_SESSION_POOL = tostring(var.storage_config.spanner_session_pool)
+          } : {},
+          each.key == "authority" ? {
+            CANOPY_GCS_BUCKET   = google_storage_bucket.blobs.name
+            CANOPY_GCS_ENDPOINT = var.security_guards.gcs_endpoint
+            CANOPY_GCS_MAX_OPS  = tostring(var.storage_config.gcs_max_concurrent)
+          } : {}
+        )
         content {
           name  = env.key
           value = env.value
@@ -612,6 +640,30 @@ resource "google_cloud_run_v2_service_iam_member" "invoker" {
   member   = "serviceAccount:${google_service_account.pool[each.value.caller].email}"
 }
 
+resource "google_compute_region_network_endpoint_group" "pool" {
+  for_each              = toset(["authority", "regional_cache"])
+  name                  = "canopy-${var.environment}-${replace(each.key, "_", "-")}-neg"
+  region                = var.region
+  network_endpoint_type = "SERVERLESS"
+
+  cloud_run {
+    service = google_cloud_run_v2_service.pool[each.key].name
+  }
+}
+
+resource "google_compute_region_backend_service" "internal_tier" {
+  for_each              = toset(["authority", "regional_cache"])
+  name                  = "canopy-${var.environment}-${replace(each.key, "_", "-")}-be"
+  region                = var.region
+  protocol              = "HTTP2"
+  load_balancing_scheme = "INTERNAL_MANAGED"
+  security_policy       = google_compute_region_security_policy.regional_limits.id
+
+  backend {
+    group = google_compute_region_network_endpoint_group.pool[each.key].id
+  }
+}
+
 check "cloud_deployment_invariants" {
   assert {
     condition     = google_storage_bucket.blobs.public_access_prevention == "enforced" && google_storage_bucket.blobs.uniform_bucket_level_access && !var.security_guards.allow_public_objects
@@ -624,6 +676,21 @@ check "cloud_deployment_invariants" {
   assert {
     condition     = !var.security_guards.enable_emulator_mode && var.security_guards.spanner_emulator_host == "" && var.security_guards.storage_emulator_host == ""
     error_message = "Emulator check failed: cloud deployment must not enable emulator flags."
+  }
+  assert {
+    condition = alltrue([for k, svc in google_cloud_run_v2_service.pool : (
+      svc.ingress == "INGRESS_TRAFFIC_INTERNAL_ONLY" &&
+      svc.template[0].service_account != google_service_account.policy_admin.email &&
+      !contains([for e in svc.template[0].containers[0].env : e.name], "SPANNER_EMULATOR_HOST") &&
+      !contains([for e in svc.template[0].containers[0].env : e.name], "STORAGE_EMULATOR_HOST") &&
+      (contains(["node_daemon", "regional_cache", "ingestion"], k) ? length([for e in svc.template[0].containers[0].env : e.name if startswith(e.name, "CANOPY_SPANNER_") || startswith(e.name, "CANOPY_GCS_")]) == 0 : true) &&
+      (k != "regional_cache" ? length([for e in svc.template[0].containers[0].env : e.name if startswith(e.name, "CANOPY_REGIONAL_")]) == 0 : true)
+    )])
+    error_message = "Pool runtime check failed: internal-only ingress, isolated policy_admin SA, zero emulator vars, and per-pool env scoping violated."
+  }
+  assert {
+    condition     = alltrue([for k in ["authority", "regional_cache"] : google_compute_region_backend_service.internal_tier[k].security_policy == google_compute_region_security_policy.regional_limits.id])
+    error_message = "Regional security policy must be attached to authority and regional_cache internal backend services."
   }
 }
 
@@ -639,5 +706,14 @@ output "private_storage" {
     spanner_database = google_spanner_database.metadata.id
     gcs_bucket       = google_storage_bucket.blobs.name
     kms_key          = google_kms_crypto_key.storage.id
+  }
+}
+
+output "regional_network_limits" {
+  description = "Regional VPC, Cloud Armor rate-limit policy, and internal tier backend bindings."
+  value = {
+    vpc_network       = google_compute_network.canopy.id
+    security_policy   = google_compute_region_security_policy.regional_limits.id
+    internal_backends = { for k, be in google_compute_region_backend_service.internal_tier : k => be.id }
   }
 }
