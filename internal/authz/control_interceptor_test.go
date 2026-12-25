@@ -403,7 +403,10 @@ func TestDiffAuthorizationAndOutputFiltering(t *testing.T) {
 		{Path: []byte("secret/to-secret"), HasOldPath: true, OldPath: []byte("public/src")},
 		{Path: []byte("public/renamed"), HasOldPath: true, OldPath: []byte("public/old")},
 	}
-	visible, dec, err := e.FilterDiffEntries(context.Background(), id, scope, 0, true, true, nil, entries)
+	visible, visConsumed, dec, err := e.FilterDiffEntries(context.Background(), id, scope, 0, true, true, nil, nil, entries)
+	if err == nil && visConsumed != len(entries) {
+		t.Fatalf("unexpected diff consumed: %d != %d", visConsumed, len(entries))
+	}
 	if err != nil || !dec.Allowed || len(visible) != 2 ||
 		!bytes.Equal(visible[0].Path, []byte("public/ok")) ||
 		!bytes.Equal(visible[1].Path, []byte("public/renamed")) ||
@@ -411,7 +414,26 @@ func TestDiffAuthorizationAndOutputFiltering(t *testing.T) {
 		t.Fatalf("filtered diff mismatch: visible=%+v dec=%+v err=%v", visible, dec, err)
 	}
 	// Caller-named nolist/file is admitted, while unnamed nolist/src OldPath remains filtered.
-	namedVis, decNamed, err := e.FilterDiffEntries(context.Background(), id, scope, 0, true, true, [][]byte{[]byte("nolist/file")}, entries)
+	namedVis, namedConsumed, decNamed, err := e.FilterDiffEntries(context.Background(), id, scope, 0, true, true, [][]byte{[]byte("nolist/file")}, nil, entries)
+	if err == nil && namedConsumed != len(entries) {
+		t.Fatalf("unexpected named diff consumed: %d != %d", namedConsumed, len(entries))
+	}
+	// Exact-named descendant dir/file must NOT exempt parent dir when Root lacks PathList.
+	eNoRootList, err := authz.NewPathPolicy(authz.PathPolicy{Scope: scope, Rules: []authz.PathRule{
+		pathRule(authz.PathSelector{Root: true}, []authz.PathAction{authz.PathTraverse, authz.PathRead}, nil),
+	}}, rNoList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirVis, dirConsumed, dirDec, err := eNoRootList.FilterDiffEntries(context.Background(), id, scope, 0, false, false,
+		[][]byte{[]byte("dir/file")}, nil,
+		[]authz.DiffOutputEntry{
+			{Path: []byte("dir")},
+			{Path: []byte("dir/file")},
+		})
+	if err != nil || !dirDec.Allowed || dirConsumed != 2 || len(dirVis) != 1 || !bytes.Equal(dirVis[0].Path, []byte("dir/file")) {
+		t.Fatalf("named descendant exempted unlisted parent dir: vis=%+v consumed=%d dec=%+v err=%v", dirVis, dirConsumed, dirDec, err)
+	}
 	if err != nil || !decNamed.Allowed || len(namedVis) != 3 || !bytes.Equal(namedVis[1].Path, []byte("nolist/file")) {
 		t.Fatalf("named diff mismatch: visible=%+v dec=%+v err=%v", namedVis, decNamed, err)
 	}
@@ -420,46 +442,111 @@ func TestDiffAuthorizationAndOutputFiltering(t *testing.T) {
 	if !bytes.Equal(visible[0].Path, []byte("public/ok")) {
 		t.Fatal("FilterDiffEntries aliased caller path bytes")
 	}
-	// Volume of hidden rows (> MaxSourceAccessPaths) must not change visible outcome.
-	manyHidden := make([]authz.DiffOutputEntry, 0, authz.MaxSourceAccessPaths+1002)
-	for i := 0; i < authz.MaxSourceAccessPaths+1000; i++ {
+	// Volume of hidden rows (> MaxSourceDiscoveryEntries and > MaxSourceDiscoveryBytes)
+	// succeeds across bounded discovery batches without affecting visible outcomes.
+	manyHidden := make([]authz.DiffOutputEntry, 0, authz.MaxSourceDiscoveryEntries+402)
+	for i := 0; i < authz.MaxSourceDiscoveryEntries+400; i++ {
 		manyHidden = append(manyHidden, authz.DiffOutputEntry{Path: []byte("secret/hidden")})
 	}
 	manyHidden = append(manyHidden, authz.DiffOutputEntry{Path: []byte("public/v1")}, authz.DiffOutputEntry{Path: []byte("public/v2")})
-	visMany, decMany, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, manyHidden)
-	if err != nil || !decMany.Allowed || len(visMany) != 2 || !bytes.Equal(visMany[0].Path, []byte("public/v1")) || !bytes.Equal(visMany[1].Path, []byte("public/v2")) {
-		t.Fatalf("hidden volume affected visible diff: len=%d dec=%+v err=%v", len(visMany), decMany, err)
+	var visMany []authz.DiffOutputEntry
+	batchState := &authz.SourceOutputState{}
+	for rem := manyHidden; len(rem) > 0; {
+		batchVis, consumed, decMany, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, batchState, rem)
+		if err != nil || !decMany.Allowed || consumed <= 0 || consumed > authz.MaxSourceDiscoveryEntries {
+			t.Fatalf("batched diff hidden filter failed: consumed=%d dec=%+v err=%v", consumed, decMany, err)
+		}
+		visMany = append(visMany, batchVis...)
+		rem = rem[consumed:]
 	}
-	// Nested unnamed ancestor without PathList (deep/sub allows PathList, but deep denies PathList)
-	// must NOT disclose deep/sub/old.txt via OldPath or SourcePath.
+	if len(visMany) != 2 || !bytes.Equal(visMany[0].Path, []byte("public/v1")) || !bytes.Equal(visMany[1].Path, []byte("public/v2")) {
+		t.Fatalf("hidden volume affected visible diff: len=%d vis=%+v", len(visMany), visMany)
+	}
+
+	// Byte-limit batching: > MaxSourceDiscoveryBytes of valid hidden entries + visible tails.
+	longHidden := []byte("secret/" + string(bytes.Repeat([]byte("a"), 2000)))
+	longOld := []byte("secret/" + string(bytes.Repeat([]byte("b"), 2000)))
+	byteHidden := make([]authz.DiffOutputEntry, 0, 402)
+	for i := 0; i < 400; i++ {
+		byteHidden = append(byteHidden, authz.DiffOutputEntry{Path: longHidden, HasOldPath: true, OldPath: longOld})
+	}
+	byteHidden = append(byteHidden, authz.DiffOutputEntry{Path: []byte("public/b1")}, authz.DiffOutputEntry{Path: []byte("public/b2")})
+	var byteVis []authz.DiffOutputEntry
+	byteState := &authz.SourceOutputState{}
+	batches := 0
+	for rem := byteHidden; len(rem) > 0; {
+		batchVis, consumed, decByte, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, byteState, rem)
+		if err != nil || !decByte.Allowed || consumed <= 0 || consumed >= len(byteHidden) {
+			t.Fatalf("byte-batched diff hidden filter failed: consumed=%d dec=%+v err=%v", consumed, decByte, err)
+		}
+		batches++
+		byteVis = append(byteVis, batchVis...)
+		rem = rem[consumed:]
+	}
+	if batches < 2 || len(byteVis) != 2 || !bytes.Equal(byteVis[0].Path, []byte("public/b1")) || !bytes.Equal(byteVis[1].Path, []byte("public/b2")) {
+		t.Fatalf("byte-batched diff visible mismatch: batches=%d vis=%+v", batches, byteVis)
+	}
+
+	// Visible rows exceeding MaxSourceAccessPaths across batches must still fail closed.
+	manyVisible := make([]authz.DiffOutputEntry, authz.MaxSourceAccessPaths+1)
+	for i := range manyVisible {
+		manyVisible[i] = authz.DiffOutputEntry{Path: []byte("public/ok")}
+	}
+	visCapState := &authz.SourceOutputState{}
+	var visCapErr error
+	for rem := manyVisible; len(rem) > 0; {
+		_, consumed, decCap, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, visCapState, rem)
+		if err != nil {
+			if decCap.Allowed {
+				t.Fatalf("expected denied decision on visible overflow")
+			}
+			visCapErr = err
+			break
+		}
+		if consumed <= 0 {
+			t.Fatalf("non-positive consumed %d", consumed)
+		}
+		rem = rem[consumed:]
+	}
+	if visCapErr == nil {
+		t.Fatalf("expected visible cap overflow error")
+	}
+	assertUniformDenied(t, visCapErr)
+
+	// Nested unnamed ancestor without PathList (deep/sub allows PathList, but Root and deep lack PathList)
+	// must NOT disclose deep/sub/old via OldPath even when public/cur and public/ok are named.
 	eNested, err := authz.NewPathPolicy(authz.PathPolicy{Scope: scope, Rules: []authz.PathRule{
-		pathRule(authz.PathSelector{Root: true}, []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}, nil),
-		pathRule(pathSelection("deep"), []authz.PathAction{authz.PathTraverse, authz.PathRead}, []authz.PathAction{authz.PathList}),
+		pathRule(authz.PathSelector{Root: true}, []authz.PathAction{authz.PathTraverse, authz.PathRead}, nil),
+		pathRule(pathSelection("deep"), []authz.PathAction{authz.PathTraverse, authz.PathRead}, nil),
 		pathRule(pathSelection("deep/sub"), []authz.PathAction{authz.PathList}, nil),
 	}}, rNoList)
 	if err != nil {
 		t.Fatal(err)
 	}
-	nestedVis, nestedDec, err := eNested.FilterDiffEntries(context.Background(), id, scope, 0, false, false,
-		[][]byte{[]byte("public/cur")},
+	nestedVis, nestedConsumed, nestedDec, err := eNested.FilterDiffEntries(context.Background(), id, scope, 0, false, false,
+		[][]byte{[]byte("public/cur"), []byte("public/ok")}, nil,
 		[]authz.DiffOutputEntry{
 			{Path: []byte("public/cur"), HasOldPath: true, OldPath: []byte("deep/sub/old")},
 			{Path: []byte("public/ok")},
 		})
-	if err != nil || !nestedDec.Allowed || len(nestedVis) != 1 || !bytes.Equal(nestedVis[0].Path, []byte("public/ok")) {
-		t.Fatalf("nested unlisted ancestor leaked: %+v %+v %v", nestedVis, nestedDec, err)
+	if err != nil || !nestedDec.Allowed || nestedConsumed != 2 || len(nestedVis) != 1 || !bytes.Equal(nestedVis[0].Path, []byte("public/ok")) {
+		t.Fatalf("nested unlisted ancestor leaked: %+v consumed=%d %+v %v", nestedVis, nestedConsumed, nestedDec, err)
 	}
-	// Discovery batch > MaxSourceDiscoveryEntries fails closed before allocation.
-	if out, d, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, make([]authz.DiffOutputEntry, authz.MaxSourceDiscoveryEntries+1)); out != nil || d.Allowed {
-		t.Fatalf("oversized discovery batch not rejected")
+	// Single entry larger than MaxSourceDiscoveryBytes fails closed before processing.
+	oversizedEntry := []authz.DiffOutputEntry{{Path: append([]byte("public/"), bytes.Repeat([]byte("z"), authz.MaxSourceDiscoveryBytes+1)...)}}
+	if out, c, d, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, nil, oversizedEntry); out != nil || c != 0 || d.Allowed {
+		t.Fatalf("oversized single entry not rejected: out=%v c=%d d=%+v err=%v", out, c, d, err)
 	} else {
 		assertUniformDenied(t, err)
 	}
 
 	// All-hidden diff must be indistinguishable from an empty diff.
-	onlyHidden, decEmpty, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, []authz.DiffOutputEntry{
+	onlyHidden, onlyConsumed, decEmpty, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, nil, []authz.DiffOutputEntry{
 		{Path: []byte("secret/only")},
 	})
+	if err == nil && onlyConsumed != 1 {
+		t.Fatalf("unexpected onlyHidden consumed: %d", onlyConsumed)
+	}
 	if err != nil || !decEmpty.Allowed || len(onlyHidden) != 0 {
 		t.Fatalf("expected empty slice for all-hidden diff, got %+v %v", onlyHidden, err)
 	}
@@ -469,7 +556,7 @@ func TestDiffAuthorizationAndOutputFiltering(t *testing.T) {
 	if err := r.Update(context.Background(), admin, scope, 0, p); err != nil {
 		t.Fatal(err)
 	}
-	if out, d, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, entries); out != nil || d.Allowed {
+	if out, _, d, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, nil, entries); out != nil || d.Allowed {
 		t.Fatalf("stale diff engine allowed: %+v %+v %v", out, d, err)
 	} else {
 		assertUniformDenied(t, err)
@@ -478,7 +565,7 @@ func TestDiffAuthorizationAndOutputFiltering(t *testing.T) {
 
 func TestHistoryAuthorizationAndHistoricalRevisionFiltering(t *testing.T) {
 	_, eNoHist := fullAccessEngine(t)
-	_, e := fullAccessEngine(t, authz.RepositoryHistoryRead)
+	rHist, e := fullAccessEngine(t, authz.RepositoryHistoryRead)
 	id, scope := pathIdentity(), repositoryTestScope()
 
 	if _, err := eNoHist.AuthorizeHistory(context.Background(), id, scope, 0, authz.HistoryAccess{
@@ -513,18 +600,58 @@ func TestHistoryAuthorizationAndHistoricalRevisionFiltering(t *testing.T) {
 		{Path: []byte("public/cur"), HasSourcePath: true, SourcePath: []byte("nolist/copied-from")},
 		{Path: []byte("public/cur"), HasSourcePath: true, SourcePath: []byte("public/copied-from")},
 	}
-	visible, dec, err := e.FilterHistoryEntries(context.Background(), id, scope, 0, false, nil, hist)
+	visible, histConsumed, dec, err := e.FilterHistoryEntries(context.Background(), id, scope, 0, false, nil, nil, hist)
+	if err == nil && histConsumed != len(hist) {
+		t.Fatalf("unexpected history consumed: %d != %d", histConsumed, len(hist))
+	}
 	if err != nil || !dec.Allowed || len(visible) != 2 ||
 		!bytes.Equal(visible[0].Path, []byte("public/cur")) ||
 		!bytes.Equal(visible[1].SourcePath, []byte("public/copied-from")) {
 		t.Fatalf("filtered history mismatch: %+v %+v %v", visible, dec, err)
 	}
-	if out, d, err := e.FilterHistoryEntries(context.Background(), id, scope, 0, false, nil, []authz.HistoryOutputEntry{
+	if out, _, d, err := e.FilterHistoryEntries(context.Background(), id, scope, 0, false, nil, nil, []authz.HistoryOutputEntry{
 		{Path: []byte("public/cur"), HasSourcePath: false, SourcePath: []byte("secret/x")},
 	}); out != nil || d.Allowed {
 		t.Fatalf("expected ambiguous SourcePath to fail closed: out=%+v d=%+v err=%v", out, d, err)
 	} else {
 		assertUniformDenied(t, err)
+	}
+
+	// Batched history filtering over > MaxSourceDiscoveryEntries hidden rows + nested unlisted SourcePath.
+	histHidden := make([]authz.HistoryOutputEntry, 0, authz.MaxSourceDiscoveryEntries+202)
+	for i := 0; i < authz.MaxSourceDiscoveryEntries+200; i++ {
+		histHidden = append(histHidden, authz.HistoryOutputEntry{Path: []byte("secret/h")})
+	}
+	histHidden = append(histHidden, authz.HistoryOutputEntry{Path: []byte("public/h1")})
+	var histVis []authz.HistoryOutputEntry
+	histState := &authz.SourceOutputState{}
+	for rem := histHidden; len(rem) > 0; {
+		bVis, c, d, err := e.FilterHistoryEntries(context.Background(), id, scope, 0, false, nil, histState, rem)
+		if err != nil || !d.Allowed || c <= 0 || c > authz.MaxSourceDiscoveryEntries {
+			t.Fatalf("batched history hidden filter failed: c=%d d=%+v err=%v", c, d, err)
+		}
+		histVis = append(histVis, bVis...)
+		rem = rem[c:]
+	}
+	if len(histVis) != 1 || !bytes.Equal(histVis[0].Path, []byte("public/h1")) {
+		t.Fatalf("batched history visible mismatch: %+v", histVis)
+	}
+	eHistNested, err := authz.NewPathPolicy(authz.PathPolicy{Scope: scope, Rules: []authz.PathRule{
+		pathRule(authz.PathSelector{Root: true}, []authz.PathAction{authz.PathTraverse, authz.PathRead}, nil),
+		pathRule(pathSelection("deep"), []authz.PathAction{authz.PathTraverse, authz.PathRead}, nil),
+		pathRule(pathSelection("deep/sub"), []authz.PathAction{authz.PathList}, nil),
+	}}, rHist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestedHistVis, nestedHistConsumed, nestedHistDec, err := eHistNested.FilterHistoryEntries(context.Background(), id, scope, 0, false,
+		[][]byte{[]byte("public/cur"), []byte("public/ok")}, nil,
+		[]authz.HistoryOutputEntry{
+			{Path: []byte("public/cur"), HasSourcePath: true, SourcePath: []byte("deep/sub/src")},
+			{Path: []byte("public/ok")},
+		})
+	if err != nil || !nestedHistDec.Allowed || nestedHistConsumed != 2 || len(nestedHistVis) != 1 || !bytes.Equal(nestedHistVis[0].Path, []byte("public/ok")) {
+		t.Fatalf("nested unlisted history SourcePath leaked: vis=%+v consumed=%d dec=%+v err=%v", nestedHistVis, nestedHistConsumed, nestedHistDec, err)
 	}
 }
 
