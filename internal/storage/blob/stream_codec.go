@@ -69,6 +69,9 @@ func DecodeBlobEnvelope(ctx context.Context, permit *authz.AdmissionPermit, dst 
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if err := permit.Reserve(authz.AdmissionCost{}); err != nil {
+		return 0, err
+	}
 	if err := model.ValidatePayloadLength(spec.Kind, spec.PayloadBytes); err != nil {
 		return 0, errors.Join(ErrResourceExhausted, err)
 	}

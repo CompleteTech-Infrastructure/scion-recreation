@@ -487,6 +487,14 @@ func TestBlobEnvelopeRejectsSpecWithoutLeakingStaging(t *testing.T) {
 	defer sess.Release()
 	p.Release()
 
+	// Reuse ONE unreleased permit across all rejected spec calls AND the final valid transfer
+	// so any leaked per-request or per-principal AdmissionStagingBytes reservation fails the test.
+	req, err := sess.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer req.Release()
+
 	for _, tc := range []struct {
 		name string
 		spec authz.AdmissionObject
@@ -500,25 +508,15 @@ func TestBlobEnvelopeRejectsSpecWithoutLeakingStaging(t *testing.T) {
 		{"overWholeEncodedCap", streamSpec(len(payload), 68<<20+1, authz.AdmissionGZIP), authz.ErrAdmissionLimit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := sess.Acquire(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
 			in := &streamCountReader{src: bytes.NewReader(encoded)}
 			n, err := DecodeBlobEnvelope(context.Background(), req, io.Discard, in, id, tc.spec)
-			req.Release()
 			if n != 0 || !errors.Is(err, tc.want) || in.calls != 0 {
 				t.Fatalf("got n=%d err=%v want=%v calls=%d", n, err, tc.want, in.calls)
 			}
 		})
 	}
 
-	// Same principal/limits still has its full staging allowance for a valid GZIP envelope.
-	req, err := sess.Acquire(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer req.Release()
+	// Same unreleased permit still retains its full staging allowance for a valid GZIP envelope.
 	var got bytes.Buffer
 	n, err := DecodeBlobEnvelope(context.Background(), req, &got, bytes.NewReader(encoded), id, streamSpec(len(payload), len(encoded), authz.AdmissionGZIP))
 	if err != nil || n != uint64(len(payload)) || !bytes.Equal(got.Bytes(), frame) {
@@ -526,9 +524,48 @@ func TestBlobEnvelopeRejectsSpecWithoutLeakingStaging(t *testing.T) {
 	}
 }
 
+func gzipExactRatioFixture(t *testing.T, ratio int, level int) (model.BlobID, []byte, []byte, []byte) {
+	t.Helper()
+	// Start tailLen large enough for gzip header/footer overhead (~45 bytes) to
+	// match ceil(frame/ratio), then step tailLen by ratio bytes (increasing minIn by 1
+	// per step while compressed size grows ~1 byte per ~1032 'A's).
+	for prefixLen := 20; prefixLen <= 28; prefixLen++ {
+		prefix := make([]byte, prefixLen)
+		var x uint64 = 0x517cc1b727220a95 ^ uint64(prefixLen*ratio)
+		for i := range prefix {
+			x ^= x >> 12
+			x ^= x << 25
+			x ^= x >> 27
+			prefix[i] = byte(x * 0x2545f4914f6cdd1d)
+		}
+		probe := append(append([]byte(nil), prefix...), bytes.Repeat([]byte{'A'}, 40*ratio)...)
+		_, probeFrame := streamFrame(t, probe)
+		estZip := len(streamZip(t, probeFrame, level))
+		targetFrame := estZip * ratio
+		startTail := targetFrame - 22 - prefixLen - 8*ratio
+		if startTail < 0 {
+			startTail = 0
+		}
+		for step := 0; step < 32; step++ {
+			payload := make([]byte, prefixLen+startTail+step*ratio)
+			copy(payload, prefix)
+			for i := prefixLen; i < len(payload); i++ {
+				payload[i] = 'A'
+			}
+			id, frame := streamFrame(t, payload)
+			gz := streamZip(t, frame, level)
+			minIn := (len(frame) + ratio - 1) / ratio
+			if len(gz) == minIn {
+				return id, payload, frame, gz
+			}
+		}
+	}
+	t.Fatalf("failed to construct exact %d:1 gzip boundary fixture", ratio)
+	return model.BlobID{}, nil, nil, nil
+}
+
 func TestBlobEnvelopeCompressionRatioAndActualMismatchBounds(t *testing.T) {
-	// Payload compressible > 64:1 rejects under default 64:1 ratio ceiling when InputBytes
-	// is declared honestly (or dishonestly small), and exact 64:1 boundary succeeds.
+	// Real >64:1 decompression bomb fails preflight before any input read.
 	repPayload := bytes.Repeat([]byte("A"), 8192)
 	id, repFrame := streamFrame(t, repPayload)
 	repGzip := streamZip(t, repFrame, gzip.BestCompression)
@@ -536,42 +573,70 @@ func TestBlobEnvelopeCompressionRatioAndActualMismatchBounds(t *testing.T) {
 	if len(repGzip) >= minInput {
 		t.Fatalf("fixture did not compress past 64:1: frame=%d gzip=%d minInput=%d", len(repFrame), len(repGzip), minInput)
 	}
-	// Real decompression bomb fails preflight before any input read.
 	bombIn := &streamCountReader{src: bytes.NewReader(repGzip)}
 	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), io.Discard, bombIn, id, streamSpec(len(repPayload), len(repGzip), authz.AdmissionGZIP)); n != 0 || !errors.Is(err, authz.ErrAdmissionLimit) || bombIn.calls != 0 {
 		t.Fatalf("real 64:1 bomb not rejected cleanly: n=%d err=%v calls=%d", n, err, bombIn.calls)
 	}
 
-	// Build a valid incompressible+compressible payload whose HuffmanOnly GZIP size sits >= ceil(frame/64).
-	pattern := make([]byte, 4096)
-	for i := range pattern {
-		pattern[i] = byte(i*37 + i/7)
+	// Exact 64:1 boundary accept (InputBytes == ceil(frame/64)) vs reject (minInput - 1).
+	exactID, exactPayload, exactFrame, exactGzip := gzipExactRatioFixture(t, 64, gzip.BestCompression)
+	var exactOut bytes.Buffer
+	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), &exactOut, bytes.NewReader(exactGzip), exactID, streamSpec(len(exactPayload), len(exactGzip), authz.AdmissionGZIP)); err != nil || n != uint64(len(exactPayload)) || !bytes.Equal(exactOut.Bytes(), exactFrame) {
+		t.Fatalf("exact 64:1 boundary accept failed: n=%d err=%v", n, err)
 	}
-	idP, frameP := streamFrame(t, pattern)
-	gzipP := streamZip(t, frameP, gzip.HuffmanOnly)
-	exactMin := (len(frameP) + 63) / 64
-	if len(gzipP) < exactMin {
-		t.Fatalf("expected HuffmanOnly fixture >= exactMin: gzip=%d exactMin=%d", len(gzipP), exactMin)
+	under64In := &streamCountReader{src: bytes.NewReader(exactGzip)}
+	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), io.Discard, under64In, exactID, streamSpec(len(exactPayload)+64, len(exactGzip), authz.AdmissionGZIP)); n != 0 || !errors.Is(err, authz.ErrAdmissionLimit) || under64In.calls != 0 {
+		t.Fatalf("exact 64:1-1 boundary not rejected pre-read: n=%d err=%v calls=%d", n, err, under64In.calls)
 	}
 
-	// Dishonest compressed length (shorter/longer than actual gzip stream) and
-	// dishonest declared payload length (decompressed expands shorter/longer than declared).
-	shortSpec := streamSpec(len(pattern), len(gzipP)+1, authz.AdmissionGZIP)
-	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), io.Discard, bytes.NewReader(gzipP), idP, shortSpec); n != 0 || !errors.Is(err, authz.ErrAdmissionInvalid) {
+	// Custom tighter AdmissionExpansionRatio (8:1) exact boundary accept vs reject (7:1).
+	tightID, tightPayload, tightFrame, tightGzip := gzipExactRatioFixture(t, 8, gzip.BestCompression)
+	tightLimits := authz.DefaultAdmissionLimits()
+	tightLimits.Bounds[authz.AdmissionExpansionRatio] = 8
+	var tightOut bytes.Buffer
+	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, tightLimits), &tightOut, bytes.NewReader(tightGzip), tightID, streamSpec(len(tightPayload), len(tightGzip), authz.AdmissionGZIP)); err != nil || n != uint64(len(tightPayload)) || !bytes.Equal(tightOut.Bytes(), tightFrame) {
+		t.Fatalf("exact custom 8:1 boundary accept failed: n=%d err=%v", n, err)
+	}
+	tighterLimits := authz.DefaultAdmissionLimits()
+	tighterLimits.Bounds[authz.AdmissionExpansionRatio] = 7
+	tighterIn := &streamCountReader{src: bytes.NewReader(tightGzip)}
+	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, tighterLimits), io.Discard, tighterIn, tightID, streamSpec(len(tightPayload), len(tightGzip), authz.AdmissionGZIP)); n != 0 || !errors.Is(err, authz.ErrAdmissionLimit) || tighterIn.calls != 0 {
+		t.Fatalf("custom 7:1 ratio exceeded was not rejected pre-read: n=%d err=%v calls=%d", n, err, tighterIn.calls)
+	}
+
+	// Forged-valid-header GZIP bomb: passes preflight ratio AND has a valid 22-byte
+	// canonical header matching spec.PayloadBytes, then decompresses past frame limit.
+	forgedDeclared := make([]byte, 128)
+	forgedID, forgedValidFrame := streamFrame(t, forgedDeclared)
+	forgedStreamBytes := append(append([]byte(nil), forgedValidFrame...), bytes.Repeat([]byte("Z"), 512)...)
+	forgedZip := streamZip(t, forgedStreamBytes, gzip.BestCompression)
+	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), io.Discard, bytes.NewReader(forgedZip), forgedID, streamSpec(len(forgedDeclared), len(forgedZip), authz.AdmissionGZIP)); n != 0 || !errors.Is(err, authz.ErrAdmissionLimit) {
+		t.Fatalf("forged valid-header expansion past frame accepted: n=%d err=%v", n, err)
+	}
+
+	// Dishonest compressed length (shorter/longer than actual gzip stream),
+	// dishonest declared payload length, and corrupt RFC 1952 header ID2 / CM bytes.
+	shortSpec := streamSpec(len(exactPayload), len(exactGzip)+1, authz.AdmissionGZIP)
+	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), io.Discard, bytes.NewReader(exactGzip), exactID, shortSpec); n != 0 || !errors.Is(err, authz.ErrAdmissionInvalid) {
 		t.Fatalf("short compressed stream vs InputBytes: n=%d err=%v", n, err)
 	}
-	longSpec := streamSpec(len(pattern), len(gzipP)-1, authz.AdmissionGZIP)
-	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), io.Discard, bytes.NewReader(gzipP), idP, longSpec); n != 0 || !errors.Is(err, authz.ErrAdmissionLimit) {
+	longSpec := streamSpec(len(exactPayload), len(exactGzip)-1, authz.AdmissionGZIP)
+	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), io.Discard, bytes.NewReader(exactGzip), exactID, longSpec); n != 0 || !errors.Is(err, authz.ErrAdmissionLimit) {
 		t.Fatalf("long compressed stream vs InputBytes: n=%d err=%v", n, err)
 	}
-	overDeclared := streamSpec(len(pattern)+10, len(gzipP), authz.AdmissionGZIP)
-	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), io.Discard, bytes.NewReader(gzipP), idP, overDeclared); n != 0 || err == nil {
+	overDeclared := streamSpec(len(exactPayload)+10, len(exactGzip), authz.AdmissionGZIP)
+	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), io.Discard, bytes.NewReader(exactGzip), exactID, overDeclared); n != 0 || err == nil {
 		t.Fatalf("under-expanded gzip stream accepted: n=%d err=%v", n, err)
 	}
-	badGzipHdr := append([]byte(nil), gzipP...)
-	badGzipHdr[1] = 0x00 // invalid deflate CM byte
-	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), io.Discard, bytes.NewReader(badGzipHdr), idP, streamSpec(len(pattern), len(badGzipHdr), authz.AdmissionGZIP)); n != 0 || err == nil {
-		t.Fatalf("corrupt gzip header accepted: n=%d err=%v", n, err)
+	badID2 := append([]byte(nil), exactGzip...)
+	badID2[1] = 0x00 // invalid RFC 1952 ID2 magic byte (expected 0x8b)
+	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), io.Discard, bytes.NewReader(badID2), exactID, streamSpec(len(exactPayload), len(badID2), authz.AdmissionGZIP)); n != 0 || err == nil {
+		t.Fatalf("corrupt gzip ID2 magic accepted: n=%d err=%v", n, err)
+	}
+	badCM := append([]byte(nil), exactGzip...)
+	badCM[2] = 0x00 // invalid RFC 1952 CM compression method byte (expected 0x08)
+	if n, err := DecodeBlobEnvelope(context.Background(), streamPermit(t, authz.DefaultAdmissionLimits()), io.Discard, bytes.NewReader(badCM), exactID, streamSpec(len(exactPayload), len(badCM), authz.AdmissionGZIP)); n != 0 || err == nil {
+		t.Fatalf("corrupt gzip CM byte accepted: n=%d err=%v", n, err)
 	}
 }
 
@@ -731,10 +796,43 @@ func TestBlobEnvelopeVerifiedSessionExpiryAndRelease(t *testing.T) {
 		t.Fatalf("mid-stream expired session accepted: n=%d err=%v", n, err)
 	}
 
-	// Expired before start does not read input.
-	preIn := &streamCountReader{src: bytes.NewReader(encoded)}
-	if n, err := DecodeBlobEnvelope(context.Background(), pExp, io.Discard, preIn, id, spec); n != 0 || !errors.Is(err, authz.ErrUnauthenticated) || preIn.calls != 0 {
-		t.Fatalf("pre-expired session read input: n=%d err=%v calls=%d", n, err, preIn.calls)
+	// Expired before start does not read input — including when paired with invalid/bomb/oversized specs.
+	for _, tc := range []struct {
+		name string
+		spec authz.AdmissionObject
+	}{
+		{"validSpec", spec},
+		{"unknownCodec", streamSpec(len(payload), len(encoded), 99)},
+		{"bombSpec", streamSpec(1<<20, 1024, authz.AdmissionGZIP)},
+		{"oversizedPayload", authz.AdmissionObject{Kind: model.BlobKind, PayloadBytes: model.MaxBlobPayload + 1, InputBytes: 1, Compression: authz.AdmissionRaw, Whole: true}},
+	} {
+		preIn := &streamCountReader{src: bytes.NewReader(encoded)}
+		if n, err := DecodeBlobEnvelope(context.Background(), pExp, io.Discard, preIn, id, tc.spec); n != 0 || !errors.Is(err, authz.ErrUnauthenticated) || preIn.calls != 0 {
+			t.Fatalf("pre-expired session %s wrong precedence: n=%d err=%v calls=%d", tc.name, n, err, preIn.calls)
+		}
+	}
+
+	// Released permit and zero-value permit fail closed with ErrAdmissionReleased even with invalid/bomb specs.
+	zeroPermit := &authz.AdmissionPermit{}
+	releasedPermit := streamPermit(t, authz.DefaultAdmissionLimits())
+	releasedPermit.Release()
+	for _, permitCase := range []struct {
+		name   string
+		permit *authz.AdmissionPermit
+	}{
+		{"zeroPermit", zeroPermit},
+		{"releasedPermit", releasedPermit},
+	} {
+		for _, badSpec := range []authz.AdmissionObject{
+			streamSpec(len(payload), len(encoded), 99),
+			streamSpec(1<<20, 1024, authz.AdmissionGZIP),
+			{Kind: model.BlobKind, PayloadBytes: model.MaxBlobPayload + 1, InputBytes: 1, Compression: authz.AdmissionRaw, Whole: true},
+		} {
+			in := &streamCountReader{src: bytes.NewReader(encoded)}
+			if n, err := DecodeBlobEnvelope(context.Background(), permitCase.permit, io.Discard, in, id, badSpec); n != 0 || !errors.Is(err, authz.ErrAdmissionReleased) || in.calls != 0 {
+				t.Fatalf("%s wrong precedence: n=%d err=%v calls=%d", permitCase.name, n, err, in.calls)
+			}
+		}
 	}
 
 	// Permit released mid-stream (at active time) must fail closed before acceptance.
