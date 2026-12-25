@@ -326,6 +326,29 @@ func (p *Postgres) InitializePublicationSupportSchema(ctx context.Context) error
 	})
 }
 
+const supportCatalogV1 = "460844e49dd0a253715ae629cb7a7dd336423a4f7c4e5603e2efb2223d748d2e"
+
+const supportCatalogQuery = `SELECT coalesce(pg_catalog.jsonb_agg(v ORDER BY v::pg_catalog.text)::pg_catalog.text,'[]') FROM (
+ SELECT pg_catalog.jsonb_build_array('table',c.relname,c.relkind,c.relpersistence,c.relrowsecurity,c.relforcerowsecurity) AS v
+ FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p','v','m','f')
+ UNION ALL SELECT pg_catalog.jsonb_build_array('column',c.relname,a.attnum,a.attname,pg_catalog.format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity,a.attgenerated,pg_catalog.pg_get_expr(d.adbin,d.adrelid))
+ FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+ WHERE n.nspname=$1 AND a.attnum>0 AND NOT a.attisdropped
+ UNION ALL SELECT pg_catalog.jsonb_build_array('constraint',c.relname,k.conname,k.convalidated,pg_catalog.pg_get_constraintdef(k.oid))
+ FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid=k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1
+ UNION ALL SELECT pg_catalog.jsonb_build_array('index',c.relname,i.indisvalid,i.indisready,pg_catalog.pg_get_indexdef(i.indexrelid))
+ FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1
+ UNION ALL SELECT pg_catalog.jsonb_build_array('trigger',c.relname,t.tgenabled,pg_catalog.pg_get_triggerdef(t.oid))
+ FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND NOT t.tgisinternal
+ UNION ALL SELECT pg_catalog.jsonb_build_array('rule',c.relname,r.rulename,r.ev_enabled,pg_catalog.pg_get_ruledef(r.oid))
+ FROM pg_catalog.pg_rewrite r JOIN pg_catalog.pg_class c ON c.oid=r.ev_class JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1
+ UNION ALL SELECT pg_catalog.jsonb_build_array('inheritance',pn.nspname,p.relname,cn.nspname,c.relname,i.inhseqno,i.inhdetachpending)
+ FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class p ON p.oid=i.inhparent JOIN pg_catalog.pg_namespace pn ON pn.oid=p.relnamespace
+ JOIN pg_catalog.pg_class c ON c.oid=i.inhrelid JOIN pg_catalog.pg_namespace cn ON cn.oid=c.relnamespace
+ WHERE pn.nspname=$1 OR cn.nspname=$1
+ UNION ALL SELECT pg_catalog.jsonb_build_array('function',pg_catalog.pg_get_functiondef(p.oid)) FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1
+) s`
+
 func verifySupportSchema(ctx context.Context, tx pgx.Tx) error {
 	var version int
 	var definition string
@@ -335,14 +358,11 @@ func verifySupportSchema(ctx context.Context, tx pgx.Tx) error {
 	if version != 1 || definition != supportDDL {
 		return ErrFailedPrecondition
 	}
-	var ok bool
-	if err := tx.QueryRow(ctx, `SELECT
- (SELECT count(*) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='scion_metadata_support' AND c.relname='outbox' AND c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped)=5
- AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite r JOIN pg_catalog.pg_class c ON c.oid=r.ev_class JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='scion_metadata_support')
- AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class c ON c.oid=i.inhrelid OR c.oid=i.inhparent JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='scion_metadata_support')`).Scan(&ok); err != nil {
+	var catalog string
+	if err := tx.QueryRow(ctx, supportCatalogQuery, "scion_metadata_support").Scan(&catalog); err != nil {
 		return postgresSchemaError(ctx, err)
 	}
-	if !ok {
+	if fmt.Sprintf("%x", sha256.Sum256([]byte(catalog))) != supportCatalogV1 {
 		return ErrFailedPrecondition
 	}
 	return nil
@@ -367,6 +387,9 @@ func (p *Postgres) withAuthorizedIntentTx(ctx context.Context, s Scope, intent O
 	}, func(tx pgx.Tx) error {
 		if err := intentAuth.RecheckIntent(ctx, tx, s, intent); err != nil {
 			return err
+		}
+		if releaser, ok := p.auth.(interface{ ReleaseIntent(pgx.Tx) }); ok {
+			defer releaser.ReleaseIntent(tx)
 		}
 		if _, err := VerifyPostgresDatabase(ctx, tx); err != nil {
 			return err
@@ -624,8 +647,12 @@ func (p *Postgres) Publish(ctx context.Context, s Scope, r PublishRequest) (Publ
 		if e != nil {
 			return e
 		}
-		if _, e = tx.Exec(ctx, `INSERT INTO scion_metadata_support.outbox(repository, event, changeset, publication, acked) VALUES($1,$2,$3,$4,false)`, s.Repository[:], []byte(r.Event), rawID, []byte(pubID)); e != nil {
+		outboxTag, e := tx.Exec(ctx, `INSERT INTO scion_metadata_support.outbox(repository, event, changeset, publication, acked) VALUES($1,$2,$3,$4,false)`, s.Repository[:], []byte(r.Event), rawID, []byte(pubID))
+		if e != nil {
 			return postgresSchemaError(ctx, e)
+		}
+		if outboxTag.RowsAffected() != 1 {
+			return ErrFailedPrecondition
 		}
 		if e = ret.Transfer(ctx, tx); e != nil {
 			return e
