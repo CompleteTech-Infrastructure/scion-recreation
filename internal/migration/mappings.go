@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package migration
 
 import (
@@ -252,15 +254,22 @@ type SourceSignatureProvenance struct {
 // ValidatesNativeEncoding is always false: SOURCE_GIT signatures never verify native encodings.
 func (p *SourceSignatureProvenance) ValidatesNativeEncoding() bool { return false }
 
+func cloneNonEmpty(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	return bytes.Clone(b)
+}
+
 func (p *SourceSignatureProvenance) Clone() *SourceSignatureProvenance {
 	if p == nil {
 		return nil
 	}
 	cp := *p
-	cp.SignedPayload = bytes.Clone(p.SignedPayload)
-	cp.SignatureBytes = bytes.Clone(p.SignatureBytes)
-	cp.SignerIdentity = bytes.Clone(p.SignerIdentity)
-	cp.VerifierTranscript = bytes.Clone(p.VerifierTranscript)
+	cp.SignedPayload = cloneNonEmpty(p.SignedPayload)
+	cp.SignatureBytes = cloneNonEmpty(p.SignatureBytes)
+	cp.SignerIdentity = cloneNonEmpty(p.SignerIdentity)
+	cp.VerifierTranscript = cloneNonEmpty(p.VerifierTranscript)
 	return &cp
 }
 
@@ -437,6 +446,7 @@ type DurableMappingStore struct {
 	totalBytes      int64
 	closed          bool
 	tainted         error
+	syncLog         func(*os.File) error
 	byMutation      map[string]SourceMapping
 	bySource        map[string]SourceMapping
 	byNative        map[string]SourceMapping
@@ -446,20 +456,93 @@ type DurableMappingStore struct {
 	nativeSigs      map[string][]NativeSignatureAttestation
 }
 
+func secureMappingPath(info os.FileInfo, mode os.FileMode, dir bool) bool {
+	if info == nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == uint32(os.Geteuid()) && info.Mode() == mode && info.IsDir() == dir
+}
+
+func openPrivateMappingFile(root *os.Root, name string) (f *os.File, created bool, err error) {
+	before, statErr := root.Lstat(name)
+	created = errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !created {
+		return nil, false, statErr
+	}
+	if !created && !secureMappingPath(before, 0600, false) {
+		return nil, false, ErrMappingInvalid
+	}
+	f, err = root.OpenFile(name, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, false, errors.Join(ErrMappingInvalid, err)
+		}
+		return nil, false, err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !secureMappingPath(info, 0600, false) {
+		return nil, false, ErrMappingInvalid
+	}
+	if !created {
+		if !os.SameFile(before, info) {
+			return nil, false, ErrMappingInvalid
+		}
+	} else {
+		after, err := root.Lstat(name)
+		if err != nil {
+			return nil, false, err
+		}
+		if !secureMappingPath(after, 0600, false) || !os.SameFile(info, after) {
+			return nil, false, ErrMappingInvalid
+		}
+	}
+	cleanup = false
+	return f, created, nil
+}
+
 // OpenDurableMappingStore opens or initializes a private 0700 directory for
 // durable migration mapping persistence and replays/verifies every stored frame.
 func OpenDurableMappingStore(dir string, limits MappingStoreLimits) (*DurableMappingStore, error) {
+	return openDurableMappingStore(dir, limits, nil)
+}
+
+func openDurableMappingStore(dir string, limits MappingStoreLimits, syncLog func(*os.File) error) (*DurableMappingStore, error) {
 	if dir == "" {
 		return nil, ErrMappingInvalid
 	}
 	if err := limits.validate(); err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(dir)
+	dirFile, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, errors.Join(ErrMappingInvalid, err)
+		}
+		return nil, err
+	}
+	defer dirFile.Close()
+
+	lstatInfo, err := os.Lstat(dir)
 	if err != nil {
 		return nil, err
 	}
-	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+	dirInfo, err := dirFile.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !secureMappingPath(lstatInfo, os.ModeDir|0700, true) ||
+		!secureMappingPath(dirInfo, os.ModeDir|0700, true) ||
+		!os.SameFile(lstatInfo, dirInfo) {
 		return nil, ErrMappingInvalid
 	}
 	root, err := os.OpenRoot(dir)
@@ -472,14 +555,14 @@ func OpenDurableMappingStore(dir string, limits MappingStoreLimits) (*DurableMap
 			_ = root.Close()
 		}
 	}()
-	dotInfo, err := root.Stat(".")
+	dotInfo, err := root.Lstat(".")
 	if err != nil {
 		return nil, err
 	}
-	if !dotInfo.IsDir() || !os.SameFile(info, dotInfo) {
+	if !secureMappingPath(dotInfo, os.ModeDir|0700, true) || !os.SameFile(dirInfo, dotInfo) {
 		return nil, ErrMappingInvalid
 	}
-	lockFile, err := root.OpenFile("LOCK", os.O_CREATE|os.O_RDWR, 0600)
+	lockFile, newLock, err := openPrivateMappingFile(root, "LOCK")
 	if err != nil {
 		return nil, err
 	}
@@ -490,14 +573,14 @@ func OpenDurableMappingStore(dir string, limits MappingStoreLimits) (*DurableMap
 		}
 	}()
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return nil, ErrMappingConflict
+		return nil, errors.Join(ErrMappingConflict, err)
 	}
-	_, statErr := root.Stat("mappings.log")
-	newLog := errors.Is(statErr, os.ErrNotExist)
-	if statErr != nil && !newLog {
-		return nil, statErr
+	if newLock {
+		if err := dirFile.Sync(); err != nil {
+			return nil, err
+		}
 	}
-	logFile, err := root.OpenFile("mappings.log", os.O_CREATE|os.O_RDWR, 0600)
+	logFile, newLog, err := openPrivateMappingFile(root, "mappings.log")
 	if err != nil {
 		return nil, err
 	}
@@ -508,7 +591,7 @@ func OpenDurableMappingStore(dir string, limits MappingStoreLimits) (*DurableMap
 		}
 	}()
 	if newLog {
-		if err := syncRootDir(root); err != nil {
+		if err := dirFile.Sync(); err != nil {
 			return nil, err
 		}
 	}
@@ -517,6 +600,7 @@ func OpenDurableMappingStore(dir string, limits MappingStoreLimits) (*DurableMap
 		lockFile:        lockFile,
 		logFile:         logFile,
 		limits:          limits,
+		syncLog:         syncLog,
 		byMutation:      make(map[string]SourceMapping),
 		bySource:        make(map[string]SourceMapping),
 		byNative:        make(map[string]SourceMapping),
@@ -530,15 +614,6 @@ func OpenDurableMappingStore(dir string, limits MappingStoreLimits) (*DurableMap
 	}
 	cleanupRoot, cleanupLock, cleanupLog = false, false, false
 	return s, nil
-}
-
-func syncRootDir(root *os.Root) error {
-	d, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
 }
 
 func (s *DurableMappingStore) Close() error {
@@ -688,7 +763,7 @@ func (s *DurableMappingStore) RecordMapping(ctx context.Context, req SourceMappi
 		aliasCopy.MutationKey = m.MutationKey
 		aliasCopy.RequestDigest = m.RequestDigest
 		s.byMutation[mutKey] = aliasCopy
-		return existing.Clone(), nil
+		return aliasCopy.Clone(), nil
 	}
 	natAlgoKey := nativeAlgoMapKey(m.Repository, m.NativeID, m.Source.System, m.Source.Kind, m.Source.Algorithm)
 	if existing, ok := s.byNative[natAlgoKey]; ok && !bytes.Equal(existing.Source.OID, m.Source.OID) {
@@ -705,7 +780,7 @@ func (s *DurableMappingStore) RecordMapping(ctx context.Context, req SourceMappi
 }
 
 func (s *DurableMappingStore) validateSourceBytesSize(req SourceMappingRequest) error {
-	if len(req.RawSourceBytes) > s.limits.MaxPayloadBytes*4 && len(req.RawSourceBytes) > 4<<20 {
+	if len(req.RawSourceBytes) > s.limits.MaxPayloadBytes*4 {
 		return ErrMappingLimit
 	}
 	return nil
@@ -826,7 +901,7 @@ func (s *DurableMappingStore) RecordNativeSignature(ctx context.Context, req Nat
 		aliasCopy.MutationKey = a.MutationKey
 		aliasCopy.RequestDigest = a.RequestDigest
 		s.nativeSigByMut[mutKey] = aliasCopy
-		return existing.Clone(), nil
+		return aliasCopy.Clone(), nil
 	}
 	if err := ctx.Err(); err != nil {
 		return NativeSignatureAttestation{}, err
@@ -888,14 +963,24 @@ func (s *DurableMappingStore) appendRecordLocked(kind uint8, payload []byte) err
 	}
 	if err := writeAll(s.logFile, frame); err != nil {
 		s.recoverFailedAppendLocked(prevOffset)
+		if s.tainted != nil {
+			return errors.Join(metadata.ErrOutcomeUnknown, err, s.tainted)
+		}
 		return err
 	}
-	if err := s.logFile.Sync(); err != nil {
+	if err := s.syncLogFileLocked(); err != nil {
 		s.recoverFailedAppendLocked(prevOffset)
-		return err
+		return errors.Join(metadata.ErrOutcomeUnknown, err, s.tainted)
 	}
 	s.totalBytes = prevOffset + int64(frameSize)
 	return nil
+}
+
+func (s *DurableMappingStore) syncLogFileLocked() error {
+	if s.syncLog != nil {
+		return s.syncLog(s.logFile)
+	}
+	return s.logFile.Sync()
 }
 
 func (s *DurableMappingStore) recoverFailedAppendLocked(prevOffset int64) {
@@ -903,7 +988,7 @@ func (s *DurableMappingStore) recoverFailedAppendLocked(prevOffset int64) {
 		s.tainted = errors.Join(ErrMappingCorrupt, tErr)
 		return
 	}
-	if sErr := s.logFile.Sync(); sErr != nil {
+	if sErr := s.syncLogFileLocked(); sErr != nil {
 		s.tainted = errors.Join(ErrMappingCorrupt, sErr)
 	}
 }
@@ -1066,9 +1151,6 @@ func buildValidatedSourceMapping(ctx context.Context, req SourceMappingRequest) 
 		return SourceMapping{}, err
 	}
 	if req.RawSourceVerified && len(req.RawSourceBytes) == 0 {
-		return SourceMapping{}, ErrMappingInvalid
-	}
-	if req.Signature != nil && req.Signature.Verification == VerificationVerified && len(req.RawSourceBytes) == 0 && !req.RawSourceVerified {
 		return SourceMapping{}, ErrMappingInvalid
 	}
 	if req.Signature != nil && req.Signature.Verification == VerificationVerified && !req.RawSourceVerified {
@@ -1544,6 +1626,9 @@ func (c *byteCursor) bytes() ([]byte, error) {
 	*c = (*c)[4:]
 	if n < 0 || n > len(*c) {
 		return nil, ErrMappingCorrupt
+	}
+	if n == 0 {
+		return nil, nil
 	}
 	out := bytes.Clone((*c)[:n])
 	*c = (*c)[n:]

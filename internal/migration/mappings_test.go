@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package migration
 
 import (
@@ -292,16 +294,66 @@ func TestRetriesAndConflictsRejectInconsistentIdentities(t *testing.T) {
 		t.Fatalf("fresh key altering verification provenance err=%v, want ErrMappingConflict", err)
 	}
 
-	// 4. Fresh MutationKey with IDENTICAL immutable binding creates a durable alias and rejects subsequent drift.
+	// 4. Fresh MutationKey with IDENTICAL immutable binding creates a durable alias
+	// returning identical canonical values across initial call, retries, GetByMutation, and restart.
 	freshIdentical := baseReq
 	freshIdentical.MutationKey = "fresh-alias-key"
-	if gotAlias, err := store.RecordMapping(ctx, freshIdentical); err != nil || gotAlias.NativeID != first.NativeID {
+	gotAlias, err := store.RecordMapping(ctx, freshIdentical)
+	if err != nil {
 		t.Fatalf("fresh key identical binding err=%v", err)
+	}
+	if gotAlias.MutationKey != freshIdentical.MutationKey {
+		t.Fatalf("alias MutationKey=%q, want %q", gotAlias.MutationKey, freshIdentical.MutationKey)
+	}
+	gotAliasRetry, err := store.RecordMapping(ctx, freshIdentical)
+	if err != nil || !reflect.DeepEqual(gotAliasRetry, gotAlias) {
+		t.Fatalf("alias immediate retry mismatch: err=%v retry=%+v want=%+v", err, gotAliasRetry, gotAlias)
+	}
+	gotAliasLookup, err := store.GetByMutation(ctx, repo, freshIdentical.MutationKey)
+	if err != nil || !reflect.DeepEqual(gotAliasLookup, gotAlias) {
+		t.Fatalf("alias GetByMutation mismatch: err=%v lookup=%+v want=%+v", err, gotAliasLookup, gotAlias)
 	}
 	aliasConflict := diffNative
 	aliasConflict.MutationKey = "fresh-alias-key"
 	if _, err := store.RecordMapping(ctx, aliasConflict); !errors.Is(err, ErrMappingConflict) {
 		t.Fatalf("alias key conflict check err=%v, want ErrMappingConflict", err)
+	}
+
+	// Native signature fresh-key alias consistency as well.
+	transcript1, err := NativeSignatureTranscript(nativeCS1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	natSigBase := NativeSignatureRequest{
+		Version:        MappingProfileVersion,
+		Repository:     repo,
+		Class:          SignatureClassNative,
+		Target:         nativeCS1,
+		Transcript:     transcript1,
+		Scheme:         "ed25519",
+		SignatureBytes: ed25519.Sign(priv, transcript1),
+		SignerIdentity: pub,
+		MutationKey:    "nat-sig-orig",
+	}
+	if _, err := store.RecordNativeSignature(ctx, natSigBase); err != nil {
+		t.Fatalf("RecordNativeSignature orig: %v", err)
+	}
+	natSigAliasReq := natSigBase
+	natSigAliasReq.MutationKey = "nat-sig-alias"
+	gotNatAlias, err := store.RecordNativeSignature(ctx, natSigAliasReq)
+	if err != nil {
+		t.Fatalf("RecordNativeSignature alias: %v", err)
+	}
+	if gotNatAlias.MutationKey != natSigAliasReq.MutationKey {
+		t.Fatalf("native alias MutationKey=%q, want %q", gotNatAlias.MutationKey, natSigAliasReq.MutationKey)
+	}
+	gotNatAliasRetry, err := store.RecordNativeSignature(ctx, natSigAliasReq)
+	if err != nil || !reflect.DeepEqual(gotNatAliasRetry, gotNatAlias) {
+		t.Fatalf("native alias retry mismatch: err=%v retry=%+v want=%+v", err, gotNatAliasRetry, gotNatAlias)
 	}
 
 	// 5. Distinct SourceOID in the same algorithm cannot claim the already-bound NativeID.
@@ -319,7 +371,7 @@ func TestRetriesAndConflictsRejectInconsistentIdentities(t *testing.T) {
 		t.Fatalf("distinct SourceOID claiming bound NativeID err=%v, want ErrMappingConflict", err)
 	}
 
-	// Restart preserves alias key conflict checks cleanly.
+	// Restart preserves alias canonical outputs and conflict checks cleanly.
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -328,6 +380,18 @@ func TestRetriesAndConflictsRejectInconsistentIdentities(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = reopened.Close() }()
+	postAliasRetry, err := reopened.RecordMapping(ctx, freshIdentical)
+	if err != nil || !reflect.DeepEqual(postAliasRetry, gotAlias) {
+		t.Fatalf("post-restart alias retry mismatch: err=%v got=%+v want=%+v", err, postAliasRetry, gotAlias)
+	}
+	postAliasLookup, err := reopened.GetByMutation(ctx, repo, freshIdentical.MutationKey)
+	if err != nil || !reflect.DeepEqual(postAliasLookup, gotAlias) {
+		t.Fatalf("post-restart alias GetByMutation mismatch: err=%v got=%+v want=%+v", err, postAliasLookup, gotAlias)
+	}
+	postNatAliasRetry, err := reopened.RecordNativeSignature(ctx, natSigAliasReq)
+	if err != nil || !reflect.DeepEqual(postNatAliasRetry, gotNatAlias) {
+		t.Fatalf("post-restart native alias retry mismatch: err=%v got=%+v want=%+v", err, postNatAliasRetry, gotNatAlias)
+	}
 	if _, err := reopened.RecordMapping(ctx, aliasConflict); !errors.Is(err, ErrMappingConflict) {
 		t.Fatalf("post-restart alias conflict check err=%v, want ErrMappingConflict", err)
 	}
@@ -607,16 +671,29 @@ func TestValidationCorruptionLockAndBudgets(t *testing.T) {
 		t.Fatalf("truncated log err=%v, want ErrMappingCorrupt", err)
 	}
 
-	// 6. Store budget limits reject excess mappings before writing.
+	// 6. Store budget limits reject excess mappings and oversized RawSourceBytes under configured MaxPayloadBytes*4 before hashing.
 	tightDir := filepath.Join(t.TempDir(), "tight")
 	if err := os.MkdirAll(tightDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	tightStore, err := OpenDurableMappingStore(tightDir, MappingStoreLimits{MaxMappings: 1, MaxRecordBytes: 4096, MaxPayloadBytes: 2048, MaxTotalBytes: 8192})
+	tightLimits := MappingStoreLimits{MaxMappings: 1, MaxRecordBytes: 4096, MaxPayloadBytes: 2048, MaxTotalBytes: 8192}
+	tightStore, err := OpenDurableMappingStore(tightDir, tightLimits)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tightStore.Close() }()
+	if _, err := tightStore.RecordMapping(ctx, SourceMappingRequest{
+		Version:           MappingProfileVersion,
+		Repository:        repo,
+		Source:            SourceObjectRef{System: SourceSystemGit, Kind: SourceKindCommit, Algorithm: HashAlgoSHA1, OID: oid},
+		NativeID:          nativeCS,
+		RawSourceBlob:     rawBlob,
+		RawSourceVerified: true,
+		RawSourceBytes:    bytes.Repeat([]byte("a"), tightLimits.MaxPayloadBytes*4+1),
+		MutationKey:       "tight-oversize-raw",
+	}); !errors.Is(err, ErrMappingLimit) || !errors.Is(err, metadata.ErrResourceExhausted) {
+		t.Fatalf("oversized RawSourceBytes under tight limit err=%v, want ErrMappingLimit", err)
+	}
 	if _, err := tightStore.RecordMapping(ctx, SourceMappingRequest{
 		Version:           MappingProfileVersion,
 		Repository:        repo,
@@ -645,7 +722,7 @@ func TestValidationCorruptionLockAndBudgets(t *testing.T) {
 		t.Fatalf("MaxMappings exceeded err=%v, want ErrMappingLimit", err)
 	}
 
-	// 7. Non-private directory (0755) is rejected.
+	// 7. Non-private directory (0755), symlink dir, and symlink / insecure-mode LOCK & mappings.log are rejected.
 	pubDir := filepath.Join(t.TempDir(), "pub")
 	if err := os.MkdirAll(pubDir, 0755); err != nil {
 		t.Fatal(err)
@@ -655,7 +732,105 @@ func TestValidationCorruptionLockAndBudgets(t *testing.T) {
 		t.Fatalf("non-private dir err=%v, want ErrMappingInvalid", err)
 	}
 
-	// 8. Checksha256 sanity of request digest domain separation across Native vs Source.
+	realTargetDir := filepath.Join(t.TempDir(), "real-target")
+	if err := os.MkdirAll(realTargetDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(t.TempDir(), "sym-dir")
+	if err := os.Symlink(realTargetDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenDurableMappingStore(symDir, MappingStoreHardLimits()); !errors.Is(err, ErrMappingInvalid) {
+		t.Fatalf("symlink dir err=%v, want ErrMappingInvalid", err)
+	}
+
+	for _, name := range []string{"LOCK", "mappings.log"} {
+		symFileDir := filepath.Join(t.TempDir(), "sym-"+name)
+		if err := os.MkdirAll(symFileDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		targetFile := filepath.Join(realTargetDir, name+".target")
+		if err := os.WriteFile(targetFile, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetFile, filepath.Join(symFileDir, name)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenDurableMappingStore(symFileDir, MappingStoreHardLimits()); !errors.Is(err, ErrMappingInvalid) {
+			t.Fatalf("symlink %s err=%v, want ErrMappingInvalid", name, err)
+		}
+
+		badModeDir := filepath.Join(t.TempDir(), "mode-"+name)
+		if err := os.MkdirAll(badModeDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		badPath := filepath.Join(badModeDir, name)
+		if err := os.WriteFile(badPath, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(badPath, 0644)
+		if _, err := OpenDurableMappingStore(badModeDir, MappingStoreHardLimits()); !errors.Is(err, ErrMappingInvalid) {
+			t.Fatalf("insecure mode %s err=%v, want ErrMappingInvalid", name, err)
+		}
+	}
+
+	// 8. Post-write logFile.Sync() failure returns metadata.ErrOutcomeUnknown, rolls back cleanly, and taints if rollback sync also fails.
+	syncFailDir := filepath.Join(t.TempDir(), "sync-fail")
+	if err := os.MkdirAll(syncFailDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	syncCalls := 0
+	failSyncErr := errors.New("injected fsync failure")
+	syncStore, err := openDurableMappingStore(syncFailDir, MappingStoreHardLimits(), func(f *os.File) error {
+		syncCalls++
+		if syncCalls == 1 {
+			return failSyncErr
+		}
+		return f.Sync()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqSync := SourceMappingRequest{
+		Version:           MappingProfileVersion,
+		Repository:        repo,
+		Source:            SourceObjectRef{System: SourceSystemGit, Kind: SourceKindCommit, Algorithm: HashAlgoSHA1, OID: oid},
+		NativeID:          nativeCS,
+		RawSourceBlob:     rawBlob,
+		RawSourceVerified: true,
+		RawSourceBytes:    rawObj,
+		MutationKey:       "sync-fail-1",
+	}
+	if _, err := syncStore.RecordMapping(ctx, reqSync); !errors.Is(err, metadata.ErrOutcomeUnknown) || !errors.Is(err, failSyncErr) {
+		t.Fatalf("post-write sync error=%v, want ErrOutcomeUnknown + failSyncErr", err)
+	}
+	if _, err := syncStore.GetByMutation(ctx, repo, "sync-fail-1"); !errors.Is(err, ErrMappingNotFound) {
+		t.Fatalf("rolled-back entry still visible: err=%v", err)
+	}
+	if _, err := syncStore.RecordMapping(ctx, reqSync); err != nil {
+		t.Fatalf("retry after clean rollback sync failure failed: %v", err)
+	}
+	_ = syncStore.Close()
+
+	taintDir := filepath.Join(t.TempDir(), "sync-taint")
+	if err := os.MkdirAll(taintDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	taintStore, err := openDurableMappingStore(taintDir, MappingStoreHardLimits(), func(*os.File) error {
+		return failSyncErr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := taintStore.RecordMapping(ctx, reqSync); !errors.Is(err, metadata.ErrOutcomeUnknown) || !errors.Is(err, ErrMappingCorrupt) {
+		t.Fatalf("double sync failure err=%v, want ErrOutcomeUnknown + ErrMappingCorrupt", err)
+	}
+	if _, err := taintStore.GetByMutation(ctx, repo, "sync-fail-1"); !errors.Is(err, ErrMappingCorrupt) {
+		t.Fatalf("tainted store read err=%v, want ErrMappingCorrupt", err)
+	}
+	_ = taintStore.Close()
+
+	// 9. Check sha256 sanity of request digest domain separation across Native vs Source.
 	if computeSourceRequestDigest(SourceMapping{}) == [32]byte{} || sha256.Sum256(nil) == [32]byte{} {
 		t.Fatal("unexpected zero digest")
 	}
