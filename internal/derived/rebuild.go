@@ -41,7 +41,8 @@ const (
 // RebuildAuthorizer enforces authentication, session, policy freshness, and
 // repository authorization before reading, building, or activating index versions.
 // Note: key may be Key{Kind: kind, Version: 0} for unactivated ActiveVersion
-// queries, or Key{} for repository-wide ListRebuilds authorization.
+// queries, or Key{} for ListRebuilds and unknown-ID preflight checks on
+// RunRebuildStep, AbortRebuild, and GetRebuild.
 type RebuildAuthorizer interface {
 	AuthorizeRebuild(ctx context.Context, scope metadata.Scope, action RebuildAction, key Key) error
 }
@@ -403,13 +404,6 @@ func (m *RebuildManager) readWithKey(ctx context.Context, scope metadata.Scope, 
 	if m.ports.OldEvaluator != nil {
 		if initVer, hasInit := m.initActive[key.Kind]; hasInit && key.Version <= initVer {
 			eval = m.ports.OldEvaluator
-		} else {
-			m.mu.Lock()
-			activeVer, hasActive := m.activeVersionLocked(scope.Repository, key.Kind)
-			m.mu.Unlock()
-			if hasActive && key.Version < activeVer {
-				eval = m.ports.OldEvaluator
-			}
 		}
 	}
 	return eval.Evaluate(ctx, scope, id, mode)
@@ -473,7 +467,7 @@ func (m *RebuildManager) StartRebuild(ctx context.Context, scope metadata.Scope,
 			// Upgrading an already-active kind requires explicit OldKey for shadow comparison.
 			return RebuildStatus{}, metadata.ErrFailedPrecondition
 		}
-		if req.OldKey.Kind == req.NewKey.Kind && req.OldKey.Version != curVer {
+		if req.OldKey.Kind != req.NewKey.Kind || req.OldKey.Version != curVer {
 			return RebuildStatus{}, metadata.ErrConflict
 		}
 		if req.NewKey.Version == curVer {
@@ -536,8 +530,22 @@ func (m *RebuildManager) RunRebuildStep(ctx context.Context, scope metadata.Scop
 		return RebuildStatus{}, metadata.ErrInvalidArgument
 	}
 
-	m.mu.Lock()
 	rk := rebuildIDKey{repo: scope.Repository, id: rebuildID}
+	m.mu.Lock()
+	var authKey Key
+	if rec, ok := m.rebuilds[rk]; ok {
+		authKey = rec.newKey
+	}
+	m.mu.Unlock()
+
+	if authErr := m.ports.Authorizer.AuthorizeRebuild(ctx, scope, RebuildActionStep, authKey); authErr != nil {
+		return RebuildStatus{}, authErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return RebuildStatus{}, ctxErr
+	}
+
+	m.mu.Lock()
 	rec, ok := m.rebuilds[rk]
 	if !ok {
 		m.mu.Unlock()
@@ -618,13 +626,6 @@ func (m *RebuildManager) RunRebuildStep(ctx context.Context, scope metadata.Scop
 		status = rec.statusLocked()
 		err = stepErr
 	}()
-
-	if stepErr = m.ports.Authorizer.AuthorizeRebuild(ctx, scope, RebuildActionStep, newKey); stepErr != nil {
-		return RebuildStatus{}, stepErr
-	}
-	if stepErr = ctx.Err(); stepErr != nil {
-		return RebuildStatus{}, stepErr
-	}
 
 	newIDs := make([]metadata.DerivedIdentity, len(batchTargets))
 	for i, csID := range batchTargets {
@@ -777,10 +778,7 @@ func (m *RebuildManager) Activate(ctx context.Context, scope metadata.Scope, req
 		if req.ExpectedActiveVersion != curVer {
 			return ActiveVersionState{}, metadata.ErrConflict
 		}
-		if rec.oldKey == (Key{}) {
-			return ActiveVersionState{}, metadata.ErrConflict
-		}
-		if rec.oldKey.Kind == req.Kind && rec.oldKey.Version != curVer {
+		if rec.oldKey == (Key{}) || rec.oldKey.Kind != req.Kind || rec.oldKey.Version != curVer {
 			return ActiveVersionState{}, metadata.ErrConflict
 		}
 	} else if req.ExpectedActiveVersion != 0 {
@@ -810,25 +808,15 @@ func (m *RebuildManager) AbortRebuild(ctx context.Context, scope metadata.Scope,
 		return RebuildStatus{}, metadata.ErrInvalidArgument
 	}
 
-	m.mu.Lock()
 	rk := rebuildIDKey{repo: scope.Repository, id: rebuildID}
-	rec, ok := m.rebuilds[rk]
-	if !ok {
-		m.mu.Unlock()
-		return RebuildStatus{}, metadata.ErrNotFound
+	m.mu.Lock()
+	var authKey Key
+	if rec, ok := m.rebuilds[rk]; ok {
+		authKey = rec.newKey
 	}
-	if rec.stepping {
-		m.mu.Unlock()
-		return RebuildStatus{}, ErrRebuildBusy
-	}
-	if rec.phase == RebuildActivated {
-		m.mu.Unlock()
-		return RebuildStatus{}, metadata.ErrConflict
-	}
-	newKey := rec.newKey
 	m.mu.Unlock()
 
-	if err := m.ports.Authorizer.AuthorizeRebuild(ctx, scope, RebuildActionAbort, newKey); err != nil {
+	if err := m.ports.Authorizer.AuthorizeRebuild(ctx, scope, RebuildActionAbort, authKey); err != nil {
 		return RebuildStatus{}, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -837,7 +825,7 @@ func (m *RebuildManager) AbortRebuild(ctx context.Context, scope metadata.Scope,
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	rec, ok = m.rebuilds[rk]
+	rec, ok := m.rebuilds[rk]
 	if !ok {
 		return RebuildStatus{}, metadata.ErrNotFound
 	}
@@ -866,21 +854,29 @@ func (m *RebuildManager) GetRebuild(ctx context.Context, scope metadata.Scope, r
 		return RebuildStatus{}, metadata.ErrInvalidArgument
 	}
 
+	rk := rebuildIDKey{repo: scope.Repository, id: rebuildID}
 	m.mu.Lock()
-	rec, ok := m.rebuilds[rebuildIDKey{repo: scope.Repository, id: rebuildID}]
+	var authKey Key
+	if rec, ok := m.rebuilds[rk]; ok {
+		authKey = rec.newKey
+	}
+	m.mu.Unlock()
+
+	if err := m.ports.Authorizer.AuthorizeRebuild(ctx, scope, RebuildActionRead, authKey); err != nil {
+		return RebuildStatus{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return RebuildStatus{}, err
+	}
+
+	m.mu.Lock()
+	rec, ok := m.rebuilds[rk]
 	if !ok {
 		m.mu.Unlock()
 		return RebuildStatus{}, metadata.ErrNotFound
 	}
 	st := rec.statusLocked()
 	m.mu.Unlock()
-
-	if err := m.ports.Authorizer.AuthorizeRebuild(ctx, scope, RebuildActionRead, st.NewKey); err != nil {
-		return RebuildStatus{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return RebuildStatus{}, err
-	}
 	return st, nil
 }
 

@@ -615,11 +615,13 @@ func TestRebuildLegacyClientAndNewIndexKindWithoutCoupling(t *testing.T) {
 
 	v1 := derived.Key{Kind: "idx", Version: 1}
 	v2 := derived.Key{Kind: "idx", Version: 2}
+	v3 := derived.Key{Kind: "idx", Version: 3}
 	newSym := derived.Key{Kind: "sym", Version: 1}
 	newSym2 := derived.Key{Kind: "sym", Version: 2}
 	reg, err := derived.NewRegistry([]derived.Registration{
 		{Key: v1, Output: derived.OutputType{DerivedFormat: "TREE", Version: 1}, Input: derived.InputContract{Name: "c", Version: 1}, Budget: rebuildTestBudget()},
 		{Key: v2, Output: derived.OutputType{DerivedFormat: "SYMINDEX", Version: 2}, Input: derived.InputContract{Name: "c", Version: 2}, Budget: rebuildTestBudget()},
+		{Key: v3, Output: derived.OutputType{DerivedFormat: "SYMINDEX", Version: 3}, Input: derived.InputContract{Name: "c", Version: 3}, Budget: rebuildTestBudget()},
 		{Key: newSym, Output: derived.OutputType{DerivedFormat: "SYMBOL", Version: 1}, Input: derived.InputContract{Name: "sym", Version: 1}, Budget: rebuildTestBudget()},
 		{Key: newSym2, Output: derived.OutputType{DerivedFormat: "SYMBOL", Version: 2}, Input: derived.InputContract{Name: "sym", Version: 2}, Budget: rebuildTestBudget()},
 	})
@@ -649,8 +651,8 @@ func TestRebuildLegacyClientAndNewIndexKindWithoutCoupling(t *testing.T) {
 		derived.EvalConfig{
 			Registry: reg,
 			Computers: map[derived.Key]derived.Computer{
-				v1:      deterministicDAGComputer(0x01),
 				v2:      deterministicDAGComputer(0x02), // different format/salt verified via custom ShadowComparator
+				v3:      deterministicDAGComputer(0x02),
 				newSym:  deterministicDAGComputer(0x07),
 				newSym2: deterministicDAGComputer(0x08),
 			},
@@ -672,9 +674,10 @@ func TestRebuildLegacyClientAndNewIndexKindWithoutCoupling(t *testing.T) {
 			Comparator: derived.ShadowCompareFunc(func(_ context.Context, _ metadata.Scope, cs model.ChangesetID, oldRes, newRes metadata.DerivedResult) (bool, string, error) {
 				// Semantic equivalence check for differing index encodings.
 				d1 := c1.TypedID().Digest()
-				wantOld := derivedValFromHash([]byte{0x01}, d1[:])
-				wantNew := derivedValFromHash([]byte{0x02}, d1[:])
-				return cs == c1 && oldRes.Value == wantOld && newRes.Value == wantNew, "semantic mismatch", nil
+				wantV1 := derivedValFromHash([]byte{0x01}, d1[:])
+				wantV23 := derivedValFromHash([]byte{0x02}, d1[:])
+				validOld := oldRes.Value == wantV1 || oldRes.Value == wantV23
+				return cs == c1 && validOld && newRes.Value == wantV23, "semantic mismatch", nil
 			}),
 		},
 	)
@@ -691,7 +694,7 @@ func TestRebuildLegacyClientAndNewIndexKindWithoutCoupling(t *testing.T) {
 		t.Fatalf("OldEvaluator calls = %d, want 1", oldEvalCalls.Load())
 	}
 
-	// Upgrading existing active kind without OldKey must fail closed.
+	// Upgrading existing active kind without OldKey or with cross-kind OldKey must fail closed.
 	if _, err := mgr.StartRebuild(ctx, scope, derived.RebuildRequest{
 		RebuildID: "rb-no-old",
 		NewKey:    v2,
@@ -699,6 +702,15 @@ func TestRebuildLegacyClientAndNewIndexKindWithoutCoupling(t *testing.T) {
 		Mode:      derived.ScheduleEager,
 	}); !errors.Is(err, metadata.ErrFailedPrecondition) {
 		t.Fatalf("StartRebuild without OldKey on active kind err = %v, want ErrFailedPrecondition", err)
+	}
+	if _, err := mgr.StartRebuild(ctx, scope, derived.RebuildRequest{
+		RebuildID: "rb-cross-kind-old",
+		OldKey:    newSym,
+		NewKey:    v2,
+		Targets:   []model.ChangesetID{c1},
+		Mode:      derived.ScheduleEager,
+	}); !errors.Is(err, metadata.ErrConflict) {
+		t.Fatalf("StartRebuild with cross-kind OldKey on active kind err = %v, want ErrConflict", err)
 	}
 
 	// Rebuild idx v2 beside v1 and activate.
@@ -768,6 +780,28 @@ func TestRebuildLegacyClientAndNewIndexKindWithoutCoupling(t *testing.T) {
 	}
 	if k, err := mgr.ActiveVersion(ctx, scope, "sym"); err != nil || k != newSym {
 		t.Fatalf("sym active version = (%+v, %v), want sym v1", k, err)
+	}
+
+	// Upgrade idx v2 -> v3 and confirm ReadVersion(v2) routes through Evaluator (not OldEvaluator).
+	if _, err := mgr.StartRebuild(ctx, scope, derived.RebuildRequest{
+		RebuildID: "rb-v3", OldKey: v2, NewKey: v3, Targets: []model.ChangesetID{c1}, Mode: derived.ScheduleEager,
+	}); err != nil {
+		t.Fatalf("StartRebuild v3: %v", err)
+	}
+	if st, err := mgr.RunRebuild(ctx, scope, "rb-v3", 1); err != nil || st.Phase != derived.RebuildVerified {
+		t.Fatalf("RunRebuild v3 = (%+v, %v)", st, err)
+	}
+	if _, err := mgr.Activate(ctx, scope, derived.ActivateRequest{
+		RebuildID: "rb-v3", Kind: "idx", ExpectedActiveVersion: 2, NewVersion: 3,
+	}); err != nil {
+		t.Fatalf("Activate v3: %v", err)
+	}
+	v2AfterV3, _, err := mgr.ReadVersion(ctx, scope, v2, c1, derived.ScheduleLazy)
+	if err != nil || v2AfterV3.Identity.Version != 2 {
+		t.Fatalf("ReadVersion(v2) after Activate(v3) = (%+v, %v), want v2 via Evaluator", v2AfterV3, err)
+	}
+	if _, _, err := mgr.ReadVersion(ctx, scope, v1, c1, derived.ScheduleLazy); err != nil {
+		t.Fatalf("ReadVersion(v1) after Activate(v3): %v", err)
 	}
 }
 
@@ -855,6 +889,39 @@ func TestRebuildAuthValidationOptimisticConflictAndBounds(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("StartRebuild rb-1: %v", err)
 	}
+	// Unauthorized GetRebuild / AbortRebuild / RunRebuildStep deny before disclosing ErrNotFound or poisoning rb-1.
+	auth.deny[derived.RebuildActionRead] = metadata.ErrPermissionDenied
+	if _, err := mgr.GetRebuild(ctx, scope, "rb-1"); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("GetRebuild existing denied err = %v", err)
+	}
+	if _, err := mgr.GetRebuild(ctx, scope, "rb-nonexistent"); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("GetRebuild missing denied err = %v, want ErrPermissionDenied", err)
+	}
+	delete(auth.deny, derived.RebuildActionRead)
+
+	auth.deny[derived.RebuildActionAbort] = metadata.ErrPermissionDenied
+	if _, err := mgr.AbortRebuild(ctx, scope, "rb-1"); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("AbortRebuild existing denied err = %v", err)
+	}
+	if _, err := mgr.AbortRebuild(ctx, scope, "rb-nonexistent"); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("AbortRebuild missing denied err = %v, want ErrPermissionDenied", err)
+	}
+	delete(auth.deny, derived.RebuildActionAbort)
+
+	auth.deny[derived.RebuildActionStep] = metadata.ErrPermissionDenied
+	if _, err := mgr.RunRebuildStep(ctx, scope, "rb-1", 1); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("RunRebuildStep existing denied err = %v", err)
+	}
+	if _, err := mgr.RunRebuildStep(ctx, scope, "rb-nonexistent", 1); !errors.Is(err, metadata.ErrPermissionDenied) {
+		t.Fatalf("RunRebuildStep missing denied err = %v, want ErrPermissionDenied", err)
+	}
+	delete(auth.deny, derived.RebuildActionStep)
+
+	// Denied step above must leave rb-1 intact in RebuildPlanned (not RebuildFailed).
+	if st, err := mgr.GetRebuild(ctx, scope, "rb-1"); err != nil || st.Phase != derived.RebuildPlanned {
+		t.Fatalf("rb-1 phase after denied step = (%+v, %v), want RebuildPlanned", st, err)
+	}
+
 	// MaxActiveRebuilds = 1 rejects concurrent active rb-2.
 	if _, err := mgr.StartRebuild(ctx, scope, derived.RebuildRequest{
 		RebuildID: "rb-2", OldKey: v1, NewKey: v3, Targets: []model.ChangesetID{c1}, Mode: derived.ScheduleLazy,
