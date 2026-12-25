@@ -150,6 +150,34 @@ func inspectCommittedStatus(scope metadata.Scope, req metadata.PublishRequest, s
 	}
 }
 
+func checkPublicationStatus(ctx context.Context, store PublicationStore, scope metadata.Scope, req metadata.PublishRequest, attemptTimeout time.Duration, lastErr error) (metadata.Publication, bool, error) {
+	statusCtx, statusCancel := callWithAttemptBudget(ctx, attemptTimeout)
+	status, statusErr := store.GetPublicationStatus(statusCtx, scope, req.Mutation.Key)
+	statusCancel()
+
+	if statusErr != nil {
+		if ctxErr := contextFailure(ctx); ctxErr != nil {
+			causes := []error{metadata.ErrOutcomeUnknown, ctxErr, dependencyFailure(statusErr)}
+			if lastErr != nil {
+				causes = append(causes, lastErr)
+			}
+			return metadata.Publication{}, false, failure(causes...)
+		}
+		if errors.Is(statusErr, metadata.ErrNotFound) || isAmbiguousPublishError(ctx, statusErr) {
+			return metadata.Publication{}, false, nil
+		}
+		return metadata.Publication{}, false, dependencyFailure(statusErr)
+	}
+	if ctxErr := contextFailure(ctx); ctxErr != nil {
+		causes := []error{metadata.ErrOutcomeUnknown, ctxErr}
+		if lastErr != nil {
+			causes = append(causes, lastErr)
+		}
+		return metadata.Publication{}, false, failure(causes...)
+	}
+	return inspectCommittedStatus(scope, req, status)
+}
+
 // PublishWithRecovery publishes changeset idempotently, recovering ambiguous
 // outcomes (ErrOutcomeUnknown, ErrUnavailable, ErrDeadlineExceeded, or per-attempt
 // timeout) via GetPublicationStatus and bounded same-intent retries. Reusing key
@@ -206,23 +234,12 @@ func publishPreparedWithRecovery(ctx context.Context, store PublicationStore, sc
 			return zero, failure(metadata.ErrOutcomeUnknown, dependencyFailure(ctx.Err()), lastErr)
 		}
 
-		statusCtx, statusCancel := callWithAttemptBudget(ctx, opts.AttemptTimeout)
-		status, statusErr := store.GetPublicationStatus(statusCtx, scope, req.Mutation.Key)
-		statusCancel()
-
-		if statusErr == nil {
-			if ctx.Err() != nil {
-				return zero, failure(metadata.ErrOutcomeUnknown, dependencyFailure(ctx.Err()), lastErr)
-			}
-			recovered, done, checkErr := inspectCommittedStatus(scope, req, status)
-			if checkErr != nil {
-				return zero, checkErr
-			}
-			if done {
-				return recovered, nil
-			}
-		} else if !errors.Is(statusErr, metadata.ErrNotFound) && !isAmbiguousPublishError(ctx, statusErr) {
-			return zero, dependencyFailure(statusErr)
+		recovered, done, checkErr := checkPublicationStatus(ctx, store, scope, req, opts.AttemptTimeout, lastErr)
+		if checkErr != nil {
+			return zero, checkErr
+		}
+		if done {
+			return recovered, nil
 		}
 
 		if attempt+1 < opts.MaxAttempts {
@@ -250,23 +267,12 @@ func RecoverPublication(ctx context.Context, store PublicationStore, scope metad
 	ctx, cancel := context.WithTimeout(ctx, opts.MaxDuration)
 	defer cancel()
 
-	statusCtx, statusCancel := callWithAttemptBudget(ctx, opts.AttemptTimeout)
-	status, statusErr := store.GetPublicationStatus(statusCtx, scope, key)
-	statusCancel()
-
-	if statusErr == nil {
-		if ctxErr := contextFailure(ctx); ctxErr != nil {
-			return zero, failure(metadata.ErrOutcomeUnknown, ctxErr)
-		}
-		recovered, done, checkErr := inspectCommittedStatus(scope, req, status)
-		if checkErr != nil {
-			return zero, checkErr
-		}
-		if done {
-			return recovered, nil
-		}
-	} else if !errors.Is(statusErr, metadata.ErrNotFound) && !isAmbiguousPublishError(ctx, statusErr) {
-		return zero, dependencyFailure(statusErr)
+	recovered, done, checkErr := checkPublicationStatus(ctx, store, scope, req, opts.AttemptTimeout, nil)
+	if checkErr != nil {
+		return zero, checkErr
+	}
+	if done {
+		return recovered, nil
 	}
 	return publishPreparedWithRecovery(ctx, store, scope, req, opts)
 }

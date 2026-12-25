@@ -464,6 +464,53 @@ func TestKeyReuseConflictAndPermanentFailures(t *testing.T) {
 			t.Fatalf("expected ErrCorruptData, got pub=%+v err=%v", got, err)
 		}
 	})
+
+	t.Run("outer_context_cancel_or_deadline_during_status_preserves_ErrOutcomeUnknown", func(t *testing.T) {
+		for _, mode := range []string{"cancel", "deadline"} {
+			t.Run(mode, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				if mode == "deadline" {
+					ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
+				}
+				defer cancel()
+
+				store := newFakePublicationStore()
+				store.onPublish = func(int, metadata.PublishRequest) (bool, error, time.Duration) {
+					return false, metadata.ErrOutcomeUnknown, 0
+				}
+				store.onStatus = func(int, string) (*metadata.PublicationStatus, error) {
+					if mode == "cancel" {
+						cancel()
+						return nil, context.Canceled
+					}
+					time.Sleep(40 * time.Millisecond)
+					return nil, context.DeadlineExceeded
+				}
+				got, err := PublishWithRecovery(ctx, store, scope, "status-ctx-"+mode, metadata.EventID("evt-status-"+mode), csA, defaultRecoveryOpts())
+				if !errors.Is(err, metadata.ErrOutcomeUnknown) || got != (metadata.Publication{}) {
+					t.Fatalf("PublishWithRecovery dropped ErrOutcomeUnknown during status %s: pub=%+v err=%v", mode, got, err)
+				}
+
+				recCtx, recCancel := context.WithCancel(context.Background())
+				if mode == "deadline" {
+					recCtx, recCancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
+				}
+				defer recCancel()
+				store.onStatus = func(int, string) (*metadata.PublicationStatus, error) {
+					if mode == "cancel" {
+						recCancel()
+						return nil, context.Canceled
+					}
+					time.Sleep(40 * time.Millisecond)
+					return nil, context.DeadlineExceeded
+				}
+				recGot, recErr := RecoverPublication(recCtx, store, scope, "status-ctx-"+mode, metadata.EventID("evt-status-"+mode), csA, defaultRecoveryOpts())
+				if !errors.Is(recErr, metadata.ErrOutcomeUnknown) || recGot != (metadata.Publication{}) {
+					t.Fatalf("RecoverPublication dropped ErrOutcomeUnknown during status %s: pub=%+v err=%v", mode, recGot, recErr)
+				}
+			})
+		}
+	})
 }
 
 func TestValidateAndPublishWithRecoveryAndValidationBounds(t *testing.T) {
