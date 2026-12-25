@@ -666,12 +666,36 @@ func TestLocalDiffCrossKindRenameAndLineNulAndBudgets(t *testing.T) {
 	}
 
 	// 5. Unpaired deletion larger than remaining InputBytes fails with ErrDiffLimit
-	// before hashing the deleted base payload.
+	// before hashing the deleted base payload (even if mismatched).
 	bigDelBase := []ObservedFile{statusFile(t, "big.txt", model.SetRegular, bytes.Repeat([]byte("z"), 1024))}
 	smallInBudget := localDiffBudget()
 	smallInBudget.Text.InputBytes = 1
-	if _, err := CompareStatusAndDiff(ctx, binding, source, statusBase(t, bigDelBase), statusPayloads(t, bigDelBase), nil, smallInBudget); !errors.Is(err, query.ErrDiffLimit) {
-		t.Fatalf("expected ErrDiffLimit for oversized deletion, got %v", err)
+	corruptPayloads := statusPayloads(t, bigDelBase)
+	for k := range corruptPayloads {
+		corruptPayloads[k] = bytes.Repeat([]byte("x"), 1024)
+	}
+	if _, err := CompareStatusAndDiff(ctx, binding, source, statusBase(t, bigDelBase), corruptPayloads, nil, smallInBudget); !errors.Is(err, query.ErrDiffLimit) {
+		t.Fatalf("expected ErrDiffLimit before hashing oversized deletion, got %v", err)
+	}
+
+	// 6. Empty regular-file addition/deletion (need=0, needLines=0) succeeds
+	// regardless of path sort order after earlier files exhaust InputBytes/OutputBytes/Lines.
+	emptyAfterBase := []ObservedFile{statusFile(t, "1-full.txt", model.SetRegular, []byte("aa\n"))}
+	emptyAfterObs := []ObservedFile{
+		statusFile(t, "1-full.txt", model.SetRegular, []byte("bb\n")),
+		statusFile(t, "2-empty.txt", model.SetRegular, nil),
+	}
+	exactEmptyOut := localDiffBudget()
+	exactEmptyOut.Text.InputBytes = uint64(len(emptyAfterBase[0].Payload) + len(emptyAfterObs[0].Payload))
+	exactEmptyOut.Text.Lines = 2
+	exactEmptyOut.Text.Context = 1
+	mRep, err := CompareStatusAndDiff(ctx, binding, source, statusBase(t, emptyAfterBase), statusPayloads(t, emptyAfterBase), emptyAfterObs[:1], localDiffBudget())
+	if err != nil || len(mRep.LocalDiffs) != 1 || mRep.LocalDiffs[0].Text == nil {
+		t.Fatalf("measure empty-after: %+v err=%v", mRep, err)
+	}
+	exactEmptyOut.Text.OutputBytes = uint64(len(mRep.LocalDiffs[0].Text.Hunk))
+	if rep, err := CompareStatusAndDiff(ctx, binding, source, statusBase(t, emptyAfterBase), statusPayloads(t, emptyAfterBase), emptyAfterObs, exactEmptyOut); err != nil || len(rep.LocalDiffs) != 2 {
+		t.Fatalf("empty file after exhausted budget failed: rep=%+v err=%v", rep, err)
 	}
 }
 
@@ -736,5 +760,24 @@ func TestReadObservedFilesNoFollowMissingAndBounds(t *testing.T) {
 	tightPathBytes := StatusBudget{Entries: 10, PathBytes: 10, PayloadBytes: 1024, Changes: 10}
 	if _, err := ReadObservedFiles(ctx, rootBounds, binding, entries, tightPathBytes); !errors.Is(err, ErrStatusLimit) {
 		t.Fatalf("expected ErrStatusLimit on path bytes cap, got %v", err)
+	}
+	unselected := []WatchEntry{
+		{Path: testPath(t, []byte("ignored/one")), Mode: 0},
+		{Path: testPath(t, []byte("ignored/two")), Mode: 0},
+	}
+	if _, err := ReadObservedFiles(ctx, rootBounds, binding, unselected, tightEntries); !errors.Is(err, ErrStatusLimit) {
+		t.Fatalf("expected ErrStatusLimit charging unselected entries, got %v", err)
+	}
+	if _, err := ReadObservedFiles(ctx, rootBounds, binding, unselected, tightPathBytes); !errors.Is(err, ErrStatusLimit) {
+		t.Fatalf("expected ErrStatusLimit charging unselected path bytes, got %v", err)
+	}
+
+	// 4. Non-directory WatchEntry replaced by an on-disk directory must fail (ErrStatusInput).
+	rootDirSwap := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(rootDirSwap, "project", "mutated"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadObservedFiles(ctx, rootDirSwap, binding, []WatchEntry{{Path: testPath(t, []byte("project/mutated")), Mode: 0}}, statusBudget()); !errors.Is(err, ErrStatusInput) {
+		t.Fatalf("file-to-dir mutation err=%v, want ErrStatusInput", err)
 	}
 }
