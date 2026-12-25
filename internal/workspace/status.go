@@ -644,8 +644,8 @@ func readObservedEntryNoFollow(ctx context.Context, rootFD int, path model.Path,
 }
 
 func readlinkatBounded(dirFD int, leaf string, maxBytes uint64) ([]byte, error) {
-	capLimit := min(maxBytes, 65535)
-	size := min(uint64(256), capLimit+1)
+	capLimit := maxBytes + 1
+	size := min(uint64(256), capLimit)
 	if size == 0 {
 		size = 1
 	}
@@ -653,7 +653,27 @@ func readlinkatBounded(dirFD int, leaf string, maxBytes uint64) ([]byte, error) 
 		buf := make([]byte, size)
 		n, err := unix.Readlinkat(dirFD, leaf, buf)
 		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if errors.Is(err, unix.ERANGE) {
+				if size > maxBytes {
+					return nil, ErrStatusLimit
+				}
+				next := min(size*2, capLimit)
+				if next <= size {
+					return nil, ErrStatusLimit
+				}
+				size = next
+				continue
+			}
+			if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOTDIR) {
+				return nil, ErrStatusInput
+			}
 			return nil, err
+		}
+		if n < 0 {
+			n = 0
 		}
 		if uint64(n) < size {
 			if uint64(n) > maxBytes {
@@ -664,7 +684,7 @@ func readlinkatBounded(dirFD int, leaf string, maxBytes uint64) ([]byte, error) 
 		if size > maxBytes {
 			return nil, ErrStatusLimit
 		}
-		next := min(size*2, capLimit+1)
+		next := min(size*2, capLimit)
 		if next <= size {
 			return nil, ErrStatusLimit
 		}
