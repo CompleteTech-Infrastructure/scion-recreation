@@ -292,8 +292,9 @@ type Coordinator struct {
 	limits Limits
 	extra  GrantValidator
 
-	mu       sync.Mutex
-	promoted map[[32]byte]bool
+	mu        sync.Mutex
+	promoting map[[32]byte]bool
+	promoted  map[[32]byte]bool
 }
 
 // NewCoordinator constructs a Coordinator with explicit authority, clock, and bounds.
@@ -302,11 +303,12 @@ func NewCoordinator(auth Authorizer, clock Clock, limits Limits, extra GrantVali
 		return nil, ErrInvalidArgument
 	}
 	return &Coordinator{
-		auth:     auth,
-		clock:    clock,
-		limits:   limits,
-		extra:    extra,
-		promoted: make(map[[32]byte]bool),
+		auth:      auth,
+		clock:     clock,
+		limits:    limits,
+		extra:     extra,
+		promoting: make(map[[32]byte]bool),
+		promoted:  make(map[[32]byte]bool),
 	}, nil
 }
 
@@ -465,16 +467,22 @@ func (c *Coordinator) Promote(
 		return PromotionResult{}, errors.Join(ErrPromotionBlocked, err)
 	}
 
+	c.mu.Lock()
+	if c.promoted[receipt.ReceiptDigest] || c.promoting[receipt.ReceiptDigest] {
+		c.mu.Unlock()
+		return PromotionResult{}, errors.Join(ErrPromotionBlocked, ErrInvalidArgument)
+	}
+	c.promoting[receipt.ReceiptDigest] = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.promoting, receipt.ReceiptDigest)
+		c.mu.Unlock()
+	}()
+
 	verified, err := c.verifyRestoredState(ctx, point, metaTarget, objTarget, floorProvider)
 	if err != nil {
 		return PromotionResult{}, errors.Join(ErrPromotionBlocked, err)
-	}
-
-	c.mu.Lock()
-	alreadyPromoted := c.promoted[receipt.ReceiptDigest]
-	c.mu.Unlock()
-	if alreadyPromoted {
-		return PromotionResult{}, errors.Join(ErrPromotionBlocked, ErrInvalidArgument)
 	}
 
 	clonedReceipt := *receipt
@@ -1252,6 +1260,10 @@ func checkNoLiveOverlap(candidateAbs string, forbidden []string) error {
 	if err != nil {
 		return ErrNotIsolated
 	}
+	candEval, err := filepath.EvalSymlinks(candidateAbs)
+	if err != nil {
+		return ErrNotIsolated
+	}
 	for _, raw := range forbidden {
 		if raw == "" {
 			continue
@@ -1263,11 +1275,54 @@ func checkNoLiveOverlap(candidateAbs string, forbidden []string) error {
 		if pathOverlaps(candidateAbs, forbAbs) {
 			return ErrNotIsolated
 		}
+		forbEval, err := resolveCanonicalPath(forbAbs)
+		if err != nil {
+			return ErrNotIsolated
+		}
+		if pathOverlaps(candEval, forbEval) {
+			return ErrNotIsolated
+		}
 		if forbInfo, err := os.Lstat(forbAbs); err == nil && os.SameFile(candInfo, forbInfo) {
+			return ErrNotIsolated
+		}
+		if forbEvalInfo, err := os.Lstat(forbEval); err == nil && os.SameFile(candInfo, forbEvalInfo) {
 			return ErrNotIsolated
 		}
 	}
 	return nil
+}
+
+// resolveCanonicalPath resolves symlinks along the longest existing ancestor so
+// even nonexistent forbidden targets still canonicalize parent symlinks.
+func resolveCanonicalPath(absPath string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	cur := absPath
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		base := filepath.Base(cur)
+		if parent == cur {
+			return absPath, nil
+		}
+		tail = append(tail, base)
+		cur = parent
+		r, rErr := filepath.EvalSymlinks(cur)
+		if rErr == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				r = filepath.Join(r, tail[i])
+			}
+			return r, nil
+		}
+		if !errors.Is(rErr, os.ErrNotExist) {
+			return "", rErr
+		}
+	}
 }
 
 func pathOverlaps(a, b string) bool {

@@ -819,6 +819,23 @@ func TestIsolationAndTamperProtections(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects parent symlink resolving inside forbidden live path", func(t *testing.T) {
+		metaTarget, objTarget, _, _, _, _, isolation := newIsolatedTarget(t, f)
+		tmp := t.TempDir()
+		liveRoot := newPrivateDir(t, tmp, "live-parent")
+		// Leaf directory inside liveRoot is a genuine empty 0700 dir, accessed via symlink parent.
+		_ = newPrivateDir(t, liveRoot, "leaf")
+		symParent := filepath.Join(tmp, "alias-parent")
+		if err := os.Symlink(liveRoot, symParent); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		metaTarget.env.WorkspaceDir = filepath.Join(symParent, "leaf")
+		isolation.ForbiddenLivePaths = append(isolation.ForbiddenLivePaths, liveRoot)
+		if _, err := f.coord.RestoreIntoIsolated(f.ctx, point, metaTarget, objTarget, f.liveSrc, f.floor, isolation); !errors.Is(err, operations.ErrNotIsolated) {
+			t.Fatalf("expected ErrNotIsolated for symlinked parent into live root, got %v", err)
+		}
+	})
+
 	t.Run("rejects tampered manifest and tampered receipt", func(t *testing.T) {
 		metaTarget, objTarget, _, _, _, _, isolation := newIsolatedTarget(t, f)
 		tampered := *point
@@ -943,4 +960,77 @@ func TestAuthorityBoundsUnknownOutcomeAndConcurrency(t *testing.T) {
 			t.Fatalf("concurrent drill/promote error: %v", err)
 		}
 	})
+
+	t.Run("concurrent same-receipt Promote invokes promoter at most once", func(t *testing.T) {
+		f := newTestFixture(t, nil)
+		point, err := f.coord.CaptureConsistencyPoint(f.ctx, "ckpt-concurrent-promote", f.repo, f.metaSrc, f.liveSrc)
+		if err != nil {
+			t.Fatalf("capture: %v", err)
+		}
+		metaTarget, objTarget, _, _, _, _, iso := newIsolatedTarget(t, f)
+		receipt, err := f.coord.RestoreIntoIsolated(f.ctx, point, metaTarget, objTarget, f.liveSrc, f.floor, iso)
+		if err != nil {
+			t.Fatalf("restore: %v", err)
+		}
+
+		bp := &blockingPromoter{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		const callers = 4
+		var wg sync.WaitGroup
+		results := make(chan error, callers)
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, pErr := f.coord.Promote(f.ctx, receipt, point, metaTarget, objTarget, f.floor, iso, bp)
+				results <- pErr
+			}()
+		}
+
+		<-bp.entered
+		close(bp.release)
+		wg.Wait()
+		close(results)
+
+		successes, blocked := 0, 0
+		for pErr := range results {
+			if pErr == nil {
+				successes++
+			} else if errors.Is(pErr, operations.ErrPromotionBlocked) {
+				blocked++
+			} else {
+				t.Fatalf("unexpected promote error: %v", pErr)
+			}
+		}
+		if bp.Calls() != 1 || successes != 1 || blocked != callers-1 {
+			t.Fatalf("expected calls=1 successes=1 blocked=%d; got calls=%d successes=%d blocked=%d", callers-1, bp.Calls(), successes, blocked)
+		}
+	})
+}
+
+type blockingPromoter struct {
+	mu      sync.Mutex
+	calls   int
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingPromoter) Promote(_ context.Context, _ *operations.RestoreDrillReceipt) error {
+	b.mu.Lock()
+	b.calls++
+	first := b.calls == 1
+	b.mu.Unlock()
+	if first {
+		close(b.entered)
+	}
+	<-b.release
+	return nil
+}
+
+func (b *blockingPromoter) Calls() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.calls
 }
