@@ -28,6 +28,7 @@ const (
 	MaxOpaqueReviewIDBytes     = 128
 	MaxApprovalRequirements    = 64
 	MaxExpertisePerRequirement = 64
+	MaxExpertisePerReviewer    = 256
 	MaxDisallowedApprovers     = 64
 	MaxApprovalPageSize        = 128
 	MaxApprovalRecordsPerRepo  = 4096
@@ -298,15 +299,17 @@ type idempotencyEntry struct {
 }
 
 type ApprovalService struct {
-	mu          sync.Mutex
-	auth        ApprovalAuthority
-	audit       ApprovalAuditSink
-	clock       ApprovalClock
-	opts        ApprovalOptions
-	nextSeq     uint64
-	records     map[[16]byte][]ApprovalRecord
-	byID        map[[16]byte]map[string]int
-	idempotency map[idempotencyKey]idempotencyEntry
+	mu              sync.Mutex
+	auth            ApprovalAuthority
+	audit           ApprovalAuditSink
+	clock           ApprovalClock
+	opts            ApprovalOptions
+	nextSeq         uint64
+	records         map[[16]byte][]ApprovalRecord
+	reservedRecords map[[16]byte]int
+	byID            map[[16]byte]map[string]int
+	idempotency     map[idempotencyKey]idempotencyEntry
+	inflight        map[idempotencyKey]chan struct{}
 }
 
 func nilDep(v any) bool {
@@ -331,13 +334,15 @@ func NewApprovalService(auth ApprovalAuthority, audit ApprovalAuditSink, clock A
 		return nil, err
 	}
 	return &ApprovalService{
-		auth:        auth,
-		audit:       audit,
-		clock:       clock,
-		opts:        opts,
-		records:     make(map[[16]byte][]ApprovalRecord),
-		byID:        make(map[[16]byte]map[string]int),
-		idempotency: make(map[idempotencyKey]idempotencyEntry),
+		auth:            auth,
+		audit:           audit,
+		clock:           clock,
+		opts:            opts,
+		records:         make(map[[16]byte][]ApprovalRecord),
+		reservedRecords: make(map[[16]byte]int),
+		byID:            make(map[[16]byte]map[string]int),
+		idempotency:     make(map[idempotencyKey]idempotencyEntry),
+		inflight:        make(map[idempotencyKey]chan struct{}),
 	}, nil
 }
 
@@ -476,6 +481,74 @@ func cloneRequirements(reqs []ApprovalRequirement) []ApprovalRequirement {
 	return out
 }
 
+func auditError(ctx context.Context, err error) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err == nil {
+		return nil
+	}
+	return ErrUnavailable
+}
+
+func validPrincipal(p authz.PrincipalID) bool {
+	if len(p.Issuer) == 0 || len(p.Issuer) > 4096 ||
+		len(p.Subject) == 0 || len(p.Subject) > 4096 {
+		return false
+	}
+	switch p.Class {
+	case authz.Human, authz.BuildJob, authz.ModelWorker, authz.ServiceAccount:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateProvenance(prov PatchsetProvenance) error {
+	if len(prov.DisallowedApprovers) > MaxDisallowedApprovers {
+		return ErrResourceExhausted
+	}
+	if !validPrincipal(prov.Author) {
+		return ErrCorruptData
+	}
+	if prov.DelegationInitiator != nil && !validPrincipal(*prov.DelegationInitiator) {
+		return ErrCorruptData
+	}
+	for _, disallowed := range prov.DisallowedApprovers {
+		if !validPrincipal(disallowed) {
+			return ErrCorruptData
+		}
+	}
+	return nil
+}
+
+func validateReviewerExpertise(exp [][]byte) error {
+	if len(exp) > MaxExpertisePerReviewer {
+		return ErrResourceExhausted
+	}
+	for _, tag := range exp {
+		if len(tag) == 0 || len(tag) > MaxOpaqueReviewIDBytes {
+			return ErrCorruptData
+		}
+	}
+	return nil
+}
+
+func holdsAllExpertise(held [][]byte, required [][]byte) bool {
+	for _, needed := range required {
+		found := false
+		for _, tag := range held {
+			if bytes.Equal(tag, needed) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
 func isDisallowedAuthor(p authz.PrincipalID, prov PatchsetProvenance) bool {
 	if p == prov.Author {
 		return true
@@ -555,33 +628,70 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 		key:       string(req.IdempotencyKey),
 	}
 
-	// Fast-path idempotency replay check before provenance/audit work.
-	s.mu.Lock()
-	if existing, ok := s.idempotency[idemKey]; ok {
-		if existing.digest != digest {
-			s.mu.Unlock()
-			return ApprovalRecord{}, ErrConflict
-		}
-		idx := s.byID[repo][existing.approvalID]
-		rec := cloneRecord(s.records[repo][idx])
-		s.mu.Unlock()
-		return rec, nil
-	}
-	s.mu.Unlock()
-
+	// Authorize patchset visibility and verify provenance BEFORE idempotency
+	// lookup so revoked/hidden visibility never leaks retained records or conflicts.
 	prov, err := s.auth.ResolvePatchset(ctx, actor, req.Subject.Patchset, repo)
 	if err != nil {
 		return ApprovalRecord{}, redactAuthError(ctx, err)
 	}
-	if len(prov.DisallowedApprovers) > MaxDisallowedApprovers {
-		return ApprovalRecord{}, ErrResourceExhausted
+	if err = validateProvenance(prov); err != nil {
+		return ApprovalRecord{}, err
 	}
+
+	var ch chan struct{}
+	var reserved bool
+	defer func() {
+		if ch != nil {
+			s.mu.Lock()
+			if reserved {
+				s.reservedRecords[repo]--
+			}
+			delete(s.inflight, idemKey)
+			close(ch)
+			s.mu.Unlock()
+		}
+	}()
+
+	for {
+		s.mu.Lock()
+		if existing, ok := s.idempotency[idemKey]; ok {
+			if existing.digest != digest {
+				s.mu.Unlock()
+				return ApprovalRecord{}, ErrConflict
+			}
+			idx := s.byID[repo][existing.approvalID]
+			rec := cloneRecord(s.records[repo][idx])
+			s.mu.Unlock()
+			return rec, nil
+		}
+		if waitCh, busy := s.inflight[idemKey]; busy {
+			s.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return ApprovalRecord{}, ctx.Err()
+			}
+		}
+		if len(s.records[repo])+s.reservedRecords[repo] >= s.opts.MaxRecordsPerRepo ||
+			len(s.idempotency)+len(s.inflight) >= s.opts.MaxIdempotencyKeys {
+			s.mu.Unlock()
+			return ApprovalRecord{}, ErrResourceExhausted
+		}
+		ch = make(chan struct{})
+		s.inflight[idemKey] = ch
+		s.reservedRecords[repo]++
+		reserved = true
+		s.mu.Unlock()
+		break
+	}
+
 	if reason, matchErr := checkProvenanceMatch(req.Subject, prov); matchErr != nil {
 		nowMs, clockErr := s.nowMillis(ctx)
 		if clockErr != nil {
 			return ApprovalRecord{}, clockErr
 		}
-		_ = s.audit.RecordApprovalAudit(ctx, ApprovalAuditEvent{
+		if auditErr := s.audit.RecordApprovalAudit(ctx, ApprovalAuditEvent{
 			RepositoryID:       repo,
 			Actor:              cloneActor(actor),
 			Action:             "record_decision",
@@ -591,7 +701,9 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 			Allowed:            false,
 			Reason:             reason,
 			RecordedUnixMillis: nowMs,
-		})
+		}); auditErr != nil {
+			return ApprovalRecord{}, auditError(ctx, auditErr)
+		}
 		return ApprovalRecord{}, matchErr
 	}
 
@@ -614,30 +726,21 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 			Reason:             workflowsv1.RejectionReason_ACTION_DENIED,
 			RecordedUnixMillis: nowMs,
 		}); auditErr != nil {
-			return ApprovalRecord{}, ErrUnavailable
+			return ApprovalRecord{}, auditError(ctx, auditErr)
 		}
 		return ApprovalRecord{}, ErrSelfApproval
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if existing, ok := s.idempotency[idemKey]; ok {
-		if existing.digest != digest {
-			return ApprovalRecord{}, ErrConflict
-		}
-		idx := s.byID[repo][existing.approvalID]
-		return cloneRecord(s.records[repo][idx]), nil
-	}
-	if len(s.records[repo]) >= s.opts.MaxRecordsPerRepo || len(s.idempotency) >= s.opts.MaxIdempotencyKeys {
-		return ApprovalRecord{}, ErrResourceExhausted
-	}
-	// Recheck policy/authorization immediately before audit and commit.
+	// Recheck policy/authorization immediately before audit and commit, with s.mu unlocked.
 	if err = s.auth.AuthorizeAction(ctx, actor, repo, req.Subject.Policy, ActionApprove); err != nil {
 		return ApprovalRecord{}, redactAuthError(ctx, err)
 	}
 
+	s.mu.Lock()
 	seq := s.nextSeq + 1
+	s.nextSeq = seq
+	s.mu.Unlock()
+
 	idHash := sha256.Sum256(append(digest[:], binary.BigEndian.AppendUint64(nil, seq)...))
 	approvalID := "apr-" + hex.EncodeToString(idHash[:16])
 
@@ -663,10 +766,10 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 		Allowed:            true,
 		RecordedUnixMillis: nowMs,
 	}); err != nil {
-		return ApprovalRecord{}, ErrUnavailable
+		return ApprovalRecord{}, auditError(ctx, err)
 	}
 
-	s.nextSeq = seq
+	s.mu.Lock()
 	if s.byID[repo] == nil {
 		s.byID[repo] = make(map[string]int)
 	}
@@ -674,6 +777,12 @@ func (s *ApprovalService) RecordDecision(ctx context.Context, req RecordDecision
 	s.records[repo] = append(s.records[repo], rec)
 	s.byID[repo][approvalID] = idx
 	s.idempotency[idemKey] = idempotencyEntry{digest: digest, approvalID: approvalID}
+	s.reservedRecords[repo]--
+	reserved = false
+	delete(s.inflight, idemKey)
+	close(ch)
+	ch = nil
+	s.mu.Unlock()
 
 	return cloneRecord(rec), nil
 }
@@ -718,30 +827,76 @@ func (s *ApprovalService) RevokeApproval(ctx context.Context, req RevokeApproval
 		key:       string(req.IdempotencyKey),
 	}
 
+	var ch chan struct{}
+	defer func() {
+		if ch != nil {
+			s.mu.Lock()
+			delete(s.inflight, idemKey)
+			close(ch)
+			s.mu.Unlock()
+		}
+	}()
+
+	var targetID string
+	var cur ApprovalRecord
+	var replay, conflict bool
+	for {
+		s.mu.Lock()
+		if existing, ok := s.idempotency[idemKey]; ok {
+			idx := s.byID[req.RepositoryID][existing.approvalID]
+			cur = cloneRecord(s.records[req.RepositoryID][idx])
+			conflict = existing.digest != digest
+			replay = true
+			s.mu.Unlock()
+			break
+		}
+		if waitCh, busy := s.inflight[idemKey]; busy {
+			s.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return ApprovalRecord{}, ctx.Err()
+			}
+		}
+		idx, found := s.byID[req.RepositoryID][req.ApprovalID]
+		if !found {
+			s.mu.Unlock()
+			return ApprovalRecord{}, ErrNotFound
+		}
+		if len(s.idempotency)+len(s.inflight) >= s.opts.MaxIdempotencyKeys {
+			s.mu.Unlock()
+			return ApprovalRecord{}, ErrResourceExhausted
+		}
+		cur = cloneRecord(s.records[req.RepositoryID][idx])
+		targetID = cur.ApprovalID
+		ch = make(chan struct{})
+		s.inflight[idemKey] = ch
+		s.mu.Unlock()
+		break
+	}
+
+	// Authorize target patchset visibility before returning or mutating so
+	// hidden/missing approval IDs are indistinguishable (ErrNotFound).
+	if _, err = s.auth.ResolvePatchset(ctx, actor, cur.Subject.Patchset, req.RepositoryID); err != nil {
+		return ApprovalRecord{}, redactAuthError(ctx, err)
+	}
+	if conflict {
+		return ApprovalRecord{}, ErrConflict
+	}
+	if replay {
+		return cur, nil
+	}
+
 	nowMs, err := s.nowMillis(ctx)
 	if err != nil {
 		return ApprovalRecord{}, err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if existing, ok := s.idempotency[idemKey]; ok {
-		if existing.digest != digest {
-			return ApprovalRecord{}, ErrConflict
-		}
-		idx := s.byID[req.RepositoryID][existing.approvalID]
-		return cloneRecord(s.records[req.RepositoryID][idx]), nil
-	}
-	idx, found := s.byID[req.RepositoryID][req.ApprovalID]
-	if !found {
-		return ApprovalRecord{}, ErrNotFound
-	}
-	if len(s.idempotency) >= s.opts.MaxIdempotencyKeys {
-		return ApprovalRecord{}, ErrResourceExhausted
-	}
-	cur := s.records[req.RepositoryID][idx]
 	if !cur.Revoked {
+		if err = s.auth.AuthorizeAction(ctx, actor, req.RepositoryID, policy, ActionRevokeApproval); err != nil {
+			return ApprovalRecord{}, redactAuthError(ctx, err)
+		}
 		if err = s.audit.RecordApprovalAudit(ctx, ApprovalAuditEvent{
 			RepositoryID:       req.RepositoryID,
 			Actor:              cloneActor(actor),
@@ -754,16 +909,27 @@ func (s *ApprovalService) RevokeApproval(ctx context.Context, req RevokeApproval
 			Reason:             workflowsv1.RejectionReason_APPROVAL_REVOKED,
 			RecordedUnixMillis: nowMs,
 		}); err != nil {
-			return ApprovalRecord{}, ErrUnavailable
+			return ApprovalRecord{}, auditError(ctx, err)
 		}
-		rb := cloneActor(actor)
-		cur.Revoked = true
-		cur.RevokedBy = &rb
-		cur.RevokedUnixMillis = nowMs
-		s.records[req.RepositoryID][idx] = cur
 	}
-	s.idempotency[idemKey] = idempotencyEntry{digest: digest, approvalID: cur.ApprovalID}
-	return cloneRecord(cur), nil
+
+	s.mu.Lock()
+	idx := s.byID[req.RepositoryID][targetID]
+	latest := s.records[req.RepositoryID][idx]
+	if !latest.Revoked {
+		rb := cloneActor(actor)
+		latest.Revoked = true
+		latest.RevokedBy = &rb
+		latest.RevokedUnixMillis = nowMs
+		s.records[req.RepositoryID][idx] = latest
+	}
+	s.idempotency[idemKey] = idempotencyEntry{digest: digest, approvalID: latest.ApprovalID}
+	out := cloneRecord(latest)
+	delete(s.inflight, idemKey)
+	close(ch)
+	ch = nil
+	s.mu.Unlock()
+	return out, nil
 }
 
 // ListDecisions returns historical approval records scoped to a repository and
@@ -808,7 +974,7 @@ func (s *ApprovalService) ListDecisions(ctx context.Context, req ListDecisionsRe
 
 	s.mu.Lock()
 	all := s.records[req.RepositoryID]
-	matching := make([]ApprovalRecord, 0, len(all))
+	candidates := make([]ApprovalRecord, 0, len(all))
 	for _, rec := range all {
 		if rec.Subject.Patchset.ChangeRequestID != req.ChangeRequestID {
 			continue
@@ -816,9 +982,34 @@ func (s *ApprovalService) ListDecisions(ctx context.Context, req ListDecisionsRe
 		if req.PatchsetID != nil && rec.Subject.Patchset.PatchsetID != *req.PatchsetID {
 			continue
 		}
-		matching = append(matching, cloneRecord(rec))
+		candidates = append(candidates, cloneRecord(rec))
 	}
 	s.mu.Unlock()
+
+	// Authorize every distinct candidate patchset before filtering, sorting, or
+	// emitting a pagination cursor so hidden patchsets/CRs cannot be enumerated.
+	visible := make(map[PatchsetIdentity]bool)
+	matching := make([]ApprovalRecord, 0, len(candidates))
+	for _, rec := range candidates {
+		ps := rec.Subject.Patchset
+		ok, checked := visible[ps]
+		if !checked {
+			_, resolveErr := s.auth.ResolvePatchset(ctx, actor, ps, req.RepositoryID)
+			if resolveErr == nil {
+				ok = true
+			} else {
+				redacted := redactAuthError(ctx, resolveErr)
+				if !errors.Is(redacted, ErrNotFound) && !errors.Is(redacted, ErrPermissionDenied) {
+					return ListDecisionsPage{}, redacted
+				}
+				ok = false
+			}
+			visible[ps] = ok
+		}
+		if ok {
+			matching = append(matching, rec)
+		}
+	}
 
 	slices.SortFunc(matching, func(a, b ApprovalRecord) int {
 		return cmp.Compare(a.ApprovalID, b.ApprovalID)
@@ -878,8 +1069,8 @@ func (s *ApprovalService) EvaluatePolicy(ctx context.Context, subject ApprovalSu
 	if err != nil {
 		return ApprovalEvaluation{}, redactAuthError(ctx, err)
 	}
-	if len(prov.DisallowedApprovers) > MaxDisallowedApprovers {
-		return ApprovalEvaluation{}, ErrResourceExhausted
+	if err = validateProvenance(prov); err != nil {
+		return ApprovalEvaluation{}, err
 	}
 	reqs, err := s.auth.ResolveRequirements(ctx, actor, subject)
 	if err != nil {
@@ -935,13 +1126,13 @@ func (s *ApprovalService) EvaluatePolicy(ctx context.Context, subject ApprovalSu
 		return s.finalizeEvaluation(ctx, actor, out)
 	}
 
-	// Snapshot repository records for this ChangeRequestID under lock.
+	// Snapshot repository records for this ChangeRequestID under lock (across
+	// all immutable patchsets of the CR so prior-patchset approvals report STALE_PATCHSET).
 	s.mu.Lock()
 	rawRecords := s.records[repo]
 	candidates := make([]ApprovalRecord, 0, len(rawRecords))
 	for _, rec := range rawRecords {
-		if rec.Subject.Patchset.ChangeRequestID == subject.Patchset.ChangeRequestID &&
-			rec.Subject.Patchset.PatchsetID == subject.Patchset.PatchsetID {
+		if rec.Subject.Patchset.ChangeRequestID == subject.Patchset.ChangeRequestID {
 			candidates = append(candidates, cloneRecord(rec))
 		}
 	}
@@ -1027,11 +1218,20 @@ func (s *ApprovalService) EvaluatePolicy(ctx context.Context, subject ApprovalSu
 		if expErr != nil {
 			return ApprovalEvaluation{}, redactAuthError(ctx, expErr)
 		}
+		if err = validateReviewerExpertise(exp); err != nil {
+			return ApprovalEvaluation{}, err
+		}
 		expertiseByPrincipal[rec.RecordedBy.Principal] = exp
 	}
 
 	for _, req := range reqs {
-		if uint32(len(approving)) < req.IndependentReviewersRequired {
+		qualifying := uint32(0)
+		for _, rec := range approving {
+			if holdsAllExpertise(expertiseByPrincipal[rec.RecordedBy.Principal], req.RequiredExpertiseIDs) {
+				qualifying++
+			}
+		}
+		if qualifying < req.IndependentReviewersRequired {
 			if sawRevoked {
 				addReason(workflowsv1.RejectionReason_APPROVAL_REVOKED)
 			}
@@ -1039,25 +1239,6 @@ func (s *ApprovalService) EvaluatePolicy(ctx context.Context, subject ApprovalSu
 				addReason(staleReason)
 			}
 			addReason(workflowsv1.RejectionReason_REQUIRED_APPROVAL_MISSING)
-			continue
-		}
-		for _, needed := range req.RequiredExpertiseIDs {
-			covered := false
-			for _, rec := range approving {
-				for _, held := range expertiseByPrincipal[rec.RecordedBy.Principal] {
-					if bytes.Equal(held, needed) {
-						covered = true
-						break
-					}
-				}
-				if covered {
-					break
-				}
-			}
-			if !covered {
-				addReason(workflowsv1.RejectionReason_REQUIRED_APPROVAL_MISSING)
-				break
-			}
 		}
 	}
 
@@ -1084,7 +1265,7 @@ func (s *ApprovalService) finalizeEvaluation(ctx context.Context, actor Authenti
 		Reason:             primaryReason,
 		RecordedUnixMillis: nowMs,
 	}); err != nil {
-		return ApprovalEvaluation{}, ErrUnavailable
+		return ApprovalEvaluation{}, auditError(ctx, err)
 	}
 	return out, nil
 }

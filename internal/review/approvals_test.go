@@ -755,3 +755,363 @@ func TestApprovalServiceBoundsAndConcurrencyRace(t *testing.T) {
 		t.Fatalf("record cap got %v, want ErrResourceExhausted", err)
 	}
 }
+
+func TestVisibilityNonDisclosureAndCrossPatchsetStaleness(t *testing.T) {
+	svc, auth, _, subj1 := defaultApprovalFixture(t)
+	bob := testActor("bob", authz.Human, 2)
+	eve := testActor("eve", authz.Human, 6)
+	alice := testActor("alice", authz.Human, 1)
+
+	// Record approval on immutable patchset ps-1.
+	auth.setActor(bob)
+	rec1, err := svc.RecordDecision(context.Background(), RecordDecisionRequest{
+		Subject:               subj1,
+		Decision:              DecisionApprove,
+		IdempotencyKey:        testIdemKey("vis-ps1"),
+		ExpectedPolicyVersion: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create immutable patchset ps-2 on the same CR ("cr-1").
+	subj2 := subj1
+	subj2.Patchset = PatchsetIdentity{ChangeRequestID: "cr-1", PatchsetID: "ps-2", Ordinal: 1}
+	subj2.Source.Changeset = testChangeset(t, 22)
+	auth.mu.Lock()
+	auth.provenance["cr-1/ps-2"] = PatchsetProvenance{Subject: subj2, Author: alice.Principal}
+	auth.mu.Unlock()
+
+	auth.setActor(eve)
+	rec2, err := svc.RecordDecision(context.Background(), RecordDecisionRequest{
+		Subject:               subj2,
+		Decision:              DecisionApprove,
+		IdempotencyKey:        testIdemKey("vis-ps2"),
+		ExpectedPolicyVersion: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Evaluating a brand-new immutable patchset ps-3 on the same CR (with no
+	// approvals on ps-3) must surface STALE_PATCHSET from ps-1/ps-2 approvals.
+	subj3 := subj2
+	subj3.Patchset = PatchsetIdentity{ChangeRequestID: "cr-1", PatchsetID: "ps-3", Ordinal: 2}
+	subj3.Source.Changeset = testChangeset(t, 33)
+	auth.mu.Lock()
+	auth.provenance["cr-1/ps-3"] = PatchsetProvenance{Subject: subj3, Author: alice.Principal}
+	auth.mu.Unlock()
+	eval3, err := svc.EvaluatePolicy(context.Background(), subj3)
+	if err != nil || eval3.Satisfied || !slices.Contains(eval3.Reasons, workflowsv1.RejectionReason_STALE_PATCHSET) {
+		t.Fatalf("immutable new patchset ps-3 expected STALE_PATCHSET, got %+v (%v)", eval3, err)
+	}
+
+	// Hide ps-2 (so only ps-1 is visible) and test ListDecisions(PatchsetID: nil)
+	// with PageSize=1: must return ONLY rec1 with empty NextCursor (no cursor for hidden ps-2).
+	auth.mu.Lock()
+	delete(auth.provenance, "cr-1/ps-2")
+	auth.mu.Unlock()
+	page, err := svc.ListDecisions(context.Background(), ListDecisionsRequest{
+		RepositoryID:    subj1.Source.RepositoryID,
+		ChangeRequestID: "cr-1",
+		PatchsetID:      nil,
+		PageSize:        1,
+	})
+	if err != nil || len(page.Records) != 1 || page.Records[0].ApprovalID != rec1.ApprovalID || page.NextCursor != "" {
+		t.Fatalf("hidden ps-2 leaked or emitted trailing cursor: %+v (%v)", page, err)
+	}
+
+	// RecordDecision idempotent replay AND RevokeApproval must fail ErrNotFound once ps-1 is hidden.
+	auth.mu.Lock()
+	delete(auth.provenance, "cr-1/ps-1")
+	auth.mu.Unlock()
+	auth.setActor(bob)
+	if _, err := svc.RecordDecision(context.Background(), RecordDecisionRequest{
+		Subject:               subj1,
+		Decision:              DecisionApprove,
+		IdempotencyKey:        testIdemKey("vis-ps1"),
+		ExpectedPolicyVersion: 0,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("hidden idempotent RecordDecision replay got %v, want ErrNotFound", err)
+	}
+	if _, err := svc.RevokeApproval(context.Background(), RevokeApprovalRequest{
+		RepositoryID:          subj1.Source.RepositoryID,
+		ApprovalID:            rec1.ApprovalID,
+		IdempotencyKey:        testIdemKey("revoke-hidden-1"),
+		ExpectedPolicyVersion: 0,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("hidden RevokeApproval got %v, want ErrNotFound", err)
+	}
+	if _, err := svc.RevokeApproval(context.Background(), RevokeApprovalRequest{
+		RepositoryID:          subj1.Source.RepositoryID,
+		ApprovalID:            rec2.ApprovalID,
+		IdempotencyKey:        testIdemKey("revoke-hidden-2"),
+		ExpectedPolicyVersion: 0,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("hidden ps-2 RevokeApproval got %v, want ErrNotFound", err)
+	}
+}
+
+func TestMultiReviewerExpertiseAndProvenanceValidation(t *testing.T) {
+	svc, auth, _, subj := defaultApprovalFixture(t)
+	bob := testActor("bob", authz.Human, 2)
+	eve := testActor("eve", authz.Human, 6)
+	carol := testActor("carol", authz.Human, 7)
+
+	auth.mu.Lock()
+	auth.reqs = []ApprovalRequirement{{
+		RequirementID:                []byte("two-sec-experts"),
+		IndependentReviewersRequired: 2,
+		RequiredExpertiseIDs:         [][]byte{[]byte("security")},
+	}}
+	auth.expertise[bob.Principal] = [][]byte{[]byte("security")}
+	// eve has NO security expertise; carol has security expertise.
+	auth.expertise[carol.Principal] = [][]byte{[]byte("security")}
+	auth.mu.Unlock()
+
+	auth.setActor(bob)
+	if _, err := svc.RecordDecision(context.Background(), RecordDecisionRequest{
+		Subject:               subj,
+		Decision:              DecisionApprove,
+		IdempotencyKey:        testIdemKey("exp-bob"),
+		ExpectedPolicyVersion: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	auth.setActor(eve)
+	if _, err := svc.RecordDecision(context.Background(), RecordDecisionRequest{
+		Subject:               subj,
+		Decision:              DecisionApprove,
+		IdempotencyKey:        testIdemKey("exp-eve"),
+		ExpectedPolicyVersion: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1 security expert (bob) + 1 non-expert (eve) must NOT satisfy IndependentReviewersRequired=2 with ["security"].
+	eval, err := svc.EvaluatePolicy(context.Background(), subj)
+	if err != nil || eval.Satisfied || !slices.Contains(eval.Reasons, workflowsv1.RejectionReason_REQUIRED_APPROVAL_MISSING) {
+		t.Fatalf("1 expert + 1 non-expert falsely satisfied requirement: %+v (%v)", eval, err)
+	}
+
+	// Adding second security expert (carol) satisfies the requirement.
+	auth.setActor(carol)
+	if _, err := svc.RecordDecision(context.Background(), RecordDecisionRequest{
+		Subject:               subj,
+		Decision:              DecisionApprove,
+		IdempotencyKey:        testIdemKey("exp-carol"),
+		ExpectedPolicyVersion: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eval, err = svc.EvaluatePolicy(context.Background(), subj)
+	if err != nil || !eval.Satisfied {
+		t.Fatalf("2 security experts failed to satisfy requirement: %+v (%v)", eval, err)
+	}
+
+	// Oversized / empty expertise tags from ResolveReviewerExpertise fail closed.
+	auth.mu.Lock()
+	auth.expertise[bob.Principal] = [][]byte{{}}
+	auth.mu.Unlock()
+	if _, err := svc.EvaluatePolicy(context.Background(), subj); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("empty expertise tag got %v, want ErrCorruptData", err)
+	}
+	tooMany := make([][]byte, MaxExpertisePerReviewer+1)
+	for i := range tooMany {
+		tooMany[i] = []byte("tag")
+	}
+	auth.mu.Lock()
+	auth.expertise[bob.Principal] = tooMany
+	auth.mu.Unlock()
+	if _, err := svc.EvaluatePolicy(context.Background(), subj); !errors.Is(err, ErrResourceExhausted) {
+		t.Fatalf("oversized expertise list got %v, want ErrResourceExhausted", err)
+	}
+
+	// Zero-value Author in PatchsetProvenance fails closed with ErrCorruptData.
+	auth.mu.Lock()
+	auth.expertise[bob.Principal] = [][]byte{[]byte("security")}
+	prov := auth.provenance["cr-1/ps-1"]
+	prov.Author = authz.PrincipalID{}
+	auth.provenance["cr-1/ps-1"] = prov
+	auth.mu.Unlock()
+	if _, err := svc.RecordDecision(context.Background(), RecordDecisionRequest{
+		Subject:               subj,
+		Decision:              DecisionApprove,
+		IdempotencyKey:        testIdemKey("zero-author-rec"),
+		ExpectedPolicyVersion: 0,
+	}); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("zero Author in RecordDecision got %v, want ErrCorruptData", err)
+	}
+	if _, err := svc.EvaluatePolicy(context.Background(), subj); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("zero Author in EvaluatePolicy got %v, want ErrCorruptData", err)
+	}
+}
+
+type blockingAuditSink struct {
+	mu          sync.Mutex
+	blockRepo   [16]byte
+	entered     chan struct{}
+	release     chan struct{}
+	enteredOnce sync.Once
+	err         error
+}
+
+func (s *blockingAuditSink) RecordApprovalAudit(ctx context.Context, ev ApprovalAuditEvent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ev.RepositoryID == s.blockRepo {
+		s.enteredOnce.Do(func() { close(s.entered) })
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	s.mu.Lock()
+	err := s.err
+	s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return err
+}
+
+func TestNoGlobalMutexAcrossExternalIOAndAuditFailClosed(t *testing.T) {
+	repoA := [16]byte{0xaa}
+	repoB := [16]byte{0xbb}
+	alice := testActor("alice", authz.Human, 1)
+	bob := testActor("bob", authz.Human, 2)
+
+	subjA := ApprovalSubject{
+		Patchset:   PatchsetIdentity{ChangeRequestID: "cr-a", PatchsetID: "ps-a", Ordinal: 0},
+		Source:     SourceRevision{RepositoryID: repoA, Changeset: testChangeset(t, 11)},
+		Policy:     PolicyIdentity{RepositoryID: repoA, PolicyVersion: 0},
+		TargetBase: SourceRevision{RepositoryID: repoA, Changeset: testChangeset(t, 12)},
+	}
+	subjB := ApprovalSubject{
+		Patchset:   PatchsetIdentity{ChangeRequestID: "cr-b", PatchsetID: "ps-b", Ordinal: 0},
+		Source:     SourceRevision{RepositoryID: repoB, Changeset: testChangeset(t, 21)},
+		Policy:     PolicyIdentity{RepositoryID: repoB, PolicyVersion: 0},
+		TargetBase: SourceRevision{RepositoryID: repoB, Changeset: testChangeset(t, 22)},
+	}
+
+	auth := newTestApprovalAuth(bob)
+	auth.provenance["cr-a/ps-a"] = PatchsetProvenance{Subject: subjA, Author: alice.Principal}
+	auth.provenance["cr-b/ps-b"] = PatchsetProvenance{Subject: subjB, Author: alice.Principal}
+	auth.reqs = []ApprovalRequirement{{RequirementID: []byte("r1"), IndependentReviewersRequired: 1}}
+
+	sink := &blockingAuditSink{
+		blockRepo: repoA,
+		entered:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	svc, err := NewApprovalService(auth, sink, func() (time.Time, error) { return time.Unix(1000, 0).UTC(), nil }, ApprovalOptions{
+		MaxRecordsPerRepo:  16,
+		MaxIdempotencyKeys: 32,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start RecordDecision on repoA, which blocks inside audit I/O.
+	doneA := make(chan error, 1)
+	go func() {
+		_, e := svc.RecordDecision(context.Background(), RecordDecisionRequest{
+			Subject:               subjA,
+			Decision:              DecisionApprove,
+			IdempotencyKey:        testIdemKey("repoA-slow"),
+			ExpectedPolicyVersion: 0,
+		})
+		doneA <- e
+	}()
+
+	select {
+	case <-sink.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("repoA did not enter audit sink")
+	}
+
+	// While repoA is blocked in external audit I/O, repoB must proceed without stalling!
+	recB, err := svc.RecordDecision(context.Background(), RecordDecisionRequest{
+		Subject:               subjB,
+		Decision:              DecisionApprove,
+		IdempotencyKey:        testIdemKey("repoB-fast"),
+		ExpectedPolicyVersion: 0,
+	})
+	if err != nil {
+		close(sink.release)
+		t.Fatalf("repoB stalled or failed while repoA blocked in I/O: %v", err)
+	}
+	if _, err := svc.EvaluatePolicy(context.Background(), subjB); err != nil {
+		close(sink.release)
+		t.Fatalf("repoB EvaluatePolicy failed while repoA blocked: %v", err)
+	}
+	if _, err := svc.ListDecisions(context.Background(), ListDecisionsRequest{
+		RepositoryID:    repoB,
+		ChangeRequestID: "cr-b",
+		PageSize:        10,
+	}); err != nil {
+		close(sink.release)
+		t.Fatalf("repoB ListDecisions failed while repoA blocked: %v", err)
+	}
+	if _, err := svc.RevokeApproval(context.Background(), RevokeApprovalRequest{
+		RepositoryID:          repoB,
+		ApprovalID:            recB.ApprovalID,
+		IdempotencyKey:        testIdemKey("repoB-revoke"),
+		ExpectedPolicyVersion: 0,
+	}); err != nil {
+		close(sink.release)
+		t.Fatalf("repoB RevokeApproval failed while repoA blocked: %v", err)
+	}
+
+	close(sink.release)
+	if err := <-doneA; err != nil {
+		t.Fatalf("repoA RecordDecision failed: %v", err)
+	}
+
+	// Audit failure on provenance mismatch must fail closed with ErrUnavailable,
+	// and context cancellation during audit must preserve context.Canceled.
+	staleSubjB := subjB
+	staleSubjB.Source.Changeset = testChangeset(t, 99)
+	sink.mu.Lock()
+	sink.err = errors.New("audit down")
+	sink.mu.Unlock()
+	if _, err := svc.RecordDecision(context.Background(), RecordDecisionRequest{
+		Subject:               staleSubjB,
+		Decision:              DecisionApprove,
+		IdempotencyKey:        testIdemKey("prov-audit-fail"),
+		ExpectedPolicyVersion: 0,
+	}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("provenance mismatch with audit failure got %v, want ErrUnavailable", err)
+	}
+
+	sinkCancel := &blockingAuditSink{
+		blockRepo: repoA,
+		entered:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	svcCancel, err := NewApprovalService(auth, sinkCancel, func() (time.Time, error) { return time.Unix(1000, 0).UTC(), nil }, ApprovalOptions{
+		MaxRecordsPerRepo:  16,
+		MaxIdempotencyKeys: 32,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, e := svcCancel.RecordDecision(ctx, RecordDecisionRequest{
+			Subject:               subjA,
+			Decision:              DecisionApprove,
+			IdempotencyKey:        testIdemKey("ctx-cancel-audit"),
+			ExpectedPolicyVersion: 0,
+		})
+		cancelDone <- e
+	}()
+	<-sinkCancel.entered
+	cancel()
+	if err := <-cancelDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("ctx cancel during audit got %v, want context.Canceled", err)
+	}
+}
