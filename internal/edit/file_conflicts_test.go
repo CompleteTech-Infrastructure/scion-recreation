@@ -1151,7 +1151,7 @@ func testAuthFixture(t *testing.T, now time.Time, rules ...authz.PathRule) (*aut
 	}
 	if len(rules) == 0 {
 		rules = []authz.PathRule{
-			{Principal: id.Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse}},
+			{Principal: id.Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList}},
 			{Principal: id.Principal, Selector: authz.PathSelector{Path: []byte("public")}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead, authz.PathWrite}},
 			{Principal: id.Principal, Selector: authz.PathSelector{Path: []byte("readonly")}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}},
 			{Principal: id.Principal, Selector: authz.PathSelector{Path: []byte("secret")}, Deny: []authz.PathAction{authz.PathRead, authz.PathWrite}},
@@ -1601,8 +1601,8 @@ func TestFilterFileConflictsPermissionMatrix(t *testing.T) {
 	racePath, err := authz.NewPathPolicy(authz.PathPolicy{
 		Scope: scope,
 		Rules: []authz.PathRule{
-			{Principal: id.Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse}},
-			{Principal: id.Principal, Selector: authz.PathSelector{Path: []byte("public")}, Allow: []authz.PathAction{authz.PathRead}},
+			{Principal: id.Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList}},
+			{Principal: id.Principal, Selector: authz.PathSelector{Path: []byte("public")}, Allow: []authz.PathAction{authz.PathList, authz.PathRead}},
 		},
 	}, raceRepo)
 	if err != nil {
@@ -2014,5 +2014,90 @@ func TestPublishResolvedTreeMergeBlocksUnresolvedAndHidden(t *testing.T) {
 	}
 	if res, err := PublishResolvedTreeMerge(ctx, id, largeReq, portsLarge); err != nil || !res.Published || metaLarge.publishCall != 1 || tvLarge.calls != 1 {
 		t.Fatalf("large PublishResolvedTreeMerge (>1 MiB path bytes) failed: res=%+v err=%v pubCalls=%d", res, err, metaLarge.publishCall)
+	}
+
+	// 11. PathList omission/denial checks in FilterFileConflicts and PublishResolvedTreeMerge.
+	noRootListRepo, noRootListPath, idList, scopeList := testAuthFixture(t, now,
+		authz.PathRule{Principal: id.Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse}},
+		authz.PathRule{Principal: id.Principal, Selector: authz.PathSelector{Path: []byte("public")}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead, authz.PathWrite}},
+	)
+	listConflicts := []PathFileConflict{{Path: pBin, Sides: FileConflict{fileFixture(t, model.SetRegular, "b"), reg1, reg2}}}
+	if vis, err := FilterFileConflicts(ctx, noRootListPath, idList, scopeList, 0, listConflicts); err != nil || vis != nil {
+		t.Fatalf("missing ROOT PathList exposed conflict: vis=%v err=%v", vis, err)
+	}
+	metaList, _, portsNoRootList := newHarness(left.ID, right.ID)
+	portsNoRootList.Authz = noRootListPath
+	portsNoRootList.RepoAuthz = noRootListRepo
+	if res, err := PublishResolvedTreeMerge(ctx, idList, baseReq, portsNoRootList); err != authz.ErrPathDenied || res.Published || res.Conflicts != nil || metaList.publishCall != 0 {
+		t.Fatalf("missing ROOT PathList disclosed/published conflict: res=%+v err=%v", res, err)
+	}
+
+	pNoRead := path("noread/conflict")
+	pDenyList := path("denylist/deep/conflict")
+	parentListRepo, parentListPath, _, _ := testAuthFixture(t, now,
+		authz.PathRule{Principal: id.Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList}},
+		authz.PathRule{Principal: id.Principal, Selector: authz.PathSelector{Path: []byte("noread")}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList}},
+		authz.PathRule{Principal: id.Principal, Selector: authz.PathSelector{Path: []byte("denylist")}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathRead, authz.PathWrite}, Deny: []authz.PathAction{authz.PathList}},
+		authz.PathRule{Principal: id.Principal, Selector: authz.PathSelector{Path: []byte("denylist/deep")}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead, authz.PathWrite}},
+		authz.PathRule{Principal: id.Principal, Selector: authz.PathSelector{Path: []byte("public")}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}},
+	)
+	mixedListConflicts := []PathFileConflict{
+		{Path: pDenyList, Sides: FileConflict{fileFixture(t, model.SetRegular, "b"), reg1, reg2}},
+		{Path: pNoRead, Sides: FileConflict{fileFixture(t, model.SetRegular, "b"), reg1, reg2}},
+		{Path: pBin, Sides: FileConflict{fileFixture(t, model.SetRegular, "b"), reg1, reg2}},
+	}
+	visMixed, err := FilterFileConflicts(ctx, parentListPath, idList, scopeList, 0, mixedListConflicts)
+	if err != nil || len(visMixed) != 1 || visMixed[0].Path != pBin {
+		t.Fatalf("missing/denied ancestor PathList leaked: vis=%v err=%v", visMixed, err)
+	}
+	denyListLeft := makeCommit([]model.ChangesetID{base.ID}, opSet(pDenyList, model.SetRegular, "same"))
+	denyListRight := makeCommit([]model.ChangesetID{base.ID}, opSet(pDenyList, model.SetRegular, "del2"))
+	metaDenyList, _, portsDenyList := newHarness(denyListLeft.ID, denyListRight.ID)
+	portsDenyList.Authz = parentListPath
+	portsDenyList.RepoAuthz = parentListRepo
+	denyListReq := baseReq
+	denyListReq.Selected = [3]model.ChangesetID{base.ID, denyListLeft.ID, denyListRight.ID}
+	denyListReq.Sources = []derived.TreeSourceFrame{base, denyListLeft, denyListRight}
+	if res, err := PublishResolvedTreeMerge(ctx, idList, denyListReq, portsDenyList); err != authz.ErrPathDenied || res.Published || res.Conflicts != nil || metaDenyList.publishCall != 0 {
+		t.Fatalf("denied ancestor PathList disclosed/published conflict: res=%+v err=%v", res, err)
+	}
+
+	// 12. BaseRoot write-only caller cannot exfiltrate unchanged present files without PathRead.
+	writeOnlyRepo, writeOnlyPath, _, _ := testAuthFixture(t, now,
+		authz.PathRule{Principal: id.Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList}},
+		authz.PathRule{Principal: id.Principal, Selector: authz.PathSelector{Path: []byte("writeonly")}, Allow: []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathWrite}, Deny: []authz.PathAction{authz.PathRead}},
+	)
+	pWO := path("writeonly/secret")
+	woBase := makeCommit(nil, opSet(pWO, model.SetRegular, "same"))
+	metaWO, tvWO, portsWO := newHarness()
+	portsWO.Authz = writeOnlyPath
+	portsWO.RepoAuthz = writeOnlyRepo
+	woRootReq := MergePublishRequest{
+		Scope:           scope,
+		AuthScope:       authScope,
+		Selected:        [3]model.ChangesetID{woBase.ID, woBase.ID, woBase.ID},
+		Sources:         []derived.TreeSourceFrame{woBase},
+		Blobs:           blobs,
+		Mutation:        metadata.Mutation{Key: "merge-wo-root", RequestDigest: [32]byte{3}},
+		Event:           "evt-merge-wo-root",
+		Base:            changesets.BaseExpectation{Mode: changesets.BaseRoot},
+		MergeBudget:     mergeBudget,
+		PrepBudget:      prepBudget,
+		ChangesetBudget: csBudget,
+	}
+	if res, err := PublishResolvedTreeMerge(ctx, id, woRootReq, portsWO); err != authz.ErrPathDenied || res.Published || len(res.Operations) != 0 || metaWO.publishCall != 0 || tvWO.calls != 0 {
+		t.Fatalf("BaseRoot write-only exfiltrated file: res=%+v err=%v pubCalls=%d", res, err, metaWO.publishCall)
+	}
+
+	// 13. Oversized Resolutions (>64 MiB PathBytes) rejected before allocation/auth.
+	var hugeRes []ResolvedFileEntry
+	hugePad := string(bytes.Repeat([]byte{'p'}, 65000))
+	for i := 0; i < 1100; i++ {
+		hugeRes = append(hugeRes, ResolvedFileEntry{Path: path(hugePad + string([]byte{byte('a' + i/26), byte('a' + i%26)})), Version: reg1})
+	}
+	hugeResReq := baseReq
+	hugeResReq.Resolutions = hugeRes
+	if res, err := PublishResolvedTreeMerge(ctx, id, hugeResReq, ports); err != ErrFileBudget || res.Published || meta.publishCall != 0 {
+		t.Fatalf("oversized resolutions (>64 MiB) accepted: res=%+v err=%v", res, err)
 	}
 }

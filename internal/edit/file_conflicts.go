@@ -1174,22 +1174,80 @@ func FilterFileConflicts(ctx context.Context, engine *authz.PathPolicyEngine, id
 	}
 	var visible []PathFileConflict
 	var checks []authz.SourcePathAccess
-	for _, c := range conflicts {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	listOK := make(map[string]bool)
+	listQueued := make(map[string]bool)
+	rootListQueued := false
+	if _, rootListErr := engine.Evaluate(ctx, identity, scope, policyVersion, authz.PathSelector{Root: true}, authz.PathList); rootListErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
-		_, err := engine.Evaluate(ctx, identity, scope, policyVersion, authz.PathSelector{Path: c.Path.Bytes()}, authz.PathRead)
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+	} else {
+		for _, c := range conflicts {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			continue
+			raw := c.Path.Bytes()
+			ancestorsOK := true
+			var pathLists []authz.SourcePathAccess
+			for i := 0; i < len(raw); i++ {
+				if raw[i] != '/' {
+					continue
+				}
+				key := string(raw[:i])
+				allowed, cached := listOK[key]
+				if !cached {
+					_, err := engine.Evaluate(ctx, identity, scope, policyVersion, authz.PathSelector{Path: raw[:i]}, authz.PathList)
+					if err != nil {
+						if ctxErr := ctx.Err(); ctxErr != nil {
+							return nil, ctxErr
+						}
+						listOK[key] = false
+						ancestorsOK = false
+						break
+					}
+					listOK[key] = true
+					allowed = true
+				}
+				if !allowed {
+					ancestorsOK = false
+					break
+				}
+				if !listQueued[key] {
+					pathLists = append(pathLists, authz.SourcePathAccess{
+						Selection: authz.PathSelector{Path: append([]byte(nil), raw[:i]...)},
+						Action:    authz.PathList,
+					})
+				}
+			}
+			if !ancestorsOK {
+				continue
+			}
+			if _, err := engine.Evaluate(ctx, identity, scope, policyVersion, authz.PathSelector{Path: raw}, authz.PathRead); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				continue
+			}
+			visible = append(visible, c)
+			if !rootListQueued {
+				checks = append(checks, authz.SourcePathAccess{
+					Selection: authz.PathSelector{Root: true},
+					Action:    authz.PathList,
+				})
+				rootListQueued = true
+			}
+			for _, pl := range pathLists {
+				k := string(pl.Selection.Path)
+				if !listQueued[k] {
+					listQueued[k] = true
+					checks = append(checks, pl)
+				}
+			}
+			checks = append(checks, authz.SourcePathAccess{
+				Selection: authz.PathSelector{Path: raw},
+				Action:    authz.PathRead,
+			})
 		}
-		visible = append(visible, c)
-		checks = append(checks, authz.SourcePathAccess{
-			Selection: authz.PathSelector{Path: c.Path.Bytes()},
-			Action:    authz.PathRead,
-		})
 	}
 	if err := evaluateSourceAccessBatched(ctx, engine, identity, scope, policyVersion, checks); err != nil {
 		return nil, err
@@ -1340,12 +1398,20 @@ func PublishResolvedTreeMerge(ctx context.Context, identity authz.Identity, req 
 	if uint64(len(req.Resolutions)) > 4096 {
 		return zero, ErrFileBudget
 	}
-	resPaths := make([]model.Path, 0, len(req.Resolutions))
+	var resPathBytes uint64
 	for _, r := range req.Resolutions {
 		if r.Path.Validate() != nil {
 			return zero, ErrFileState
 		}
-		resPaths = append(resPaths, r.Path)
+		n := uint64(len(r.Path.Bytes()))
+		if n > (64<<20)-resPathBytes {
+			return zero, ErrFileBudget
+		}
+		resPathBytes += n
+	}
+	resPaths := make([]model.Path, len(req.Resolutions))
+	for i, r := range req.Resolutions {
+		resPaths[i] = r.Path
 	}
 	if err := authorizeMergeExecution(ctx, ports, identity, req.AuthScope, req.Scope.PolicyVersion, resPaths, resPaths); err != nil {
 		return zero, err
@@ -1408,12 +1474,13 @@ func PublishResolvedTreeMerge(ctx context.Context, identity authz.Identity, req 
 		if err := ctx.Err(); err != nil {
 			return zero, err
 		}
-		if entry.Left != entry.Base || entry.Right != entry.Base || entry.Left != entry.Right {
-			readPaths = append(readPaths, entry.Path)
-		}
 		baseline := entry.Left
 		if len(parents) == 0 {
 			baseline = AbsentFile()
+		}
+		if entry.Left != entry.Base || entry.Right != entry.Base || entry.Left != entry.Right ||
+			(len(parents) == 0 && !resolved[i].Version.IsAbsent()) {
+			readPaths = append(readPaths, entry.Path)
 		}
 		if resolved[i].Version != baseline {
 			deltaEntries = append(deltaEntries, resolved[i])
