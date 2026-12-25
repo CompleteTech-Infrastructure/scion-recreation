@@ -215,22 +215,26 @@ func TestEvaluatorLazyAndEagerTopologicalScheduling(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Lazy evaluation of (c2, SUMMARY): skips c0 TREE (cached), computes c1 TREE, c2 TREE, c1? No, SUMMARY depends only on c2 TREE + parent c1 SUMMARY + c0 SUMMARY!
+	// 1. Lazy evaluation of (c2, SUMMARY): skips c0 TREE (cached), evaluates minimal c2 TREE + causal SUMMARY chain,
+	// without touching unrelated c3 or c2/c1 sibling kinds.
 	targetLazy := metadata.DerivedIdentity{Repository: repo, Changeset: c2ID, Kind: "SUMMARY", Version: 1}
 	resLazy, usageLazy, err := eval.Evaluate(ctx, scope, targetLazy, ScheduleLazy)
 	if err != nil || resLazy.Identity != targetLazy || usageLazy.CacheHits == 0 {
 		t.Fatalf("lazy evaluate failed: res=%+v usage=%+v err=%v", resLazy, usageLazy, err)
 	}
-	// Verify c0 TREE was NOT recomputed and c3 was NOT touched at all under Lazy!
+	c3Base := metadata.DerivedIdentity{Repository: repo, Changeset: c3ID, Kind: "TREE", Version: 1}
 	c3Sum := metadata.DerivedIdentity{Repository: repo, Changeset: c3ID, Kind: "SUMMARY", Version: 1}
 	if _, err := meta.GetDerived(ctx, scope, c3Sum); err != metadata.ErrNotFound {
 		t.Fatalf("lazy evaluated unrelated branch c3: err=%v", err)
 	}
 
-	// 2. Eager batch evaluation of [c2, c3] reuses cached nodes and evaluates c3 cleanly.
-	batchRes, batchUsage, err := eval.Evaluate(ctx, scope, c3Sum, ScheduleEager)
-	if err != nil || batchRes.Identity != c3Sum || batchUsage.EvaluatedNodes != 2 {
-		t.Fatalf("eager evaluate failed: res=%+v usage=%+v err=%v", batchRes, batchUsage, err)
+	// 2. Eager evaluation of c3 TREE proactively evaluates sibling registered kind SUMMARY on c3 as well.
+	eagerRes, eagerUsage, err := eval.Evaluate(ctx, scope, c3Base, ScheduleEager)
+	if err != nil || eagerRes.Identity != c3Base || eagerUsage.EvaluatedNodes != 2 {
+		t.Fatalf("eager evaluate failed: res=%+v usage=%+v err=%v", eagerRes, eagerUsage, err)
+	}
+	if _, err := meta.GetDerived(ctx, scope, c3Sum); err != nil {
+		t.Fatalf("eager evaluate did not proactively materialize sibling kind SUMMARY on c3: err=%v", err)
 	}
 
 	// 3. Budget exhaustion aborts cleanly with ErrResourceExhausted.
@@ -329,7 +333,7 @@ func TestEvaluatorDeepHistoryAvoidsStackExhaustion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if usage.EvaluatedNodes != depth || usage.PeakQueueDepth != 1 {
+	if usage.EvaluatedNodes != depth || usage.PeakQueueDepth != depth {
 		t.Fatalf("unexpected deep usage: %+v", usage)
 	}
 	if wantID, err := metadata.NewDerivedValueID(oracleVal); err != nil || res.Value != wantID {
@@ -511,4 +515,253 @@ func TestEvaluatorCancellationCyclesAndErrorIsolation(t *testing.T) {
 	if _, _, err := evalCycle.Evaluate(nil, scope, target, ScheduleLazy); !errors.Is(err, metadata.ErrInvalidArgument) {
 		t.Fatalf("expected ErrInvalidArgument for nil ctx, got %v", err)
 	}
+}
+
+func TestEvaluatorLeaderCancelConcurrentPublishRaceAndValidation(t *testing.T) {
+	ctx := context.Background()
+	repo := [16]byte{44}
+	scope := metadata.Scope{Repository: repo, Principal: "alice", Session: "sess-r2", PolicyVersion: 0}
+
+	budget := WorkBudget{
+		Steps: 10000, MemoryBytes: 1 << 20, ReadBytes: 1 << 20, WriteBytes: 1 << 20,
+		Objects: 1000, QueueDepth: 16, Duration: 5 * time.Second,
+	}
+	key := Key{Kind: "TREE", Version: 1}
+	reg, err := NewRegistry([]Registration{{
+		Key:    key,
+		Output: OutputType{DerivedFormat: "TREE", Version: 1},
+		Input:  InputContract{Name: "tree", Version: 1},
+		Budget: budget,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c0ID, c0 := makeTestChangeset(t, repo, 10)
+	c1ID, c1 := makeTestChangeset(t, repo, 11, c0ID)
+
+	// 1. Typed-nil port / computer and nil Evaluator receiver fail closed with ErrInvalidArgument.
+	var typedNilMeta *fakeEvalMetadata
+	var typedNilLoader *fakeChangesetLoader
+	var typedNilComp ComputeFunc
+	if _, err := NewEvaluator(EvalConfig{Registry: reg, Computers: map[Key]Computer{key: ComputeFunc(func(context.Context, NodeInput) (ComputeOutput, error) { return ComputeOutput{}, nil })}, Workers: 2, Budget: budget}, EvalPorts{Metadata: typedNilMeta, Changesets: &fakeChangesetLoader{}}); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatalf("typed-nil Metadata accepted: %v", err)
+	}
+	if _, err := NewEvaluator(EvalConfig{Registry: reg, Computers: map[Key]Computer{key: ComputeFunc(func(context.Context, NodeInput) (ComputeOutput, error) { return ComputeOutput{}, nil })}, Workers: 2, Budget: budget}, EvalPorts{Metadata: newFakeEvalMetadata(), Changesets: typedNilLoader}); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatalf("typed-nil Changesets accepted: %v", err)
+	}
+	if _, err := NewEvaluator(EvalConfig{Registry: reg, Computers: map[Key]Computer{key: typedNilComp}, Workers: 2, Budget: budget}, EvalPorts{Metadata: newFakeEvalMetadata(), Changesets: &fakeChangesetLoader{}}); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatalf("typed-nil Computer accepted: %v", err)
+	}
+	var nilEval *Evaluator
+	target0 := metadata.DerivedIdentity{Repository: repo, Changeset: c0ID, Kind: "TREE", Version: 1}
+	if _, _, err := nilEval.Evaluate(ctx, scope, target0, ScheduleLazy); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatalf("nil Evaluate got %v", err)
+	}
+	if _, err := nilEval.PublishCandidate(ctx, scope, metadata.DerivedWrite{}); !errors.Is(err, metadata.ErrInvalidArgument) {
+		t.Fatalf("nil PublishCandidate got %v", err)
+	}
+
+	// 2. Mismatched Changeset returned by Changesets.GetPublishedChangeset fails with ErrCorruptData.
+	badLoader := &fakeChangesetLoader{commits: map[model.ChangesetID]model.Changeset{c0ID: c1}}
+	evalBadCS, err := NewEvaluator(EvalConfig{
+		Registry: reg,
+		Computers: map[Key]Computer{key: ComputeFunc(func(context.Context, NodeInput) (ComputeOutput, error) {
+			return ComputeOutput{Value: derivedValueFromHash([]byte("x")), Steps: 1}, nil
+		})},
+		Workers: 2,
+		Budget:  budget,
+	}, EvalPorts{Metadata: newFakeEvalMetadata(), Changesets: badLoader})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := evalBadCS.Evaluate(ctx, scope, target0, ScheduleLazy); !errors.Is(err, metadata.ErrCorruptData) {
+		t.Fatalf("mismatched changeset hash got %v, want ErrCorruptData", err)
+	}
+
+	// 3. Leader cancellation during single-flight computation does NOT poison healthy concurrent waiter.
+	entered := make(chan struct{})
+	var enteredOnce sync.Once
+	release := make(chan struct{})
+	loader := &fakeChangesetLoader{commits: map[model.ChangesetID]model.Changeset{c0ID: c0, c1ID: c1}}
+	metaFlight := newFakeEvalMetadata()
+	evalFlight, err := NewEvaluator(EvalConfig{
+		Registry: reg,
+		Computers: map[Key]Computer{
+			key: ComputeFunc(func(compCtx context.Context, in NodeInput) (ComputeOutput, error) {
+				enteredOnce.Do(func() { close(entered) })
+				select {
+				case <-release:
+				case <-compCtx.Done():
+					return ComputeOutput{}, compCtx.Err()
+				}
+				// Mutating input slices inside Computer must NOT corrupt parents.
+				if len(in.CausalResults) > 0 {
+					in.CausalResults[0] = metadata.DerivedResult{}
+				}
+				return ComputeOutput{Value: derivedValueFromHash(in.Changeset.Snapshot().Message), Steps: 1}, nil
+			}),
+		},
+		Workers: 4,
+		Budget:  budget,
+	}, EvalPorts{Metadata: metaFlight, Changesets: loader})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leaderCtx, leaderCancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	var leaderErr, waiterErr error
+	var waiterRes metadata.DerivedResult
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _, leaderErr = evalFlight.Evaluate(leaderCtx, scope, target0, ScheduleLazy)
+	}()
+	<-entered
+	go func() {
+		defer wg.Done()
+		waiterRes, _, waiterErr = evalFlight.Evaluate(ctx, scope, target0, ScheduleLazy)
+	}()
+	// Wait briefly so waiter joins inflight, then cancel leader before releasing compute.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		evalFlight.mu.Lock()
+		fl := evalFlight.inflight[target0]
+		wCount := 0
+		if fl != nil {
+			wCount = fl.waiters
+		}
+		evalFlight.mu.Unlock()
+		if wCount >= 2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	leaderCancel()
+	close(release)
+	wg.Wait()
+	if !errors.Is(leaderErr, context.Canceled) {
+		t.Fatalf("expected canceled leader error, got %v", leaderErr)
+	}
+	if waiterErr != nil || waiterRes.Identity != target0 {
+		t.Fatalf("healthy concurrent waiter poisoned by leader cancel: res=%+v err=%v", waiterRes, waiterErr)
+	}
+
+	// 4. Concurrent PublishCandidate fencing prevents divergent writes (both Value mismatch and
+	// same-Value + differing-Parents) from reaching PutDerived simultaneously.
+	valA := derivedValueFromHash([]byte("val-A"))
+	valB := derivedValueFromHash([]byte("val-B"))
+	parentA := metadata.DerivedResult{Identity: target0, Value: valA}
+	parentB := metadata.DerivedResult{Identity: target0, Value: valB}
+	target1 := metadata.DerivedIdentity{Repository: repo, Changeset: c1ID, Kind: "TREE", Version: 1}
+
+	for _, tc := range []struct {
+		name   string
+		write1 metadata.DerivedWrite
+		write2 metadata.DerivedWrite
+	}{
+		{
+			name:   "divergent_value",
+			write1: metadata.DerivedWrite{Result: metadata.DerivedResult{Identity: target1, Value: valA}, Parents: []metadata.DerivedResult{parentA}},
+			write2: metadata.DerivedWrite{Result: metadata.DerivedResult{Identity: target1, Value: valB}, Parents: []metadata.DerivedResult{parentA}},
+		},
+		{
+			name:   "same_value_divergent_parents",
+			write1: metadata.DerivedWrite{Result: metadata.DerivedResult{Identity: target1, Value: valA}, Parents: []metadata.DerivedResult{parentA}},
+			write2: metadata.DerivedWrite{Result: metadata.DerivedResult{Identity: target1, Value: valA}, Parents: []metadata.DerivedResult{parentB}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metaRace := newFakeEvalMetadata()
+			metaRace.permissive = true
+			putEntered := make(chan struct{})
+			var putOnce sync.Once
+			putRelease := make(chan struct{})
+			var putCalls atomic.Int64
+			metaWrapper := &blockingPutMetadata{
+				inner: metaRace,
+				onPut: func() {
+					putCalls.Add(1)
+					putOnce.Do(func() { close(putEntered) })
+					<-putRelease
+				},
+			}
+			evalRace, err := NewEvaluator(EvalConfig{
+				Registry: reg,
+				Computers: map[Key]Computer{key: ComputeFunc(func(context.Context, NodeInput) (ComputeOutput, error) {
+					return ComputeOutput{Value: valA, Steps: 1}, nil
+				})},
+				Workers: 2,
+				Budget:  budget,
+			}, EvalPorts{Metadata: metaWrapper, Changesets: loader})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var err1, err2 error
+			var rwg sync.WaitGroup
+			rwg.Add(2)
+			go func() {
+				defer rwg.Done()
+				_, err1 = evalRace.PublishCandidate(ctx, scope, tc.write1)
+			}()
+			<-putEntered
+			go func() {
+				defer rwg.Done()
+				_, err2 = evalRace.PublishCandidate(ctx, scope, tc.write2)
+			}()
+			// Wait until goroutine 2 observes activePublish and fails/quarantines BEFORE releasing put1.
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				if err := evalRace.checkQuarantined(target1); err != nil {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			close(putRelease)
+			rwg.Wait()
+			if putCalls.Load() != 1 {
+				t.Fatalf("%s: conflicting concurrent write reached PutDerived (%d calls, want 1)", tc.name, putCalls.Load())
+			}
+			if !errors.Is(err1, metadata.ErrCorruptData) && !errors.Is(err2, metadata.ErrCorruptData) {
+				t.Fatalf("%s: expected ErrCorruptData on conflicting write, got err1=%v err2=%v", tc.name, err1, err2)
+			}
+		})
+	}
+}
+
+type blockingPutMetadata struct {
+	inner *fakeEvalMetadata
+	onPut func()
+}
+
+func (b *blockingPutMetadata) Publish(ctx context.Context, s metadata.Scope, r metadata.PublishRequest) (metadata.Publication, error) {
+	return b.inner.Publish(ctx, s, r)
+}
+func (b *blockingPutMetadata) GetPublication(ctx context.Context, s metadata.Scope, id model.ChangesetID) (metadata.Publication, error) {
+	return b.inner.GetPublication(ctx, s, id)
+}
+func (b *blockingPutMetadata) GetPublicationStatus(ctx context.Context, s metadata.Scope, k string) (metadata.PublicationStatus, error) {
+	return b.inner.GetPublicationStatus(ctx, s, k)
+}
+func (b *blockingPutMetadata) CASRef(ctx context.Context, s metadata.Scope, r metadata.RefCAS) (metadata.RefValue, error) {
+	return b.inner.CASRef(ctx, s, r)
+}
+func (b *blockingPutMetadata) GetRef(ctx context.Context, s metadata.Scope, n string) (metadata.RefValue, error) {
+	return b.inner.GetRef(ctx, s, n)
+}
+func (b *blockingPutMetadata) ListOutbox(ctx context.Context, s metadata.Scope, q metadata.OutboxQuery) (metadata.OutboxPage, error) {
+	return b.inner.ListOutbox(ctx, s, q)
+}
+func (b *blockingPutMetadata) AckOutbox(ctx context.Context, s metadata.Scope, e metadata.EventID) error {
+	return b.inner.AckOutbox(ctx, s, e)
+}
+func (b *blockingPutMetadata) GetDerived(ctx context.Context, s metadata.Scope, id metadata.DerivedIdentity) (metadata.DerivedResult, error) {
+	return b.inner.GetDerived(ctx, s, id)
+}
+func (b *blockingPutMetadata) PutDerived(ctx context.Context, s metadata.Scope, w metadata.DerivedWrite) (metadata.DerivedResult, error) {
+	if b.onPut != nil {
+		b.onPut()
+	}
+	return b.inner.PutDerived(ctx, s, w)
 }

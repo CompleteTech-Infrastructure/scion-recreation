@@ -3,6 +3,7 @@ package derived
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sort"
 	"sync"
 
@@ -14,6 +15,7 @@ const (
 	MaxEvaluatorWorkers    = 64
 	MaxEvaluatorNodes      = 100000
 	MaxEvaluatorQueueDepth = 100000
+	DefaultMaxTrackedIDs   = 100000
 )
 
 // ScheduleMode selects lazy demand-driven vs eager frontier evaluation.
@@ -104,11 +106,12 @@ func (f ComputeFunc) Compute(ctx context.Context, in NodeInput) (ComputeOutput, 
 
 // EvalConfig configures bounded eager/lazy evaluation.
 type EvalConfig struct {
-	Registry  *Registry
-	Computers map[Key]Computer
-	Workers   int
-	Budget    WorkBudget
-	MaxNodes  uint64
+	Registry      *Registry
+	Computers     map[Key]Computer
+	Workers       int
+	Budget        WorkBudget
+	MaxNodes      uint64
+	MaxTrackedIDs uint64
 }
 
 // EvalPorts supplies authoritative metadata, changeset, and causal dependency ports.
@@ -141,26 +144,50 @@ type nodeRecord struct {
 	write metadata.DerivedWrite
 }
 
+type activePublish struct {
+	done  chan struct{}
+	write metadata.DerivedWrite
+}
+
 // Evaluator runs bounded topological eager or lazy derived evaluation without
 // recursion, preventing inconsistent duplicate-worker outputs via fenced tracking.
 type Evaluator struct {
-	reg       *Registry
-	computers map[Key]Computer
-	workers   int
-	budget    WorkBudget
-	maxNodes  uint64
-	ports     EvalPorts
+	reg           *Registry
+	computers     map[Key]Computer
+	workers       int
+	budget        WorkBudget
+	maxNodes      uint64
+	maxTrackedIDs uint64
+	ports         EvalPorts
 
-	mu          sync.Mutex
-	quarantined map[metadata.DerivedIdentity]error
-	committed   map[metadata.DerivedIdentity]nodeRecord
-	inflight    map[metadata.DerivedIdentity]*inflightEval
+	mu            sync.Mutex
+	quarantined   map[metadata.DerivedIdentity]error
+	committed     map[metadata.DerivedIdentity]nodeRecord
+	committedRing []metadata.DerivedIdentity
+	publishing    map[metadata.DerivedIdentity]*activePublish
+	inflight      map[metadata.DerivedIdentity]*inflightEval
 }
 
 type inflightEval struct {
-	done chan struct{}
-	res  metadata.DerivedResult
-	err  error
+	done       chan struct{}
+	cancel     context.CancelFunc
+	waiters    int
+	leaderDone bool
+	abandoned  bool
+	res        metadata.DerivedResult
+	err        error
+}
+
+func isNilInterfaceValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // NewEvaluator validates configuration and ports and returns one reusable Evaluator.
@@ -168,7 +195,7 @@ func NewEvaluator(cfg EvalConfig, ports EvalPorts) (*Evaluator, error) {
 	if cfg.Registry == nil || len(cfg.Computers) == 0 ||
 		cfg.Workers < 1 || cfg.Workers > MaxEvaluatorWorkers ||
 		!cfg.Budget.valid() || cfg.Budget.QueueDepth > MaxEvaluatorQueueDepth ||
-		ports.Metadata == nil || ports.Changesets == nil {
+		isNilInterfaceValue(ports.Metadata) || isNilInterfaceValue(ports.Changesets) {
 		return nil, metadata.ErrInvalidArgument
 	}
 	maxNodes := cfg.MaxNodes
@@ -178,9 +205,16 @@ func NewEvaluator(cfg EvalConfig, ports EvalPorts) (*Evaluator, error) {
 	if maxNodes == 0 || maxNodes > MaxEvaluatorNodes || maxNodes > cfg.Budget.Objects {
 		return nil, metadata.ErrInvalidArgument
 	}
+	maxTracked := cfg.MaxTrackedIDs
+	if maxTracked == 0 {
+		maxTracked = DefaultMaxTrackedIDs
+	}
+	if maxTracked > MaxEvaluatorNodes {
+		return nil, metadata.ErrInvalidArgument
+	}
 	computers := make(map[Key]Computer, len(cfg.Computers))
 	for k, c := range cfg.Computers {
-		if c == nil {
+		if isNilInterfaceValue(c) {
 			return nil, metadata.ErrInvalidArgument
 		}
 		if _, err := cfg.Registry.Lookup(k); err != nil {
@@ -192,20 +226,25 @@ func NewEvaluator(cfg EvalConfig, ports EvalPorts) (*Evaluator, error) {
 		ports.CausalInputs = ParentZeroCausalInputs
 	}
 	return &Evaluator{
-		reg:         cfg.Registry,
-		computers:   computers,
-		workers:     cfg.Workers,
-		budget:      cfg.Budget,
-		maxNodes:    maxNodes,
-		ports:       ports,
-		quarantined: make(map[metadata.DerivedIdentity]error),
-		committed:   make(map[metadata.DerivedIdentity]nodeRecord),
-		inflight:    make(map[metadata.DerivedIdentity]*inflightEval),
+		reg:           cfg.Registry,
+		computers:     computers,
+		workers:       cfg.Workers,
+		budget:        cfg.Budget,
+		maxNodes:      maxNodes,
+		maxTrackedIDs: maxTracked,
+		ports:         ports,
+		quarantined:   make(map[metadata.DerivedIdentity]error),
+		committed:     make(map[metadata.DerivedIdentity]nodeRecord),
+		publishing:    make(map[metadata.DerivedIdentity]*activePublish),
+		inflight:      make(map[metadata.DerivedIdentity]*inflightEval),
 	}, nil
 }
 
 // Evaluate computes one target node under mode (ScheduleLazy or ScheduleEager).
 func (e *Evaluator) Evaluate(ctx context.Context, scope metadata.Scope, target metadata.DerivedIdentity, mode ScheduleMode) (metadata.DerivedResult, EvalUsage, error) {
+	if e == nil {
+		return metadata.DerivedResult{}, EvalUsage{}, metadata.ErrInvalidArgument
+	}
 	out, err := e.EvaluateBatch(ctx, scope, []metadata.DerivedIdentity{target}, mode)
 	if err != nil {
 		return metadata.DerivedResult{}, out.Usage, err
@@ -298,9 +337,14 @@ func (m *meterState) snapshot() EvalUsage {
 // EvaluateBatch iteratively expands missing prerequisites for targets using an
 // explicit heap stack (never recursion), schedules ready nodes through a bounded
 // topological queue, and atomically enforces single-output consistency across workers.
+//
+// ScheduleLazy demands only the minimal uncached ancestor closure for targets using
+// demand-ordered evaluation. ScheduleEager proactively expands registered sibling
+// derived kinds on every uncached changeset in scope up to budget/node limits and
+// executes ready work eagerly across the bounded worker pool.
 func (e *Evaluator) EvaluateBatch(ctx context.Context, scope metadata.Scope, targets []metadata.DerivedIdentity, mode ScheduleMode) (EvalResult, error) {
 	var zero EvalResult
-	if ctx == nil || !mode.valid() || len(targets) == 0 || uint64(len(targets)) > e.maxNodes ||
+	if e == nil || ctx == nil || !mode.valid() || len(targets) == 0 || uint64(len(targets)) > e.maxNodes ||
 		scope.Principal == "" || scope.Session == "" {
 		return zero, metadata.ErrInvalidArgument
 	}
@@ -375,12 +419,52 @@ func (e *Evaluator) expandIterative(
 	}
 
 	visitState := make(map[metadata.DerivedIdentity]uint8)
+	onStack := make(map[metadata.DerivedIdentity]bool, len(targets))
 	stack := make([]stackFrame, 0, len(targets))
+	var pendingEager []metadata.DerivedIdentity
 	for i := len(targets) - 1; i >= 0; i-- {
-		stack = append(stack, stackFrame{id: targets[i]})
+		t := targets[i]
+		if !onStack[t] {
+			if err := meter.recordQueueDepth(uint64(len(stack) + 1)); err != nil {
+				return err
+			}
+			onStack[t] = true
+			stack = append(stack, stackFrame{id: t})
+		}
 	}
 
-	for len(stack) > 0 {
+	var eagerKeys []Key
+	if mode == ScheduleEager {
+		eagerKeys = make([]Key, 0, len(e.computers))
+		for k := range e.computers {
+			eagerKeys = append(eagerKeys, k)
+		}
+		sort.Slice(eagerKeys, func(i, j int) bool {
+			if eagerKeys[i].Kind != eagerKeys[j].Kind {
+				return eagerKeys[i].Kind < eagerKeys[j].Kind
+			}
+			return eagerKeys[i].Version < eagerKeys[j].Version
+		})
+	}
+
+	for len(stack) > 0 || len(pendingEager) > 0 {
+		if len(stack) == 0 && len(pendingEager) > 0 {
+			for len(pendingEager) > 0 {
+				next := pendingEager[0]
+				pendingEager = pendingEager[1:]
+				if visitState[next] == 0 && !onStack[next] && uint64(len(nodes)) < e.maxNodes {
+					if err := meter.recordQueueDepth(1); err != nil {
+						return err
+					}
+					onStack[next] = true
+					stack = append(stack, stackFrame{id: next})
+					break
+				}
+			}
+			if len(stack) == 0 {
+				continue
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -389,6 +473,7 @@ func (e *Evaluator) expandIterative(
 
 		if top.entered {
 			visitState[id] = 2
+			delete(onStack, id)
 			stack = stack[:len(stack)-1]
 			continue
 		}
@@ -397,6 +482,7 @@ func (e *Evaluator) expandIterative(
 		case 1:
 			return ErrDependencyCycle
 		case 2:
+			delete(onStack, id)
 			stack = stack[:len(stack)-1]
 			continue
 		}
@@ -422,13 +508,14 @@ func (e *Evaluator) expandIterative(
 				e.quarantine(id, metadata.ErrCorruptData)
 				return metadata.ErrCorruptData
 			}
-			// Lazy skips cached subtrees; Eager stops on already-published nodes too
-			// unless uncached, reusing validated cached outputs consistently.
+			if err := e.checkCommittedConsistency(id, existing); err != nil {
+				return err
+			}
 			cached[id] = existing
 			meter.incCacheHit()
 			visitState[id] = 2
+			delete(onStack, id)
 			stack = stack[:len(stack)-1]
-			_ = mode
 			continue
 		}
 		if !errors.Is(err, metadata.ErrNotFound) {
@@ -441,15 +528,22 @@ func (e *Evaluator) expandIterative(
 		if uint64(len(nodes)) >= e.maxNodes {
 			return metadata.ErrResourceExhausted
 		}
-		if uint64(len(stack)) > e.maxNodes {
-			return metadata.ErrResourceExhausted
-		}
 
 		cs, err := e.ports.Changesets.GetPublishedChangeset(ctx, scope, id.Changeset)
 		if err != nil {
 			return err
 		}
 		if cs.Validate() != nil || cs.Snapshot().RepoID != scope.Repository {
+			return metadata.ErrCorruptData
+		}
+		csHash, hashErr := model.HashChangeset(ctx, cs)
+		if hashErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return metadata.ErrCorruptData
+		}
+		if csHash != id.Changeset {
 			return metadata.ErrCorruptData
 		}
 
@@ -495,7 +589,35 @@ func (e *Evaluator) expandIterative(
 			case 1:
 				return ErrDependencyCycle
 			case 0:
-				stack = append(stack, stackFrame{id: prereq})
+				if !onStack[prereq] {
+					if uint64(len(stack)) >= e.maxNodes {
+						return metadata.ErrResourceExhausted
+					}
+					if err := meter.recordQueueDepth(uint64(len(stack) + 1)); err != nil {
+						return err
+					}
+					onStack[prereq] = true
+					stack = append(stack, stackFrame{id: prereq})
+				}
+			}
+		}
+
+		if mode == ScheduleEager {
+			// Proactively enqueue all registered sibling derived kinds for this
+			// uncached changeset in pendingEager so they expand AFTER `id`'s DFS finishes.
+			for _, sk := range eagerKeys {
+				if sk == reg.Key {
+					continue
+				}
+				sib := metadata.DerivedIdentity{
+					Repository: scope.Repository,
+					Changeset:  id.Changeset,
+					Kind:       sk.Kind,
+					Version:    sk.Version,
+				}
+				if sib != id && visitState[sib] == 0 && !onStack[sib] && uint64(len(nodes)+len(pendingEager)) < e.maxNodes {
+					pendingEager = append(pendingEager, sib)
+				}
 			}
 		}
 	}
@@ -651,33 +773,82 @@ func (e *Evaluator) evaluateOneNode(
 	meter *meterState,
 ) (metadata.DerivedResult, error) {
 	// Single-flight deduplication across concurrent Evaluator workers/callers
-	// for the exact same DerivedIdentity, while catching any inconsistent writer.
-	e.mu.Lock()
-	if qErr, q := e.quarantined[n.id]; q {
+	// for the exact same DerivedIdentity. Execution uses a detached bounded
+	// context canceled only once every attached waiter has departed, so one
+	// caller canceling never poisons healthy concurrent waiters.
+	for {
+		if err := ctx.Err(); err != nil {
+			return metadata.DerivedResult{}, err
+		}
+		e.mu.Lock()
+		if qErr, q := e.quarantined[n.id]; q {
+			e.mu.Unlock()
+			return metadata.DerivedResult{}, qErr
+		}
+		if flight, ok := e.inflight[n.id]; ok && !flight.abandoned {
+			flight.waiters++
+			e.mu.Unlock()
+			meter.incDedup()
+			res, err := e.awaitFlight(ctx, flight)
+			if err != nil && !flight.leaderDone && ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				continue
+			}
+			if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				continue
+			}
+			return res, err
+		}
+
+		execCtx, execCancel := context.WithTimeout(context.Background(), e.budget.Duration)
+		flight := &inflightEval{
+			done:    make(chan struct{}),
+			cancel:  execCancel,
+			waiters: 1,
+		}
+		e.inflight[n.id] = flight
 		e.mu.Unlock()
-		return metadata.DerivedResult{}, qErr
+
+		go func() {
+			res, err := e.computeAndPublish(execCtx, scope, n, depRes, causalRes, meter)
+			execCancel()
+			e.mu.Lock()
+			flight.leaderDone = true
+			flight.res = res
+			flight.err = err
+			if e.inflight[n.id] == flight {
+				delete(e.inflight, n.id)
+			}
+			close(flight.done)
+			e.mu.Unlock()
+		}()
+
+		res, err := e.awaitFlight(ctx, flight)
+		if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			continue
+		}
+		return res, err
 	}
-	if flight, ok := e.inflight[n.id]; ok {
-		e.mu.Unlock()
-		meter.incDedup()
-		select {
-		case <-flight.done:
-			return flight.res, flight.err
-		case <-ctx.Done():
-			return metadata.DerivedResult{}, ctx.Err()
+}
+
+func (e *Evaluator) awaitFlight(ctx context.Context, flight *inflightEval) (metadata.DerivedResult, error) {
+	var res metadata.DerivedResult
+	var err error
+	select {
+	case <-flight.done:
+		res = flight.res
+		err = flight.err
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+
+	e.mu.Lock()
+	flight.waiters--
+	if flight.waiters == 0 && !flight.leaderDone {
+		flight.abandoned = true
+		if flight.cancel != nil {
+			flight.cancel()
 		}
 	}
-	flight := &inflightEval{done: make(chan struct{})}
-	e.inflight[n.id] = flight
-	e.mu.Unlock()
-
-	res, err := e.computeAndPublish(ctx, scope, n, depRes, causalRes, meter)
-
-	e.mu.Lock()
-	delete(e.inflight, n.id)
-	flight.res = res
-	flight.err = err
-	close(flight.done)
 	e.mu.Unlock()
 	return res, err
 }
@@ -703,8 +874,8 @@ func (e *Evaluator) computeAndPublish(
 		Identity:      n.id,
 		Registration:  clone(n.reg),
 		Changeset:     n.cs,
-		DepResults:    depRes,
-		CausalResults: causalRes,
+		DepResults:    append([]metadata.DerivedResult(nil), depRes...),
+		CausalResults: append([]metadata.DerivedResult(nil), causalRes...),
 	})
 	if err != nil {
 		return metadata.DerivedResult{}, err
@@ -729,51 +900,127 @@ func (e *Evaluator) computeAndPublish(
 	return e.publishVerified(ctx, scope, write)
 }
 
+func cloneDerivedWrite(w metadata.DerivedWrite) metadata.DerivedWrite {
+	w.Parents = append([]metadata.DerivedResult(nil), w.Parents...)
+	return w
+}
+
+func (e *Evaluator) checkCommittedConsistency(id metadata.DerivedIdentity, res metadata.DerivedResult) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if qErr, q := e.quarantined[id]; q {
+		return qErr
+	}
+	if prev, ok := e.committed[id]; ok {
+		if err := metadata.CompareDerived(prev.write.Result, res); err != nil {
+			e.quarantined[id] = metadata.ErrCorruptData
+			return metadata.ErrCorruptData
+		}
+	}
+	return nil
+}
+
+func (e *Evaluator) recordCommittedLocked(id metadata.DerivedIdentity, write metadata.DerivedWrite) {
+	if _, exists := e.committed[id]; exists {
+		return
+	}
+	for uint64(len(e.committed)) >= e.maxTrackedIDs && len(e.committedRing) > 0 {
+		evict := e.committedRing[0]
+		e.committedRing = e.committedRing[1:]
+		delete(e.committed, evict)
+	}
+	e.committed[id] = nodeRecord{write: write}
+	e.committedRing = append(e.committedRing, id)
+}
+
 func (e *Evaluator) publishVerified(ctx context.Context, scope metadata.Scope, write metadata.DerivedWrite) (metadata.DerivedResult, error) {
 	if err := write.Validate(); err != nil {
 		return metadata.DerivedResult{}, err
 	}
-	id := write.Result.Identity
-	e.mu.Lock()
-	if qErr, q := e.quarantined[id]; q {
-		e.mu.Unlock()
-		return metadata.DerivedResult{}, qErr
-	}
-	if prev, ok := e.committed[id]; ok {
-		if err := metadata.CompareDerivedWrite(prev.write, write); err != nil {
-			e.quarantined[id] = metadata.ErrCorruptData
-			e.mu.Unlock()
-			return metadata.DerivedResult{}, metadata.ErrCorruptData
-		}
-	}
-	e.mu.Unlock()
+	ownedWrite := cloneDerivedWrite(write)
+	id := ownedWrite.Result.Identity
 
-	published, err := e.ports.Metadata.PutDerived(ctx, scope, write)
+	var pub *activePublish
+	for {
+		if err := ctx.Err(); err != nil {
+			return metadata.DerivedResult{}, err
+		}
+		e.mu.Lock()
+		if qErr, q := e.quarantined[id]; q {
+			e.mu.Unlock()
+			return metadata.DerivedResult{}, qErr
+		}
+		if prev, ok := e.committed[id]; ok {
+			if err := metadata.CompareDerivedWrite(prev.write, ownedWrite); err != nil {
+				e.quarantined[id] = metadata.ErrCorruptData
+				e.mu.Unlock()
+				return metadata.DerivedResult{}, metadata.ErrCorruptData
+			}
+		}
+		if inProg, ok := e.publishing[id]; ok {
+			// Compare against the concurrent in-flight write immediately BEFORE PutDerived
+			// so divergent duplicate workers quarantine and fail before touching Metadata.
+			if err := metadata.CompareDerivedWrite(inProg.write, ownedWrite); err != nil {
+				e.quarantined[id] = metadata.ErrCorruptData
+				e.mu.Unlock()
+				return metadata.DerivedResult{}, metadata.ErrCorruptData
+			}
+			e.mu.Unlock()
+			select {
+			case <-inProg.done:
+				continue
+			case <-ctx.Done():
+				return metadata.DerivedResult{}, ctx.Err()
+			}
+		}
+		pub = &activePublish{
+			done:  make(chan struct{}),
+			write: ownedWrite,
+		}
+		e.publishing[id] = pub
+		e.mu.Unlock()
+		break
+	}
+
+	defer func() {
+		e.mu.Lock()
+		if e.publishing[id] == pub {
+			delete(e.publishing, id)
+		}
+		close(pub.done)
+		e.mu.Unlock()
+	}()
+
+	published, err := e.ports.Metadata.PutDerived(ctx, scope, ownedWrite)
 	if err != nil {
 		if errors.Is(err, metadata.ErrCorruptData) {
 			e.quarantine(id, metadata.ErrCorruptData)
 		}
 		return metadata.DerivedResult{}, err
 	}
-	if err := metadata.CompareDerived(published, write.Result); err != nil {
+	if err := metadata.CompareDerived(published, ownedWrite.Result); err != nil {
 		e.quarantine(id, metadata.ErrCorruptData)
 		return metadata.DerivedResult{}, metadata.ErrCorruptData
 	}
-	if err := ctx.Err(); err != nil {
-		return metadata.DerivedResult{}, err
-	}
 
 	e.mu.Lock()
+	if qErr, q := e.quarantined[id]; q {
+		e.mu.Unlock()
+		return metadata.DerivedResult{}, qErr
+	}
 	if prev, ok := e.committed[id]; ok {
-		if err := metadata.CompareDerivedWrite(prev.write, write); err != nil {
+		if err := metadata.CompareDerivedWrite(prev.write, ownedWrite); err != nil {
 			e.quarantined[id] = metadata.ErrCorruptData
 			e.mu.Unlock()
 			return metadata.DerivedResult{}, metadata.ErrCorruptData
 		}
 	} else {
-		e.committed[id] = nodeRecord{write: write}
+		e.recordCommittedLocked(id, ownedWrite)
 	}
 	e.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return metadata.DerivedResult{}, err
+	}
 	return published, nil
 }
 
@@ -781,7 +1028,7 @@ func (e *Evaluator) publishVerified(ctx context.Context, scope metadata.Scope, w
 // evaluator's fenced consistency/quarantine gate (useful for racing duplicate
 // workers bypassing queue deduplication).
 func (e *Evaluator) PublishCandidate(ctx context.Context, scope metadata.Scope, write metadata.DerivedWrite) (metadata.DerivedResult, error) {
-	if ctx == nil || write.Validate() != nil || write.Result.Identity.Repository != scope.Repository {
+	if e == nil || ctx == nil || write.Validate() != nil || write.Result.Identity.Repository != scope.Repository {
 		return metadata.DerivedResult{}, metadata.ErrInvalidArgument
 	}
 	if err := ctx.Err(); err != nil {
@@ -792,7 +1039,15 @@ func (e *Evaluator) PublishCandidate(ctx context.Context, scope metadata.Scope, 
 
 func (e *Evaluator) quarantine(id metadata.DerivedIdentity, err error) {
 	e.mu.Lock()
-	e.quarantined[id] = err
+	if _, exists := e.quarantined[id]; !exists {
+		for uint64(len(e.quarantined)) >= e.maxTrackedIDs {
+			for k := range e.quarantined {
+				delete(e.quarantined, k)
+				break
+			}
+		}
+		e.quarantined[id] = err
+	}
 	e.mu.Unlock()
 }
 
