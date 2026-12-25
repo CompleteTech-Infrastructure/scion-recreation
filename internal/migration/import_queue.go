@@ -171,11 +171,14 @@ func BytesBlobSource(data []byte) *BlobStreamSource {
 }
 
 // ImportFileSpec describes one file operation in an imported commit.
-// Non-delete operations reference a streaming BlobStreamSource uploaded before commit publication.
+// Non-delete operations specify either a streaming BlobStreamSource (uploaded
+// before commit publication) or a pre-uploaded canonical BlobID (streamed directly
+// while parsing a fast-export stream without retaining blob payloads in RAM).
 type ImportFileSpec struct {
-	Path model.Path
-	Tag  model.OperationTag
-	Blob *BlobStreamSource
+	Path   model.Path
+	Tag    model.OperationTag
+	Blob   *BlobStreamSource
+	BlobID *model.BlobID
 }
 
 // ImportCommitTask describes one source commit entering the parent-causal scheduler.
@@ -203,6 +206,7 @@ type AcknowledgedCommit struct {
 	PublicationID metadata.PublicationID
 	EventID       metadata.EventID
 	ParentIDs     []model.ChangesetID
+	TaskDigest    [32]byte
 }
 
 // ImportAckJournal durably persists verified post-publish acknowledgments across crashes.
@@ -550,6 +554,7 @@ type ImportScheduler struct {
 	pendingCnt int
 	inflight   int
 	peakActive int
+	draining   bool
 	firstErr   error
 	closed     bool
 }
@@ -613,17 +618,23 @@ func (s *ImportScheduler) EnqueueCommit(ctx context.Context, task ImportCommitTa
 	if s.closed {
 		return ErrImportInvalid
 	}
+	if s.firstErr != nil {
+		return s.firstErr
+	}
 
 	key := sourceKey(cloned.Scope.Repository, cloned.Source)
+	taskDigest := computeTaskDigest(cloned)
 	if existing, exists := s.nodes[key]; exists {
 		if existing.state == nodeAcknowledged &&
 			existing.ack.Source.System == cloned.Source.System &&
-			len(existing.ack.ParentIDs) == len(cloned.Parents) {
+			len(existing.ack.ParentIDs) == len(cloned.Parents) &&
+			existing.ack.TaskDigest == taskDigest &&
+			s.acknowledgedParentsMatchLocked(cloned.Scope.Repository, cloned.Parents, existing.ack.ParentIDs) {
 			return nil
 		}
 		return ErrImportConflict
 	}
-	if len(s.nodes) >= s.limits.MaxQueuedCommits {
+	if s.pendingCnt >= s.limits.MaxQueuedCommits {
 		return ErrImportLimit
 	}
 
@@ -660,7 +671,8 @@ func (s *ImportScheduler) EnqueueCommit(ctx context.Context, task ImportCommitTa
 		return ErrImportCycle
 	}
 
-	// Wire parents -> node and node -> waiting children.
+	// Wire parents -> node and node -> waiting children with full rollback on limit errors.
+	var addedParents []*importNode
 	for _, pk := range parentKeys {
 		pNode, exists := s.nodes[pk]
 		if exists && pNode.state == nodeAcknowledged {
@@ -670,19 +682,20 @@ func (s *ImportScheduler) EnqueueCommit(ctx context.Context, task ImportCommitTa
 			node.unresolved[pk] = struct{}{}
 			if exists {
 				if len(pNode.dependents) >= s.limits.MaxPendingChildren {
+					for _, ap := range addedParents {
+						removeDependent(ap, node)
+					}
 					return ErrImportLimit
 				}
 				pNode.dependents = append(pNode.dependents, node)
+				addedParents = append(addedParents, pNode)
 			}
 		}
 	}
 	for _, dep := range newDependents {
 		if len(node.dependents) >= s.limits.MaxPendingChildren {
-			// Clean up any partial pNode.dependents added above before returning error.
-			for _, pk := range parentKeys {
-				if pNode, exists := s.nodes[pk]; exists {
-					removeDependent(pNode, node)
-				}
+			for _, ap := range addedParents {
+				removeDependent(ap, node)
 			}
 			return ErrImportLimit
 		}
@@ -715,7 +728,40 @@ func (s *ImportScheduler) Drain(ctx context.Context) error {
 		s.mu.Unlock()
 		return ErrImportInvalid
 	}
+	if s.draining {
+		s.mu.Unlock()
+		return ErrImportConflict
+	}
+	if s.firstErr != nil {
+		err := s.firstErr
+		s.mu.Unlock()
+		return err
+	}
+	var authScopes []metadata.Scope
+	seenScopes := make(map[string]struct{})
+	for _, n := range s.nodes {
+		if n.state == nodeAcknowledged {
+			continue
+		}
+		sk := fmt.Sprintf("%x:%s:%s:%d", n.task.Scope.Repository, n.task.Scope.Principal, n.task.Scope.Session, n.task.Scope.PolicyVersion)
+		if _, seen := seenScopes[sk]; !seen {
+			seenScopes[sk] = struct{}{}
+			authScopes = append(authScopes, n.task.Scope)
+		}
+	}
+	s.draining = true
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.draining = false
+		s.mu.Unlock()
+	}()
+
+	for _, sc := range authScopes {
+		if err := s.authorize(ctx, sc, ImportOpDrain); err != nil {
+			return err
+		}
+	}
 
 	workCh := make(chan *importNode)
 	var wg sync.WaitGroup
@@ -940,7 +986,7 @@ func (s *ImportScheduler) executeCommit(ctx context.Context, node *importNode) (
 		return AcknowledgedCommit{}, err
 	}
 	ops := make([]model.Operation, 0, len(task.Files))
-	uploaded := make(map[model.BlobID]struct{}, len(task.Files))
+	uploadedBlobs := make(map[model.BlobID]struct{}, len(task.Files))
 	for idx, spec := range task.Files {
 		if spec.Tag == model.Delete {
 			op, err := model.NewOperation(spec.Path, model.Delete, nil)
@@ -950,11 +996,32 @@ func (s *ImportScheduler) executeCommit(ctx context.Context, node *importNode) (
 			ops = append(ops, op)
 			continue
 		}
-		bid, err := s.streamUploadBlob(ctx, task.Scope, spec.Blob, fmt.Sprintf("%s:blob:%d", task.MutationKey, idx))
-		if err != nil {
-			return AcknowledgedCommit{}, err
+		var bid model.BlobID
+		if spec.BlobID != nil {
+			if err := spec.BlobID.Validate(); err != nil {
+				return AcknowledgedCommit{}, errors.Join(ErrImportInvalid, err)
+			}
+			bid = *spec.BlobID
+		} else {
+			if spec.Blob.ExpectedID != nil {
+				if _, alreadyUploaded := uploadedBlobs[*spec.Blob.ExpectedID]; alreadyUploaded {
+					bid = *spec.Blob.ExpectedID
+					targetCopy := bid
+					op, err := model.NewOperation(spec.Path, spec.Tag, &targetCopy)
+					if err != nil {
+						return AcknowledgedCommit{}, errors.Join(ErrImportInvalid, err)
+					}
+					ops = append(ops, op)
+					continue
+				}
+			}
+			var err error
+			bid, err = s.streamUploadBlob(ctx, task.Scope, spec.Blob, fmt.Sprintf("%s:blob:%d", task.MutationKey, idx))
+			if err != nil {
+				return AcknowledgedCommit{}, err
+			}
+			uploadedBlobs[bid] = struct{}{}
 		}
-		uploaded[bid] = struct{}{}
 		targetCopy := bid
 		op, err := model.NewOperation(spec.Path, spec.Tag, &targetCopy)
 		if err != nil {
@@ -962,7 +1029,6 @@ func (s *ImportScheduler) executeCommit(ctx context.Context, node *importNode) (
 		}
 		ops = append(ops, op)
 	}
-	_ = uploaded
 
 	// 3. Construct canonical Changeset with exact ordered resolved parent IDs and validate bounds.
 	csInput := model.ChangesetInput{
@@ -986,20 +1052,23 @@ func (s *ImportScheduler) executeCommit(ctx context.Context, node *importNode) (
 		return AcknowledgedCommit{}, errors.Join(ErrImportCorrupt, err)
 	}
 
-	// 4. Authorize & durably publish native Changeset with deterministic idempotency key/digest.
+	// 4. Authorize & durably publish native Changeset using canonical metadata.PublicationRequestDigest.
 	if err := s.authorize(ctx, task.Scope, ImportOpPublish); err != nil {
 		return AcknowledgedCommit{}, err
 	}
-	reqDigest := computePublishIntentDigest(task.Scope.Repository, csID, task.MutationKey)
 	pubReq := metadata.PublishRequest{
 		Mutation: metadata.Mutation{
-			Key:           task.MutationKey,
-			RequestDigest: reqDigest,
+			Key: task.MutationKey,
 		},
 		ID:        csID,
 		Changeset: cs,
 		Event:     metadata.EventID("mig-" + task.MutationKey),
 	}
+	reqDigest, err := metadata.PublicationRequestDigest(ctx, task.Scope, pubReq)
+	if err != nil {
+		return AcknowledgedCommit{}, errors.Join(ErrImportInvalid, err)
+	}
+	pubReq.Mutation.RequestDigest = reqDigest
 	pub, err := s.publisher.PublishChangeset(ctx, task.Scope, pubReq)
 	if err != nil {
 		return AcknowledgedCommit{}, classifyImportErr(err, ErrImportUnavailable)
@@ -1037,6 +1106,7 @@ func (s *ImportScheduler) executeCommit(ctx context.Context, node *importNode) (
 		PublicationID: pub.ID,
 		EventID:       pub.Event,
 		ParentIDs:     parentNativeIDs,
+		TaskDigest:    computeTaskDigest(task),
 	}
 
 	// 6. Persist durable post-publish acknowledgment ONLY after all steps 1-5 succeeded.
@@ -1285,6 +1355,10 @@ func ImportFromGitStream(
 
 	marks := make(map[string]stagedGitObject)
 	var sawFeature, sawDone bool
+	var markCap = scheduler.limits.MaxQueuedCommits * 4
+	if markCap < scheduler.limits.MaxQueuedCommits {
+		markCap = scheduler.limits.MaxQueuedCommits
+	}
 
 	for {
 		rec, err := stream.Next()
@@ -1301,19 +1375,39 @@ func ImportFromGitStream(
 			sawDone = true
 		case "blob":
 			payload := rec.Raw[rec.Data.Start:rec.Data.End]
+			if uint64(len(payload)) > scheduler.limits.MaxBlobBytes {
+				return ErrImportLimit
+			}
 			rawGit, err := BuildGitLooseObject(SourceKindBlob, payload)
 			if err != nil {
 				return err
 			}
-			oid, _, err := VerifyGitObjectRaw(ctx, SourceKindBlob, algo, rawGit)
+			oid, blobID, err := VerifyGitObjectRaw(ctx, SourceKindBlob, algo, rawGit)
 			if err != nil {
 				return err
 			}
-			src := SourceObjectRef{System: SourceSystemGit, Kind: SourceKindBlob, Algorithm: algo, OID: oid}
-			blobSrc := BytesBlobSource(payload)
-			if m, hasMark := findGitHeader(rec.Headers, "mark"); hasMark {
-				marks[string(rec.Raw[m.Start:m.End])] = stagedGitObject{source: src, blob: blobSrc}
+			// Also compute canonical v1 BlobID over raw payload (not loose git wrapper) and
+			// stream-upload immediately without retaining raw payload bytes in marks!
+			canonID, err := model.HashBlob(ctx, uint64(len(payload)), bytes.NewReader(payload))
+			if err != nil {
+				return errors.Join(ErrImportCorrupt, err)
 			}
+			_ = blobID
+			if err := scheduler.authorize(ctx, scope, ImportOpUploadBlob); err != nil {
+				return err
+			}
+			mutKey := "imp-blob-" + hex.EncodeToString(scope.Repository[:]) + "-" + hex.EncodeToString(oid)
+			frame := newStreamingCanonicalBlobReader(ctx, canonID, uint64(len(payload)), io.NopCloser(bytes.NewReader(payload)))
+			upErr := scheduler.blobs.UploadBlob(ctx, scope, canonID, uint64(len(payload)), frame, mutKey)
+			clErr := frame.Close()
+			if upErr != nil {
+				return classifyImportErr(upErr, ErrImportUnavailable)
+			}
+			if clErr != nil {
+				return classifyImportErr(clErr, ErrImportUnavailable)
+			}
+
+			src := SourceObjectRef{System: SourceSystemGit, Kind: SourceKindBlob, Algorithm: algo, OID: oid}
 			if orig, hasOrig := findGitHeader(rec.Headers, "original-oid"); hasOrig {
 				claimOID, err := ParseGitOIDHex(algo, string(rec.Raw[orig.Start:orig.End]))
 				if err != nil {
@@ -1323,7 +1417,18 @@ func ImportFromGitStream(
 					return ErrImportCorrupt
 				}
 			}
-			marks["oid:"+hex.EncodeToString(oid)] = stagedGitObject{source: src, blob: blobSrc}
+			idCopy := canonID
+			if len(marks) >= markCap {
+				return ErrImportLimit
+			}
+			if m, hasMark := findGitHeader(rec.Headers, "mark"); hasMark {
+				mk := string(rec.Raw[m.Start:m.End])
+				if _, dupMark := marks[mk]; dupMark {
+					return ErrImportConflict
+				}
+				marks[mk] = stagedGitObject{source: src, blobID: &idCopy}
+			}
+			marks["oid:"+hex.EncodeToString(oid)] = stagedGitObject{source: src, blobID: &idCopy}
 		case "commit":
 			task, markVal, err := buildCommitTaskFromGitRecord(ctx, scope, rec, algo, marks)
 			if err != nil {
@@ -1332,7 +1437,13 @@ func ImportFromGitStream(
 			if err := scheduler.EnqueueCommit(ctx, task); err != nil {
 				return err
 			}
+			if len(marks) >= markCap {
+				return ErrImportLimit
+			}
 			if markVal != "" {
+				if _, dupMark := marks[markVal]; dupMark {
+					return ErrImportConflict
+				}
 				marks[markVal] = stagedGitObject{source: task.Source}
 			}
 			marks["oid:"+hex.EncodeToString(task.Source.OID)] = stagedGitObject{source: task.Source}
@@ -1351,7 +1462,7 @@ func ImportFromGitStream(
 
 type stagedGitObject struct {
 	source SourceObjectRef
-	blob   *BlobStreamSource
+	blobID *model.BlobID
 }
 
 func buildCommitTaskFromGitRecord(
@@ -1423,11 +1534,11 @@ func buildCommitTaskFromGitRecord(
 				return ImportCommitTask{}, "", ErrImportInvalid
 			}
 			refToken := string(rec.Raw[fc.Ref.Start:fc.Ref.End])
-			bObj, ok := lookupStagedBlob(algo, refToken, marks)
+			bID, ok := lookupStagedBlob(algo, refToken, marks)
 			if !ok {
 				return ImportCommitTask{}, "", ErrImportCorrupt
 			}
-			files = append(files, ImportFileSpec{Path: p, Tag: tag, Blob: bObj})
+			files = append(files, ImportFileSpec{Path: p, Tag: tag, BlobID: bID})
 		default:
 			// deleteall is not representable as static path list without base tree inspection.
 			return ImportCommitTask{}, "", ErrImportInvalid
@@ -1507,17 +1618,25 @@ func resolveGitRefToken(algo SourceHashAlgorithm, token string, marks map[string
 	}, nil
 }
 
-func lookupStagedBlob(algo SourceHashAlgorithm, token string, marks map[string]stagedGitObject) (*BlobStreamSource, bool) {
+func lookupStagedBlob(algo SourceHashAlgorithm, token string, marks map[string]stagedGitObject) (*model.BlobID, bool) {
 	if len(token) > 0 && token[0] == ':' {
 		st, ok := marks[token]
-		return st.blob, ok && st.source.Kind == SourceKindBlob && st.blob != nil
+		if !ok || st.source.Kind != SourceKindBlob || st.blobID == nil {
+			return nil, false
+		}
+		cp := *st.blobID
+		return &cp, true
 	}
 	oid, err := ParseGitOIDHex(algo, token)
 	if err != nil {
 		return nil, false
 	}
 	st, ok := marks["oid:"+hex.EncodeToString(oid)]
-	return st.blob, ok && st.source.Kind == SourceKindBlob && st.blob != nil
+	if !ok || st.source.Kind != SourceKindBlob || st.blobID == nil {
+		return nil, false
+	}
+	cp := *st.blobID
+	return &cp, true
 }
 
 func findGitHeader(headers []GitHeader, name string) (GitSpan, bool) {
@@ -1625,34 +1744,64 @@ func (s *ImportScheduler) authorize(ctx context.Context, scope metadata.Scope, o
 	return nil
 }
 
+func (s *ImportScheduler) acknowledgedParentsMatchLocked(repo [16]byte, parents []SourceObjectRef, ackParents []model.ChangesetID) bool {
+	if len(parents) != len(ackParents) {
+		return false
+	}
+	for i, p := range parents {
+		pNode, ok := s.nodes[sourceKey(repo, p)]
+		if ok && pNode.state == nodeAcknowledged && pNode.ack.NativeID != ackParents[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *ImportScheduler) classifyBlockedLocked() error {
 	if s.firstErr != nil {
 		return s.firstErr
 	}
-	// Check if any pending node has a cycle among remaining pending nodes; otherwise a parent is missing.
-	visiting := make(map[string]uint8)
-	var hasCycle func(n *importNode) bool
-	hasCycle = func(n *importNode) bool {
-		switch visiting[n.key] {
-		case 1:
-			return true
-		case 2:
-			return false
-		}
-		visiting[n.key] = 1
-		for pk := range n.unresolved {
-			if pNode, ok := s.nodes[pk]; ok && pNode.state != nodeAcknowledged {
-				if hasCycle(pNode) {
-					return true
-				}
-			}
-		}
-		visiting[n.key] = 2
-		return false
+	// Iterative DFS cycle detection over unresolved parent edges (safe at <= 100,000 nodes).
+	const (
+		stateUnvisited uint8 = 0
+		stateVisiting  uint8 = 1
+		stateVisited   uint8 = 2
+	)
+	color := make(map[string]uint8)
+	type frame struct {
+		node *importNode
+		pks  []string
+		idx  int
 	}
-	for _, n := range s.nodes {
-		if n.state == nodePending && hasCycle(n) {
-			return ErrImportCycle
+	for _, start := range s.nodes {
+		if start.state != nodePending || color[start.key] != stateUnvisited {
+			continue
+		}
+		stack := []frame{{node: start, pks: start.parentKeys}}
+		color[start.key] = stateVisiting
+		for len(stack) > 0 {
+			top := &stack[len(stack)-1]
+			if top.idx >= len(top.pks) {
+				color[top.node.key] = stateVisited
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			pk := top.pks[top.idx]
+			top.idx++
+			if _, unresolved := top.node.unresolved[pk]; !unresolved {
+				continue
+			}
+			pNode, ok := s.nodes[pk]
+			if !ok || pNode.state == nodeAcknowledged {
+				continue
+			}
+			switch color[pNode.key] {
+			case stateVisiting:
+				return ErrImportCycle
+			case stateUnvisited:
+				color[pNode.key] = stateVisiting
+				stack = append(stack, frame{node: pNode, pks: pNode.parentKeys})
+			}
 		}
 	}
 	return ErrImportMissingParent
@@ -1691,6 +1840,9 @@ func removeDependent(parent, target *importNode) {
 }
 
 func validateAndCloneTask(task ImportCommitTask, limits ImportLimits) (ImportCommitTask, error) {
+	if task.Scope.Principal == "" || task.Scope.Session == "" {
+		return ImportCommitTask{}, ErrImportUnauthorized
+	}
 	if task.Source.Validate() != nil || task.Source.Kind != SourceKindCommit {
 		return ImportCommitTask{}, ErrImportInvalid
 	}
@@ -1707,10 +1859,16 @@ func validateAndCloneTask(task ImportCommitTask, limits ImportLimits) (ImportCom
 	out := task
 	out.Source = task.Source.Clone()
 	out.Parents = make([]SourceObjectRef, len(task.Parents))
+	seenParents := make(map[string]struct{}, len(task.Parents))
 	for i, p := range task.Parents {
 		if p.Validate() != nil || p.Kind != SourceKindCommit || p.System != task.Source.System {
 			return ImportCommitTask{}, ErrImportInvalid
 		}
+		pk := sourceKey(task.Scope.Repository, p)
+		if _, dup := seenParents[pk]; dup {
+			return ImportCommitTask{}, ErrImportConflict
+		}
+		seenParents[pk] = struct{}{}
 		out.Parents[i] = p.Clone()
 	}
 	out.Message = bytes.Clone(task.Message)
@@ -1739,15 +1897,32 @@ func validateAndCloneTask(task ImportCommitTask, limits ImportLimits) (ImportCom
 		}
 		switch f.Tag {
 		case model.Delete:
-			if f.Blob != nil {
+			if f.Blob != nil || f.BlobID != nil {
 				return ImportCommitTask{}, ErrImportInvalid
 			}
 		case model.SetRegular, model.SetExecutable, model.SetSymlink:
-			if f.Blob == nil || f.Blob.Open == nil {
+			hasStream := f.Blob != nil
+			hasPre := f.BlobID != nil
+			if hasStream == hasPre {
 				return ImportCommitTask{}, ErrImportInvalid
 			}
-			if f.Blob.DeclaredSize > limits.MaxBlobBytes {
-				return ImportCommitTask{}, ErrImportLimit
+			if hasStream {
+				if f.Blob.Open == nil {
+					return ImportCommitTask{}, ErrImportInvalid
+				}
+				if f.Blob.DeclaredSize > limits.MaxBlobBytes {
+					return ImportCommitTask{}, ErrImportLimit
+				}
+				if f.Blob.ExpectedID != nil && f.Blob.ExpectedID.Validate() != nil {
+					return ImportCommitTask{}, ErrImportInvalid
+				}
+			}
+			if hasPre {
+				if err := f.BlobID.Validate(); err != nil {
+					return ImportCommitTask{}, ErrImportInvalid
+				}
+				cp := *f.BlobID
+				f.BlobID = &cp
 			}
 		default:
 			return ImportCommitTask{}, ErrImportInvalid
@@ -1781,24 +1956,7 @@ func resolveRawSourceBlob(ctx context.Context, task ImportCommitTask) (model.Blo
 		}
 		return bid, nil
 	}
-	h := sha256.Sum256(append([]byte("synthetic-source-blob:"), task.Source.OID...))
-	tid, err := model.NewTypedID(model.BlobKind, h)
-	if err != nil {
-		return model.BlobID{}, err
-	}
-	return model.NewBlobID(tid)
-}
-
-func computePublishIntentDigest(repo [16]byte, csID model.ChangesetID, mutKey string) [32]byte {
-	h := sha256.New()
-	h.Write([]byte("CANOPY\x00IMPORT-PUBLISH\x00V1\x00"))
-	h.Write(repo[:])
-	raw, _ := csID.TypedID().MarshalBinary()
-	h.Write(raw)
-	h.Write([]byte(mutKey))
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out
+	return model.BlobID{}, ErrImportInvalid
 }
 
 func sourceKey(repo [16]byte, src SourceObjectRef) string {
@@ -1843,7 +2001,9 @@ func classifyImportErr(err error, fallback error) error {
 
 func validateAckRecord(rec AcknowledgedCommit) error {
 	if rec.Source.Validate() != nil || rec.Source.Kind != SourceKindCommit ||
-		rec.NativeID.Validate() != nil || rec.PublicationID == "" || rec.EventID == "" {
+		rec.NativeID.Validate() != nil ||
+		rec.PublicationID == "" || len(rec.PublicationID) > 4096 ||
+		rec.EventID == "" || len(rec.EventID) > 4096 {
 		return ErrImportCorrupt
 	}
 	if uint64(len(rec.ParentIDs)) > model.MaxParents {
@@ -1884,7 +2044,92 @@ func encodeAckRecord(rec AcknowledgedCommit) []byte {
 		rawP, _ := pid.TypedID().MarshalBinary()
 		b.Write(rawP)
 	}
+	b.Write(rec.TaskDigest[:])
 	return b.Bytes()
+}
+
+func computeTaskDigest(task ImportCommitTask) [32]byte {
+	h := sha256.New()
+	h.Write([]byte("CANOPY\x00IMPORT-TASK\x00V1\x00"))
+	h.Write(task.Scope.Repository[:])
+	var b8 [8]byte
+	var b4 [4]byte
+	writeStr := func(s string) {
+		binary.BigEndian.PutUint32(b4[:], uint32(len(s)))
+		h.Write(b4[:])
+		h.Write([]byte(s))
+	}
+	writeBytes := func(raw []byte) {
+		binary.BigEndian.PutUint32(b4[:], uint32(len(raw)))
+		h.Write(b4[:])
+		h.Write(raw)
+	}
+	writeStr(task.Source.System)
+	writeStr(string(task.Source.Kind))
+	writeStr(string(task.Source.Algorithm))
+	writeBytes(task.Source.OID)
+
+	binary.BigEndian.PutUint32(b4[:], uint32(len(task.Parents)))
+	h.Write(b4[:])
+	for _, p := range task.Parents {
+		writeStr(p.System)
+		writeStr(string(p.Algorithm))
+		writeBytes(p.OID)
+	}
+
+	writeBytes(task.Author.Identity())
+	binary.BigEndian.PutUint64(b8[:], uint64(task.Author.UnixSeconds()))
+	h.Write(b8[:])
+	binary.BigEndian.PutUint16(b8[:2], uint16(task.Author.OffsetMinutes()))
+	h.Write(b8[:2])
+
+	if task.Committer == nil {
+		h.Write([]byte{0})
+	} else {
+		h.Write([]byte{1})
+		writeBytes(task.Committer.Identity())
+		binary.BigEndian.PutUint64(b8[:], uint64(task.Committer.UnixSeconds()))
+		h.Write(b8[:])
+		binary.BigEndian.PutUint16(b8[:2], uint16(task.Committer.OffsetMinutes()))
+		h.Write(b8[:2])
+	}
+
+	writeBytes(task.Message)
+	if task.Encoding == nil {
+		h.Write([]byte{0})
+	} else {
+		h.Write([]byte{1})
+		writeBytes(task.Encoding)
+	}
+
+	binary.BigEndian.PutUint32(b4[:], uint32(len(task.Files)))
+	h.Write(b4[:])
+	for _, f := range task.Files {
+		writeBytes(f.Path.Bytes())
+		h.Write([]byte{byte(f.Tag)})
+		if f.BlobID != nil {
+			h.Write([]byte{1})
+			rawB, _ := f.BlobID.TypedID().MarshalBinary()
+			h.Write(rawB)
+		} else if f.Blob != nil {
+			h.Write([]byte{2})
+			binary.BigEndian.PutUint64(b8[:], f.Blob.DeclaredSize)
+			h.Write(b8[:])
+			if f.Blob.ExpectedID != nil {
+				h.Write([]byte{1})
+				rawB, _ := f.Blob.ExpectedID.TypedID().MarshalBinary()
+				h.Write(rawB)
+			} else {
+				h.Write([]byte{0})
+			}
+		} else {
+			h.Write([]byte{0})
+		}
+	}
+
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
 }
 
 func decodeAckRecord(raw []byte) (AcknowledgedCommit, error) {
@@ -1990,6 +2235,11 @@ func decodeAckRecord(raw []byte) (AcknowledgedCommit, error) {
 			return AcknowledgedCommit{}, ErrImportCorrupt
 		}
 	}
+	tdB, err := readBytes(32)
+	if err != nil {
+		return AcknowledgedCommit{}, err
+	}
+	copy(rec.TaskDigest[:], tdB)
 	if pos != len(raw) {
 		return AcknowledgedCommit{}, ErrImportCorrupt
 	}
@@ -2011,6 +2261,7 @@ func acksEqual(a, b AcknowledgedCommit) bool {
 		a.NativeID != b.NativeID ||
 		a.PublicationID != b.PublicationID ||
 		a.EventID != b.EventID ||
+		a.TaskDigest != b.TaskDigest ||
 		a.Source.System != b.Source.System ||
 		a.Source.Kind != b.Source.Kind ||
 		a.Source.Algorithm != b.Source.Algorithm ||

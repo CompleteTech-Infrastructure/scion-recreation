@@ -63,6 +63,9 @@ func (p *fakeChangesetPublisher) PublishChangeset(ctx context.Context, scope met
 	if err := req.Validate(scope); err != nil {
 		return metadata.Publication{}, err
 	}
+	if _, err := metadata.NewPublicationIntent(ctx, scope, req); err != nil {
+		return metadata.Publication{}, err
+	}
 	p.mu.Lock()
 	if pub, ok := p.byMut[req.Mutation.Key]; ok {
 		p.mu.Unlock()
@@ -635,6 +638,101 @@ func TestMissingParentCyclesAndCorruptStreamsNeverAcknowledgeDanglingHistory(t *
 		if err := sched.EnqueueCommit(ctx, makeCommitTask(t, repo, "auth-2", nil, nil)); !errors.Is(err, ErrImportLimit) {
 			t.Fatalf("expected ErrImportLimit at MaxQueuedCommits, got %v", err)
 		}
+
+		// ImportOpDrain denial blocks Drain even for enqueued valid tasks.
+		auth.denied[ImportOpDrain] = errors.New("drain denied")
+		if err := sched.Drain(ctx); !errors.Is(err, ErrImportUnauthorized) {
+			t.Fatalf("expected ErrImportUnauthorized on Drain denial, got %v", err)
+		}
+		delete(auth.denied, ImportOpDrain)
+		if err := sched.Drain(ctx); err != nil {
+			t.Fatalf("Drain after clearing denial: %v", err)
+		}
+	})
+
+	t.Run("rejects altered replay, duplicate parents, empty scope, missing raw source, and concurrent Drain", func(t *testing.T) {
+		auth := &testImportAuth{denied: make(map[ImportOperation]error)}
+		bs := openTestBlobFS(t)
+		pub := newFakePublisher()
+		_, mappings := openTestMappingStore(t, MappingStoreHardLimits())
+		journal := openTestAckJournal(t, filepath.Join(t.TempDir(), "ack-replay"), DefaultImportLimits())
+		defer func() { _ = journal.Close() }()
+
+		sched, err := NewImportScheduler(auth, &LocalBlobUploader{FS: bs}, pub, mappings, journal, DefaultImportLimits())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Empty Principal/Session rejected.
+		badScopeTask := makeCommitTask(t, repo, "bad-scope", nil, nil)
+		badScopeTask.Scope.Principal = ""
+		if err := sched.EnqueueCommit(ctx, badScopeTask); !errors.Is(err, ErrImportUnauthorized) {
+			t.Fatalf("expected ErrImportUnauthorized on empty principal, got %v", err)
+		}
+
+		// Duplicate parent OIDs rejected.
+		pA := makeGitCommitOID("p-a")
+		dupParentTask := makeCommitTask(t, repo, "dup-parent", []SourceObjectRef{pA, pA}, nil)
+		if err := sched.EnqueueCommit(ctx, dupParentTask); !errors.Is(err, ErrImportConflict) {
+			t.Fatalf("expected ErrImportConflict on duplicate parents, got %v", err)
+		}
+
+		root := makeCommitTask(t, repo, "replay-root", nil, nil)
+		if err := sched.EnqueueCommit(ctx, root); err != nil {
+			t.Fatal(err)
+		}
+		if err := sched.Drain(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Re-enqueue acknowledged commit with altered message fails ErrImportConflict.
+		altered := root
+		altered.Message = []byte("mutated message")
+		if err := sched.EnqueueCommit(ctx, altered); !errors.Is(err, ErrImportConflict) {
+			t.Fatalf("expected ErrImportConflict on altered replay, got %v", err)
+		}
+
+		// Concurrent Drain fails cleanly without hanging.
+		slowSched, err := NewImportScheduler(auth, &LocalBlobUploader{FS: bs}, pub, mappings, journal, DefaultImportLimits())
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		pub.onPublish = func(model.ChangesetID) {
+			close(entered)
+			<-release
+		}
+		child := makeCommitTask(t, repo, "conc-child", []SourceObjectRef{root.Source}, nil)
+		if err := slowSched.EnqueueCommit(ctx, child); err != nil {
+			t.Fatal(err)
+		}
+		drain1Err := make(chan error, 1)
+		go func() { drain1Err <- slowSched.Drain(ctx) }()
+		<-entered
+		err2 := slowSched.Drain(ctx)
+		close(release)
+		pub.onPublish = nil
+		if !errors.Is(err2, ErrImportConflict) {
+			t.Fatalf("expected concurrent Drain ErrImportConflict, got %v", err2)
+		}
+		if err := <-drain1Err; err != nil {
+			t.Fatalf("first Drain failed: %v", err)
+		}
+
+		// Missing RawSourceBlob / RawSourceBytes when mappings != nil fails without fabrication.
+		noRaw := makeCommitTask(t, repo, "no-raw", nil, nil)
+		noRaw.RawSourceBlob = nil
+		if err := slowSched.EnqueueCommit(ctx, noRaw); err != nil {
+			t.Fatal(err)
+		}
+		if err := slowSched.Drain(ctx); !errors.Is(err, ErrImportInvalid) {
+			t.Fatalf("expected ErrImportInvalid without RawSourceBlob, got %v", err)
+		}
+		// Post-failure EnqueueCommit rejects cleanly instead of accepting dangling commits.
+		if err := slowSched.EnqueueCommit(ctx, makeCommitTask(t, repo, "after-fail", nil, nil)); !errors.Is(err, ErrImportInvalid) {
+			t.Fatalf("expected EnqueueCommit after failure to fail closed, got %v", err)
+		}
 	})
 }
 
@@ -710,6 +808,33 @@ func TestImportFromGitStreamEndToEndAndTruncatedRejection(t *testing.T) {
 	}
 	if len(pub2.Order()) != 0 || len(journal2.All()) != 0 {
 		t.Fatalf("truncated stream must not publish or acknowledge commits")
+	}
+
+	// Duplicate mark in GitStream is rejected fail-closed without committing.
+	dupMarkText := strings.Join([]string{
+		"feature done",
+		"blob",
+		"mark :1",
+		"data 1",
+		"a",
+		"blob",
+		"mark :1",
+		"data 1",
+		"b",
+		"done",
+		"",
+	}, "\n")
+	dupStream, err := NewGitStream(ctx, strings.NewReader(dupMarkText), "sha1", GitStreamHardLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub3 := newFakePublisher()
+	sched3, err := NewImportScheduler(auth, &LocalBlobUploader{FS: bs}, pub3, nil, nil, DefaultImportLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ImportFromGitStream(ctx, metadata.Scope{Repository: repo, Principal: "p", Session: "s", PolicyVersion: 1}, dupStream, HashAlgoSHA1, sched3); !errors.Is(err, ErrImportConflict) {
+		t.Fatalf("expected ErrImportConflict on duplicate stream mark, got %v", err)
 	}
 }
 
