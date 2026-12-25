@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,15 +50,17 @@ type OpenConfig struct {
 // Store owns its private connection configuration and verification roots. It
 // accepts no caller-selected authentication/revocation implementation.
 type Store struct {
-	config     *pgx.ConnConfig
-	binding    DatabaseBinding
-	roles      RoleNames
-	role       string
-	verifier   *authz.SessionVerifier
-	now        authz.IdentityClock
-	clockError time.Duration
-	slots      chan struct{}
-	closed     atomic.Bool
+	config      *pgx.ConnConfig
+	binding     DatabaseBinding
+	roles       RoleNames
+	role        string
+	verifier    *authz.SessionVerifier
+	now         authz.IdentityClock
+	clockError  time.Duration
+	slots       chan struct{}
+	txMu        sync.Mutex
+	txDeadlines map[txDeadlineKey]txDeadline
+	closed      atomic.Bool
 }
 
 // Admin and Bootstrap require separate restricted database identities. Their
@@ -107,7 +110,7 @@ func open(ctx context.Context, c OpenConfig, role string) (*Store, error) {
 	for k, v := range map[string]string{"statement_timeout": "2000", "lock_timeout": "1000", "idle_in_transaction_session_timeout": "5000", "transaction_timeout": "5000", "search_path": "pg_catalog,pg_temp", "synchronous_commit": "on"} {
 		cfg.RuntimeParams[k] = v
 	}
-	s := &Store{config: cfg, binding: c.Binding, roles: c.Roles, role: role, now: c.Trust.Now, clockError: c.Trust.ClockError, slots: make(chan struct{}, n)}
+	s := &Store{config: cfg, binding: c.Binding, roles: c.Roles, role: role, now: c.Trust.Now, clockError: c.Trust.ClockError, slots: make(chan struct{}, n), txDeadlines: make(map[txDeadlineKey]txDeadline)}
 	resolver, err := authz.NewIdentityResolver(c.Trust.Audience, c.Trust.IdentityKeys, c.Trust.Now, s.credentialCheck)
 	if err != nil {
 		return nil, metadata.ErrFailedPrecondition
@@ -125,6 +128,9 @@ func open(ctx context.Context, c OpenConfig, role string) (*Store, error) {
 func (s *Store) Close() error {
 	if s != nil {
 		s.closed.Store(true)
+		s.txMu.Lock()
+		clear(s.txDeadlines)
+		s.txMu.Unlock()
 	}
 	return nil
 }

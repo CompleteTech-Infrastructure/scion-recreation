@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -522,10 +521,7 @@ func TestCurrentGuardEnforcesTotalTimeoutOnMetadataParams(t *testing.T) {
 		if errors.As(err, &pgErr) && pgErr.Code == "25P04" {
 			return
 		}
-		if strings.Contains(err.Error(), "transaction timeout") {
-			return
-		}
-		t.Fatalf("expected SQLSTATE 25P04 / transaction timeout, got: %v", err)
+		t.Fatalf("expected SQLSTATE 25P04 (transaction timeout), got: %v", err)
 	}
 
 	t.Run("metadata_10s_aged_and_repeated_admission", func(t *testing.T) {
@@ -537,10 +533,10 @@ func TestCurrentGuardEnforcesTotalTimeoutOnMetadataParams(t *testing.T) {
 		}
 		defer tx.Rollback(context.Background())
 
-		// Age the transaction to ~1.5s before first admission.
-		for i := 0; i < 4; i++ {
+		// Age the transaction to ~2.1s before first admission.
+		for i := 0; i < 5; i++ {
 			var n int
-			if err := tx.QueryRow(context.Background(), `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.38)) s`).Scan(&n); err != nil {
+			if err := tx.QueryRow(context.Background(), `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.42)) s`).Scan(&n); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -552,39 +548,40 @@ func TestCurrentGuardEnforcesTotalTimeoutOnMetadataParams(t *testing.T) {
 
 		var remInterval string
 		var bounded bool
-		if err := tx.QueryRow(context.Background(), `SELECT pg_catalog.current_setting('transaction_timeout'), pg_catalog.current_setting('transaction_timeout')::pg_catalog.interval OPERATOR(pg_catalog.<=) '4 seconds'::pg_catalog.interval`).Scan(&remInterval, &bounded); err != nil || !bounded {
-			t.Fatalf("transaction_timeout not tightened to remaining budget (<4s): %q %t %v", remInterval, bounded, err)
+		if err := tx.QueryRow(context.Background(), `SELECT pg_catalog.current_setting('transaction_timeout'), pg_catalog.current_setting('transaction_timeout')::pg_catalog.interval OPERATOR(pg_catalog.<=) '3.5 seconds'::pg_catalog.interval AND pg_catalog.current_setting('idle_in_transaction_session_timeout')::pg_catalog.interval OPERATOR(pg_catalog.<) pg_catalog.current_setting('transaction_timeout')::pg_catalog.interval`).Scan(&remInterval, &bounded); err != nil || !bounded {
+			t.Fatalf("transaction_timeout/idle_timeout not tightened properly: %q %t %v", remInterval, bounded, err)
 		}
 
-		// Age past 2.5s, then call RecheckCurrent a second time on the same tx.
-		// Must anchor to BEGIN + 5s (~2.4s remaining) rather than double-subtracting age to 1ms.
-		for i := 0; i < 3; i++ {
-			var n int
-			if err := tx.QueryRow(context.Background(), `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.4)) s`).Scan(&n); err != nil {
-				t.Fatal(err)
-			}
+		// Age past 2.55s, then call RecheckCurrent a second time on the same tx.
+		// Without BEGIN anchoring, double-subtracting age from ~2.9s remaining
+		// would leave ~350ms and expire by ~2.9s instead of surviving past 4.3s.
+		var n int
+		if err := tx.QueryRow(context.Background(), `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.45)) s`).Scan(&n); err != nil {
+			t.Fatal(err)
 		}
 		g2, err := s.RecheckCurrent(ctx, tx, scope, intent)
 		if err != nil {
-			t.Fatal("second RecheckCurrent after >2.5s:", err)
+			t.Fatal("second RecheckCurrent after >2.55s:", err)
 		}
 		defer g2.Close()
 
-		// Must survive past 3.5s from BEGIN (proving no 1ms timeout was armed).
-		var n int
-		if err := tx.QueryRow(context.Background(), `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.6)) s`).Scan(&n); err != nil {
-			t.Fatalf("second admission armed premature timeout at %v: %v", time.Since(beginAt), err)
+		// Must survive past 4.35s from BEGIN (impossible under double-subtraction
+		// which would die around ~2.9s).
+		for i := 0; i < 3; i++ {
+			if err := tx.QueryRow(context.Background(), `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.6)) s`).Scan(&n); err != nil {
+				t.Fatalf("second admission armed premature timeout at %v: %v", time.Since(beginAt), err)
+			}
 		}
-		if elapsed := time.Since(beginAt); elapsed < 3200*time.Millisecond {
-			t.Fatalf("expected survival past 3.2s, elapsed %v", elapsed)
+		if elapsed := time.Since(beginAt); elapsed < 4300*time.Millisecond {
+			t.Fatalf("expected survival past 4.3s, elapsed %v", elapsed)
 		}
 
-		// Keep active with short sleeps (<2s statement_timeout, <5s idle) until server terminates at <=5.3s.
+		// Keep active with short sleeps (<2s statement_timeout, <5s idle) until server terminates at <=5.2s.
 		waitCtx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 		defer cancel()
 		var termErr error
-		for time.Since(beginAt) < 6500*time.Millisecond {
-			if e := tx.QueryRow(waitCtx, `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.25)) s`).Scan(&n); e != nil {
+		for time.Since(beginAt) < 6000*time.Millisecond {
+			if e := tx.QueryRow(waitCtx, `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.15)) s`).Scan(&n); e != nil {
 				termErr = e
 				break
 			}
@@ -593,13 +590,13 @@ func TestCurrentGuardEnforcesTotalTimeoutOnMetadataParams(t *testing.T) {
 		if termErr == nil {
 			t.Fatalf("server did not terminate transaction within %v", elapsed)
 		}
-		if elapsed > 5400*time.Millisecond {
-			t.Fatalf("server terminated too late at %v > 5.4s: %v", elapsed, termErr)
+		if elapsed > 5200*time.Millisecond {
+			t.Fatalf("server terminated too late at %v > 5.2s: %v", elapsed, termErr)
 		}
 		assertTransactionTimeoutErr(t, termErr)
 	})
 
-	t.Run("tighter_1s_preserved", func(t *testing.T) {
+	t.Run("tighter_1s_ignores_guc_budget", func(t *testing.T) {
 		conn := newMetadataConn(t, "1000")
 		beginAt := time.Now()
 		tx, err := conn.Begin(context.Background())
@@ -608,6 +605,10 @@ func TestCurrentGuardEnforcesTotalTimeoutOnMetadataParams(t *testing.T) {
 		}
 		defer tx.Rollback(context.Background())
 
+		// Caller sets custom GUC before RecheckCurrent; guard must ignore it and keep 1s preset.
+		if _, err := tx.Exec(context.Background(), `SET LOCAL scion.guard_tx_budget_ms = '5000'`); err != nil {
+			t.Fatal(err)
+		}
 		g, err := s.RecheckCurrent(ctx, tx, scope, intent)
 		if err != nil {
 			t.Fatal(err)
@@ -619,7 +620,7 @@ func TestCurrentGuardEnforcesTotalTimeoutOnMetadataParams(t *testing.T) {
 		var termErr error
 		for time.Since(beginAt) < 2500*time.Millisecond {
 			var n int
-			if e := tx.QueryRow(waitCtx, `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.2)) s`).Scan(&n); e != nil {
+			if e := tx.QueryRow(waitCtx, `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.15)) s`).Scan(&n); e != nil {
 				termErr = e
 				break
 			}
@@ -632,6 +633,163 @@ func TestCurrentGuardEnforcesTotalTimeoutOnMetadataParams(t *testing.T) {
 			t.Fatalf("1s transaction terminated too late at %v: %v", elapsed, termErr)
 		}
 		assertTransactionTimeoutErr(t, termErr)
+	})
+}
+
+func TestCurrentGuardSavepointErrorKeepsIdleExpiryBound(t *testing.T) {
+	f, s, ctx, scope, intent := guardFixture(t)
+	tx := guardTx(t, f, pgx.TxOptions{})
+	beginAt := time.Now()
+	for i := 0; i < 5; i++ {
+		var n int
+		if err := tx.QueryRow(context.Background(), `SELECT 1 FROM (SELECT pg_catalog.pg_sleep(0.5)) s`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g, err := s.RecheckCurrent(ctx, tx, scope, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+
+	// Trigger a statement error inside a savepoint and roll back to it, which
+	// clears PostgreSQL's transaction_timeout. Idle timeout (< transaction_timeout)
+	// must still terminate the backend before 5.2s from BEGIN without further guard calls.
+	if _, err := tx.Exec(context.Background(), `SAVEPOINT err_sp`); err != nil {
+		t.Fatal(err)
+	}
+	var bad int
+	if err := tx.QueryRow(context.Background(), `SELECT 1/0`).Scan(&bad); err == nil {
+		t.Fatal("expected division by zero error")
+	}
+	if _, err := tx.Exec(context.Background(), `ROLLBACK TO SAVEPOINT err_sp`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), `RELEASE SAVEPOINT err_sp`); err != nil {
+		t.Fatal(err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	err = tx.Conn().PgConn().WaitForNotification(waitCtx)
+	elapsed := time.Since(beginAt)
+	if err == nil {
+		t.Fatalf("expected idle-in-transaction termination by %v", elapsed)
+	}
+	if elapsed > 5200*time.Millisecond {
+		t.Fatalf("idle-in-transaction terminated too late at %v > 5.2s: %v", elapsed, err)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "25P03" {
+		t.Fatalf("expected SQLSTATE 25P03 (idle-in-transaction timeout), got: %v", err)
+	}
+}
+
+func TestCurrentGuardPreLockedParentWithSavepoint(t *testing.T) {
+	f, s, ctx, scope, intent := guardFixture(t)
+	claims := ctx.Value(authenticatedKey{}).(authenticated).session.Claims()
+	prelockRows := func(t *testing.T, tx pgx.Tx) {
+		t.Helper()
+		var ver, dig []byte
+		if err := tx.QueryRow(context.Background(), `SELECT version, digest FROM scion_policy.lock_head_shared($1,$2)`, []byte(claims.Tenant), claims.Repository[:]).Scan(&ver, &dig); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.QueryRow(context.Background(), `SELECT count(*) FROM scion_policy.lock_credential_shared($1,$2,$3)`, []byte(claims.Tenant), claims.Repository[:], claims.CredentialHash[:]).Scan(new(int)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.QueryRow(context.Background(), `SELECT count(*) FROM scion_policy.lock_session_shared($1,$2,$3)`, []byte(claims.Tenant), claims.Repository[:], claims.Session[:]).Scan(new(int)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("unbounded_prelocked", func(t *testing.T) {
+		tx := guardTx(t, f, pgx.TxOptions{})
+		prelockRows(t, tx)
+		if _, err := tx.Exec(context.Background(), `SAVEPOINT pre_sp`); err != nil {
+			t.Fatal(err)
+		}
+		if g, err := s.RecheckCurrent(ctx, tx, scope, intent); !errors.Is(err, metadata.ErrFailedPrecondition) {
+			if g != nil {
+				g.Close()
+			}
+			t.Fatalf("expected ErrFailedPrecondition for pre-locked parent inside savepoint, got %v", err)
+		}
+		if _, err := tx.Exec(context.Background(), `ROLLBACK TO SAVEPOINT pre_sp`); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("spoofed_savepoint_timeouts", func(t *testing.T) {
+		tx := guardTx(t, f, pgx.TxOptions{})
+		prelockRows(t, tx)
+		if _, err := tx.Exec(context.Background(), `SAVEPOINT pre_sp`); err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{
+			`SET LOCAL statement_timeout = '2000ms'`,
+			`SET LOCAL lock_timeout = '1000ms'`,
+			`SET LOCAL idle_in_transaction_session_timeout = '4999ms'`,
+			`SET LOCAL transaction_timeout = '5000ms'`,
+			`SET LOCAL synchronous_commit = 'on'`,
+		} {
+			if _, err := tx.Exec(context.Background(), stmt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if g, err := s.RecheckCurrent(ctx, tx, scope, intent); !errors.Is(err, metadata.ErrFailedPrecondition) {
+			if g != nil {
+				g.Close()
+			}
+			t.Fatalf("expected ErrFailedPrecondition when savepoint spoofs SET LOCAL timeouts, got %v", err)
+		}
+		if _, err := tx.Exec(context.Background(), `ROLLBACK TO SAVEPOINT pre_sp`); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("prebounded_prelocked_and_released", func(t *testing.T) {
+		cfg, err := pgx.ParseConfig(f.dsn(f.roles.Serving))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.RuntimeParams["statement_timeout"] = "2000"
+		cfg.RuntimeParams["lock_timeout"] = "1000"
+		cfg.RuntimeParams["idle_in_transaction_session_timeout"] = "4999"
+		cfg.RuntimeParams["transaction_timeout"] = "5000"
+		conn, err := pgx.ConnectConfig(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close(context.Background())
+		tx, err := conn.Begin(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(context.Background())
+		prelockRows(t, tx)
+		if _, err := tx.Exec(context.Background(), `SAVEPOINT pre_sp`); err != nil {
+			t.Fatal(err)
+		}
+		if g, err := s.RecheckCurrent(ctx, tx, scope, intent); !errors.Is(err, metadata.ErrFailedPrecondition) {
+			if g != nil {
+				g.Close()
+			}
+			t.Fatalf("expected ErrFailedPrecondition inside active savepoint, got %v", err)
+		}
+		if _, err := tx.Exec(context.Background(), `ROLLBACK TO SAVEPOINT pre_sp`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(context.Background(), `RELEASE SAVEPOINT pre_sp`); err != nil {
+			t.Fatal(err)
+		}
+		g, err := s.RecheckCurrent(ctx, tx, scope, intent)
+		if err != nil {
+			t.Fatal("released savepoint on pre-locked parent rejected:", err)
+		}
+		defer g.Close()
+		if err := g.Finalize(ctx, tx, scope, intent); err != nil {
+			t.Fatal(err)
+		}
 	})
 }
 
@@ -681,13 +839,27 @@ func TestCurrentGuardRejectsStaleTxAfterUnchainedCommitOrRollback(t *testing.T) 
 
 func TestCurrentGuardChainedRollbackWithValidTimeouts(t *testing.T) {
 	f, s, ctx, scope, intent := guardFixture(t)
+	a, err := OpenAdmin(context.Background(), f.config(f.roles.Admin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	admin := f.credentials("admin", 1)
+	writer := f.credentials("writer", 2)
+	p := f.policy(admin, writer)
+	p.Repository.Roles[0].Allow = append(p.Repository.Roles[0].Allow, authz.RepositoryMetadataRead, authz.RepositoryRead)
+	p.Paths.Rules = []authz.PathRule{
+		{Principal: admin.Session.Claims.Principal, Selector: authz.PathSelector{Root: true}, Allow: []authz.PathAction{authz.PathTraverse}},
+		{Principal: admin.Session.Claims.Principal, Selector: authz.PathSelector{Path: []byte("public")}, Allow: []authz.PathAction{authz.PathRead}},
+	}
+
 	cfg, err := pgx.ParseConfig(f.dsn(f.roles.Serving))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.RuntimeParams["statement_timeout"] = "2000"
 	cfg.RuntimeParams["lock_timeout"] = "1000"
-	cfg.RuntimeParams["idle_in_transaction_session_timeout"] = "5000"
+	cfg.RuntimeParams["idle_in_transaction_session_timeout"] = "4999"
 	cfg.RuntimeParams["transaction_timeout"] = "5000"
 	cfg.RuntimeParams["search_path"] = "pg_catalog,pg_temp"
 	conn, err := pgx.ConnectConfig(context.Background(), cfg)
@@ -710,10 +882,18 @@ func TestCurrentGuardChainedRollbackWithValidTimeouts(t *testing.T) {
 	if _, err := tx.Exec(ctx, "ROLLBACK AND CHAIN"); err != nil {
 		t.Fatal(err)
 	}
-	// Even with valid connection-level timeout bounds on the replacement tx,
-	// XID mismatch must fail with ErrFailedPrecondition without acquiring fences.
+	// Even with valid connection-level timeout bounds and anchored Go budget,
+	// XID mismatch must fail with ErrFailedPrecondition BEFORE acquiring any fences.
 	if err := g.RequireRepository(ctx, tx, scope, intent, authz.RepositoryMetadataRead); !errors.Is(err, metadata.ErrFailedPrecondition) {
 		t.Fatalf("expected ErrFailedPrecondition on XID mismatch, got %v", err)
+	}
+	expected, next := fixtureHead(t, f, p), nextFixturePolicy(t, p)
+	if _, err := a.CompareAndSwapPolicy(context.Background(), admin, expected, next, fixtureRequest(95)); err != nil {
+		t.Fatalf("rejected XID mismatch acquired HEAD lock and blocked CAS: %v", err)
+	}
+	sessID := ctx.Value(authenticatedKey{}).(authenticated).session.Claims().Session
+	if _, err := a.RevokeSession(context.Background(), admin, SessionRevocation{SessionID: sessID, RequestID: fixtureRequest(96)}); err != nil {
+		t.Fatalf("rejected XID mismatch acquired session lock and blocked revocation: %v", err)
 	}
 }
 
