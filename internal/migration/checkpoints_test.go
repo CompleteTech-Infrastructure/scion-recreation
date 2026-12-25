@@ -5,6 +5,7 @@ package migration
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -21,10 +22,12 @@ type checkpointTestFeed struct {
 	mu           sync.Mutex
 	commits      []IncrementalSourceCommit
 	tipSeq       uint64
+	tipCommit    *SourceObjectRef
 	headNs       int64
 	maxBatch     int
 	failErr      error
 	replayWindow uint64
+	forceNoMore  bool
 	calls        int
 	lastAfter    uint64
 }
@@ -69,8 +72,17 @@ func (f *checkpointTestFeed) FetchAfter(
 			out = append(out, c)
 		}
 	}
+	if f.forceNoMore {
+		hasMore = false
+	}
+	var tipCommitCopy *SourceObjectRef
+	if f.tipCommit != nil {
+		cp := f.tipCommit.Clone()
+		tipCommitCopy = &cp
+	}
 	return SourceTailBatch{
 		SourceTipSeq:        f.tipSeq,
+		SourceTipCommit:     tipCommitCopy,
 		SourceHeadUnixNanos: f.headNs,
 		Commits:             out,
 		HasMore:             hasMore,
@@ -272,11 +284,34 @@ func TestCheckpointStoreDurabilityLockAndMonotonicFencing(t *testing.T) {
 	wm3.Generation = 3
 	wm3.WatermarkSeq = 3
 	wm3.SourceTipSeq = 3
-	if _, err := faultStore.AdvanceWatermark(wm3); !errors.Is(err, ErrImportUnavailable) {
-		t.Fatalf("sync failure returned %v, want ErrImportUnavailable", err)
+	if _, err := faultStore.AdvanceWatermark(wm3); !errors.Is(err, ErrImportOutcomeUnknown) {
+		t.Fatalf("sync failure returned %v, want ErrImportOutcomeUnknown", err)
 	}
 	failSync = false
 	_ = faultStore.Close()
+
+	// Guard uint64 generation/sequence wrap cleanly on an untainted store.
+	maxStore := openTestCheckpointStore(t, filepath.Join(t.TempDir(), "ckpt-max"), DefaultCheckpointLimits())
+	maxRef := "refs/heads/max"
+	maxStore.mu.Lock()
+	maxStore.watermarks[checkpointKey(repo, maxRef)] = IngestionWatermark{
+		Repository:      repo,
+		SourceRef:       maxRef,
+		Generation:      math.MaxUint64,
+		WatermarkSeq:    2,
+		SourceTipSeq:    2,
+		WatermarkCommit: oid2.Clone(),
+		NativeID:        cs2,
+		PublicationID:   "pub-max",
+		EventID:         "evt-max",
+	}
+	maxStore.mu.Unlock()
+	nextMax := wm3
+	nextMax.SourceRef = maxRef
+	nextMax.Generation = 1
+	if _, err := maxStore.AdvanceWatermark(nextMax); !errors.Is(err, ErrImportLimit) {
+		t.Fatalf("max uint64 generation wrap returned %v, want ErrImportLimit", err)
+	}
 
 	// Corrupt trailing byte and verify reopen rejects with ErrImportCorrupt.
 	logPath := filepath.Join(dir, "checkpoints.log")
@@ -416,8 +451,16 @@ func TestIncrementalCatchupResumeAndLagMetrics(t *testing.T) {
 	if len(pub.Order()) != 4 {
 		t.Fatalf("expected 4 unique published changesets, got %d", len(pub.Order()))
 	}
-	if snap := rec.Snapshot(); snap.Health[7].Component != observability.Migration || snap.Health[7].State != observability.Healthy {
-		t.Fatalf("unexpected observability Migration health: %+v", snap.Health[7])
+	snap := rec.Snapshot()
+	var migHealthy bool
+	for _, h := range snap.Health {
+		if h.Component == observability.Migration && h.State == observability.Healthy {
+			migHealthy = true
+			break
+		}
+	}
+	if !migHealthy {
+		t.Fatalf("expected Migration component healthy in snapshot: %+v", snap.Health)
 	}
 	// Clock skew regression clamps to >= 0 and sets ClockSkewOrRegressed.
 	clockNs.Store(1000 * int64(time.Millisecond))
@@ -535,9 +578,15 @@ func TestIncrementalCatchupDuplicatesPartialImportsAndNoSkippedChanges(t *testin
 	if !errors.Is(err, ErrImportUnavailable) {
 		t.Fatalf("expected ErrImportUnavailable when commit 4 failed, got %v", err)
 	}
-	// Contiguous verified prefix MUST stop at seq=3 (never skip seq=4 to seq=5!).
+	// Contiguous verified prefix MUST stop at seq=3 (never skip seq=4 to seq=5!),
+	// and partial-batch checkpoint/import counters MUST reflect durable prefix progress.
 	if resFail.Watermark.WatermarkSeq != 3 || resFail.Watermark.Generation != 1 {
 		t.Fatalf("contiguous prefix failed after partial batch: got %+v", resFail.Watermark)
+	}
+	if resFail.Metrics.CheckpointAdvances != 1 || resFail.Metrics.CommitsImported != 2 ||
+		resFail.Metrics.CommitsPartialRecovered != 1 || resFail.Metrics.CommitsSkippedDuplicate != 2 ||
+		resFail.Metrics.Failures != 1 {
+		t.Fatalf("unexpected partial-batch failure metrics: %+v", resFail.Metrics)
 	}
 	if len(basePub.Order()) != 3 {
 		t.Fatalf("expected 3 unique publications (no duplicates for 1 or 2), got %d", len(basePub.Order()))
@@ -584,11 +633,34 @@ func TestIncrementalCatchupDuplicatesPartialImportsAndNoSkippedChanges(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !resOK.CaughtUp || resOK.Watermark.WatermarkSeq != 5 || resOK.Watermark.Generation != 2 || resOK.Metrics.CommitsSkippedDuplicate != 1 {
+	if !resOK.CaughtUp || resOK.Watermark.WatermarkSeq != 5 || resOK.Watermark.Generation != 2 ||
+		resOK.Metrics.CommitsSkippedDuplicate != 1 || resOK.Metrics.CommitsImported != 2 ||
+		resOK.Metrics.CheckpointAdvances != 1 {
 		t.Fatalf("resumed catchup mismatch: %+v", resOK)
 	}
 	if len(basePub.Order()) != 5 {
 		t.Fatalf("expected exact 5 publications with zero duplicates, got %d", len(basePub.Order()))
+	}
+
+	// Diverged already-imported commit replayed at entry.Seq == prev.WatermarkSeq MUST fail closed.
+	feed.mu.Lock()
+	feed.commits = []IncrementalSourceCommit{{Seq: 5, Task: t4}}
+	feed.tipCommit = nil
+	feed.mu.Unlock()
+	if _, err := catchResumed.CatchupOnce(ctx, scope); !errors.Is(err, ErrImportConflict) {
+		t.Fatalf("diverged commit at watermark seq=5 accepted: got %v, want ErrImportConflict", err)
+	}
+
+	// Diverged SourceTipCommit at watermark tip MUST fail closed with ErrImportConflict.
+	badTip := t4.Source.Clone()
+	feed.mu.Lock()
+	feed.commits = nil
+	feed.tipSeq = 5
+	feed.tipCommit = &badTip
+	feed.forceNoMore = false
+	feed.mu.Unlock()
+	if _, err := catchResumed.CatchupOnce(ctx, scope); !errors.Is(err, ErrImportConflict) {
+		t.Fatalf("diverged SourceTipCommit accepted: got %v, want ErrImportConflict", err)
 	}
 
 	// Conflicting duplicate commit at already-watermarked seq=5 MUST fail closed with ErrImportConflict.
@@ -597,9 +669,20 @@ func TestIncrementalCatchupDuplicatesPartialImportsAndNoSkippedChanges(t *testin
 	tampered.MutationKey = t5.MutationKey
 	feed.mu.Lock()
 	feed.commits = []IncrementalSourceCommit{{Seq: 5, Task: tampered}}
+	feed.tipCommit = nil
 	feed.mu.Unlock()
 	if _, err := catchResumed.CatchupOnce(ctx, scope); !errors.Is(err, ErrImportConflict) {
 		t.Fatalf("conflicting duplicate commit accepted: got %v, want ErrImportConflict", err)
+	}
+
+	// Empty/truncated feed claiming HasMore=false while SourceTipSeq > WatermarkSeq MUST fail closed.
+	feed.mu.Lock()
+	feed.commits = nil
+	feed.tipSeq = 6
+	feed.forceNoMore = true
+	feed.mu.Unlock()
+	if _, err := catchResumed.CatchupOnce(ctx, scope); !errors.Is(err, ErrImportMissingParent) {
+		t.Fatalf("truncated tail without HasMore accepted: got %v, want ErrImportMissingParent", err)
 	}
 
 	// Sequence gap (seq=7 skipping seq=6) MUST fail closed without advancing watermark.
@@ -607,12 +690,43 @@ func TestIncrementalCatchupDuplicatesPartialImportsAndNoSkippedChanges(t *testin
 	feed.mu.Lock()
 	feed.commits = []IncrementalSourceCommit{{Seq: 7, Task: t7}}
 	feed.tipSeq = 7
+	feed.forceNoMore = false
 	feed.mu.Unlock()
 	if _, err := catchResumed.CatchupOnce(ctx, scope); !errors.Is(err, ErrImportMissingParent) {
 		t.Fatalf("sequence gap skipped seq=6: got %v, want ErrImportMissingParent", err)
 	}
 	if wmCheck, ok, err := cStore.GetWatermark(repo, sourceRef); err != nil || !ok || wmCheck.WatermarkSeq != 5 {
 		t.Fatalf("watermark advanced across gap: ok=%t err=%v wm=%+v", ok, err, wmCheck)
+	}
+
+	// Tail exhausting MaxPolls before catching up MUST fail with ErrImportLimit.
+	t6 := makeRawCommitTask(t, scope, "dup-c6", []SourceObjectRef{t5.Source}, []byte("d-6"))
+	t7b := makeRawCommitTask(t, scope, "dup-c7b", []SourceObjectRef{t6.Source}, []byte("d-7b"))
+	boundedLimits := DefaultCheckpointLimits()
+	boundedLimits.MaxBatchCommits = 1
+	boundedLimits.MaxPolls = 1
+	feed.mu.Lock()
+	feed.replayWindow = 0
+	feed.commits = []IncrementalSourceCommit{{Seq: 6, Task: t6}, {Seq: 7, Task: t7b}}
+	feed.tipSeq = 7
+	feed.maxBatch = 1
+	feed.mu.Unlock()
+	catchBounded, err := NewIncrementalCatchup(CatchupConfig{
+		Repository:  repo,
+		SourceRef:   sourceRef,
+		Auth:        auth,
+		Feed:        feed,
+		Scheduler:   schedResumed,
+		Mappings:    mappings,
+		Publisher:   pub,
+		Checkpoints: cStore,
+		Limits:      boundedLimits,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tailRes, err := catchBounded.Tail(ctx, scope); !errors.Is(err, ErrImportLimit) || tailRes.Watermark.WatermarkSeq != 6 {
+		t.Fatalf("expected ErrImportLimit at seq=6 when MaxPolls=1 exhausted, got err=%v wm=%+v", err, tailRes.Watermark)
 	}
 }
 

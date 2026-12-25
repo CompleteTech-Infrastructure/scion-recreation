@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -126,15 +127,19 @@ func checkpointKey(repo [16]byte, sourceRef string) string {
 	return hex.EncodeToString(repo[:]) + ":" + sourceRef
 }
 
+func sourceRefsEqual(a, b SourceObjectRef) bool {
+	return a.System == b.System &&
+		a.Kind == b.Kind &&
+		a.Algorithm == b.Algorithm &&
+		bytes.Equal(a.OID, b.OID)
+}
+
 func watermarksMatchForReplay(a, b IngestionWatermark) bool {
 	return a.Repository == b.Repository &&
 		a.SourceRef == b.SourceRef &&
 		a.Generation == b.Generation &&
 		a.WatermarkSeq == b.WatermarkSeq &&
-		a.WatermarkCommit.System == b.WatermarkCommit.System &&
-		a.WatermarkCommit.Kind == b.WatermarkCommit.Kind &&
-		a.WatermarkCommit.Algorithm == b.WatermarkCommit.Algorithm &&
-		bytes.Equal(a.WatermarkCommit.OID, b.WatermarkCommit.OID) &&
+		sourceRefsEqual(a.WatermarkCommit, b.WatermarkCommit) &&
 		a.NativeID == b.NativeID &&
 		a.PublicationID == b.PublicationID &&
 		a.EventID == b.EventID &&
@@ -321,6 +326,9 @@ func (s *CheckpointStore) AdvanceWatermark(next IngestionWatermark) (IngestionWa
 		if watermarksMatchForReplay(prev, next) {
 			return cloneWatermark(prev), nil
 		}
+		if prev.Generation == math.MaxUint64 || prev.WatermarkSeq == math.MaxUint64 {
+			return IngestionWatermark{}, ErrImportLimit
+		}
 		if next.Generation != prev.Generation+1 || next.WatermarkSeq <= prev.WatermarkSeq {
 			return IngestionWatermark{}, ErrImportConflict
 		}
@@ -362,11 +370,11 @@ func (s *CheckpointStore) AdvanceWatermark(next IngestionWatermark) (IngestionWa
 	}
 	if err := importWriteAll(s.logFile, frame); err != nil {
 		s.rollbackAppend(prevOffset)
-		return IngestionWatermark{}, errors.Join(ErrImportUnavailable, err)
+		return IngestionWatermark{}, errors.Join(ErrImportOutcomeUnknown, err, s.tainted)
 	}
 	if err := s.syncLocked(); err != nil {
 		s.rollbackAppend(prevOffset)
-		return IngestionWatermark{}, errors.Join(ErrImportUnavailable, err)
+		return IngestionWatermark{}, errors.Join(ErrImportOutcomeUnknown, err, s.tainted)
 	}
 	s.totalBytes = prevOffset + frameSize
 	stored := cloneWatermark(next)
@@ -611,7 +619,8 @@ func (c *IncrementalCatchup) CatchupOnce(ctx context.Context, scope metadata.Sco
 }
 
 // Tail executes bounded CatchupOnce cycles (up to Limits.MaxPolls) until
-// caught up, idle (!HasMore with empty batch), or an error occurs.
+// caught up or an error occurs, returning ErrImportLimit if MaxPolls is
+// exhausted before catching up.
 func (c *IncrementalCatchup) Tail(ctx context.Context, scope metadata.Scope) (CatchupBatchResult, error) {
 	if c == nil || ctx == nil {
 		return CatchupBatchResult{}, ErrImportInvalid
@@ -630,7 +639,7 @@ func (c *IncrementalCatchup) Tail(ctx context.Context, scope metadata.Scope) (Ca
 			return last, nil
 		}
 	}
-	return last, nil
+	return last, ErrImportLimit
 }
 
 // Metrics returns a point-in-time lag and catch-up counter snapshot.
@@ -714,11 +723,21 @@ func (c *IncrementalCatchup) runOnceLocked(ctx context.Context, scope metadata.S
 		return ordered[i].Seq < ordered[j].Seq
 	})
 
-	dedupedNew := make([]IncrementalSourceCommit, 0, len(ordered))
+	type pendingCatchupItem struct {
+		commit   IncrementalSourceCommit
+		wasAcked bool
+	}
+
+	if hasPrev && (prev.WatermarkSeq == math.MaxUint64 || prev.Generation == math.MaxUint64) {
+		return fail(ErrImportLimit, prev, batch.HasMore)
+	}
+
+	dedupedNew := make([]pendingCatchupItem, 0, len(ordered))
 	seenInBatch := make(map[uint64][32]byte, len(ordered))
 	seenSourceOID := make(map[string]uint64, len(ordered))
 	expectedNextSeq := prev.WatermarkSeq + 1
 	var skippedDup, partialRec, acceptedNew uint64
+	needDrain := false
 
 	for _, entry := range ordered {
 		if entry.Seq == 0 || entry.Task.Scope.Repository != c.repo || entry.Task.Source.Kind != SourceKindCommit {
@@ -748,6 +767,10 @@ func (c *IncrementalCatchup) runOnceLocked(ctx context.Context, scope metadata.S
 		seenSourceOID[oidKey] = entry.Seq
 
 		if entry.Seq <= prev.WatermarkSeq {
+			// Replayed watermark commit must match the exact watermarked source commit.
+			if hasPrev && entry.Seq == prev.WatermarkSeq && !sourceRefsEqual(cloned.Source, prev.WatermarkCommit) {
+				return fail(ErrImportConflict, prev, batch.HasMore)
+			}
 			// Duplicate commit at/below watermark must match already-committed durable state;
 			// never silently skip an unimported or altered source commit.
 			if err := c.verifyAlreadyCommitted(ctx, cloned); err != nil {
@@ -757,15 +780,16 @@ func (c *IncrementalCatchup) runOnceLocked(ctx context.Context, scope metadata.S
 				if err := c.scheduler.EnqueueCommit(ctx, entry.Task); err != nil {
 					return fail(err, prev, batch.HasMore)
 				}
-				dedupedNew = append(dedupedNew, IncrementalSourceCommit{Seq: entry.Seq, Task: cloned})
-			} else if err := c.scheduler.EnqueueCommit(ctx, entry.Task); err != nil {
-				return fail(err, prev, batch.HasMore)
+				needDrain = true
 			}
 			skippedDup++
 			continue
 		}
 		if entry.Seq != expectedNextSeq {
 			return fail(ErrImportMissingParent, prev, batch.HasMore)
+		}
+		if expectedNextSeq == math.MaxUint64 {
+			return fail(ErrImportLimit, prev, batch.HasMore)
 		}
 		expectedNextSeq++
 
@@ -774,7 +798,10 @@ func (c *IncrementalCatchup) runOnceLocked(ctx context.Context, scope metadata.S
 				return fail(err, prev, batch.HasMore)
 			}
 			skippedDup++
-			dedupedNew = append(dedupedNew, IncrementalSourceCommit{Seq: entry.Seq, Task: cloned})
+			dedupedNew = append(dedupedNew, pendingCatchupItem{
+				commit:   IncrementalSourceCommit{Seq: entry.Seq, Task: cloned},
+				wasAcked: true,
+			})
 			continue
 		}
 
@@ -790,11 +817,15 @@ func (c *IncrementalCatchup) runOnceLocked(ctx context.Context, scope metadata.S
 		if err := c.scheduler.EnqueueCommit(ctx, entry.Task); err != nil {
 			return fail(err, prev, batch.HasMore)
 		}
-		dedupedNew = append(dedupedNew, IncrementalSourceCommit{Seq: entry.Seq, Task: cloned})
+		needDrain = true
+		dedupedNew = append(dedupedNew, pendingCatchupItem{
+			commit:   IncrementalSourceCommit{Seq: entry.Seq, Task: cloned},
+			wasAcked: false,
+		})
 	}
 
 	var drainErr error
-	if len(dedupedNew) > 0 {
+	if needDrain || len(dedupedNew) > 0 {
 		drainErr = c.scheduler.Drain(ctx)
 	}
 
@@ -805,14 +836,14 @@ func (c *IncrementalCatchup) runOnceLocked(ctx context.Context, scope metadata.S
 	}
 	var prefixEnd *IncrementalSourceCommit
 	var prefixAck AcknowledgedCommit
-	var importedNow uint64
+	var newlyImported uint64
 	h := sha256.New()
 	h.Write([]byte("CANOPY\x00CHECKPOINT-BATCH\x00V1\x00"))
 	h.Write(c.repo[:])
 	_, _ = h.Write([]byte(c.sourceRef))
 	for i := range dedupedNew {
 		item := &dedupedNew[i]
-		ack, ok := acks[sourceKey(c.repo, item.Task.Source)]
+		ack, ok := acks[sourceKey(c.repo, item.commit.Task.Source)]
 		if !ok || ack.NativeID.Validate() != nil || ack.PublicationID == "" || ack.EventID == "" {
 			break
 		}
@@ -823,15 +854,17 @@ func (c *IncrementalCatchup) runOnceLocked(ctx context.Context, scope metadata.S
 			}
 		}
 		if !importNilDep(c.mappings) {
-			m, mapErr := c.mappings.GetBySource(ctx, c.repo, item.Task.Source)
+			m, mapErr := c.mappings.GetBySource(ctx, c.repo, item.commit.Task.Source)
 			if mapErr != nil || m.NativeID != ack.NativeID.TypedID() {
 				break
 			}
 		}
-		importedNow++
-		h.Write(binary.BigEndian.AppendUint64(nil, item.Seq))
-		h.Write(item.Task.Source.OID)
-		prefixEnd = item
+		if !item.wasAcked {
+			newlyImported++
+		}
+		h.Write(binary.BigEndian.AppendUint64(nil, item.commit.Seq))
+		h.Write(item.commit.Task.Source.OID)
+		prefixEnd = &item.commit
 		prefixAck = ack
 	}
 
@@ -879,19 +912,29 @@ func (c *IncrementalCatchup) runOnceLocked(ctx context.Context, scope metadata.S
 		advanced = 1
 	}
 
-	if drainErr != nil {
-		return fail(drainErr, curWM, batch.HasMore)
-	}
-
 	c.mu.Lock()
-	c.batchesProcessed++
-	c.commitsAccepted += acceptedNew
-	if importedNow > skippedDup {
-		c.commitsImported += importedNow - skippedDup
+	if drainErr == nil {
+		c.batchesProcessed++
 	}
+	c.commitsAccepted += acceptedNew
+	c.commitsImported += newlyImported
 	c.commitsSkippedDup += skippedDup
 	c.commitsRecovered += partialRec
 	c.checkpointAdvances += advanced
+	c.mu.Unlock()
+
+	if drainErr != nil {
+		return fail(drainErr, curWM, batch.HasMore)
+	}
+	if !batch.HasMore && effectiveTip > curWM.WatermarkSeq {
+		return fail(ErrImportMissingParent, curWM, false)
+	}
+	if !batch.HasMore && batch.SourceTipCommit != nil && curWM.WatermarkSeq > 0 && effectiveTip == curWM.WatermarkSeq &&
+		!sourceRefsEqual(*batch.SourceTipCommit, curWM.WatermarkCommit) {
+		return fail(ErrImportConflict, curWM, false)
+	}
+
+	c.mu.Lock()
 	m := c.computeMetricsLocked(curWM)
 	c.mu.Unlock()
 
