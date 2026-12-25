@@ -491,9 +491,9 @@ func TestThreeWayTextCancellationEveryPhase(t *testing.T) {
 	if err != nil || dpConflict != nil || !bytes.Equal(dpGot, dpWant) {
 		t.Fatalf("dp probe failed: err=%v conflict=%v", err, dpConflict)
 	}
-	// 3*83 = 249 split calls + >= 160 DP table polls + backtrack + MergeTextHunks chunks.
-	// Without DP table-fill polls, total calls are < 350.
-	const dpMinCalls = 420
+	// 1 entry + 3*83=249 splits + 2 prefix + 160 DP table-fill polls + 160 backtrack + 15 hunk chunks = 587.
+	// Deleting either DP table-fill poll drops total calls to <= 507, failing dpMinCalls = 550.
+	const dpMinCalls = 550
 	if dpProbe.calls < dpMinCalls {
 		t.Fatalf("expected >=%d checkpoints across split/DP-fill/backtrack/merge chunks, got %d", dpMinCalls, dpProbe.calls)
 	}
