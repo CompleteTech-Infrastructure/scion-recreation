@@ -3,6 +3,7 @@
 package blob
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -76,10 +77,12 @@ type StageAuthorizer interface {
 }
 
 // ReachabilityChecker queries durable metadata to confirm whether a blob is
-// referenced by any published object in repo. Any uncertainty or non-nil error
-// keeps the blob protected from deletion.
+// referenced by any published object in repo (and across all repositories before
+// physical deletion of a shared content-addressed blob). Any uncertainty or
+// non-nil error keeps the blob protected from deletion.
 type ReachabilityChecker interface {
 	IsReachable(ctx context.Context, repo [16]byte, id model.BlobID) (bool, error)
+	IsReachableAnywhere(ctx context.Context, id model.BlobID) (bool, error)
 }
 
 // BlobDeleter removes an unreferenced, expired blob from backing storage.
@@ -148,7 +151,6 @@ type stageKey struct {
 type stageEntry struct {
 	id            model.BlobID
 	repo          [16]byte
-	seq           uint64
 	state         StageState
 	hasSize       bool
 	payloadBytes  uint64
@@ -156,6 +158,7 @@ type stageEntry struct {
 	graceUntilMS  int64
 	pins          map[string]retentionPin
 	published     bool
+	pubElem       *list.Element
 	publishedCS   model.ChangesetID
 	epoch         uint64
 	deleting      bool
@@ -196,8 +199,7 @@ type StagingLifecycle struct {
 	entries      map[stageKey]*stageEntry
 	byBlob       map[model.BlobID]map[[16]byte]*stageEntry
 	blobDeleting map[model.BlobID]chan struct{}
-	knownRepos   map[[16]byte]struct{}
-	publishedSeq uint64
+	publishedLRU *list.List
 	auth         StageAuthorizer
 	reach        ReachabilityChecker
 	deleter      BlobDeleter
@@ -236,7 +238,7 @@ func NewStagingLifecycle(auth StageAuthorizer, reach ReachabilityChecker, delete
 		entries:      make(map[stageKey]*stageEntry),
 		byBlob:       make(map[model.BlobID]map[[16]byte]*stageEntry),
 		blobDeleting: make(map[model.BlobID]chan struct{}),
-		knownRepos:   make(map[[16]byte]struct{}),
+		publishedLRU: list.New(),
 		auth:         auth,
 		reach:        reach,
 		deleter:      deleter,
@@ -332,13 +334,16 @@ func (l *StagingLifecycle) addEntryLocked(key stageKey, e *stageEntry) {
 		l.byBlob[key.id] = repoMap
 	}
 	repoMap[key.repo] = e
-	if len(l.knownRepos) < l.opts.MaxTrackedBlobs {
-		l.knownRepos[key.repo] = struct{}{}
-	}
 }
 
 func (l *StagingLifecycle) deleteEntryLocked(key stageKey) {
-	delete(l.entries, key)
+	if e, ok := l.entries[key]; ok {
+		if e.pubElem != nil {
+			l.publishedLRU.Remove(e.pubElem)
+			e.pubElem = nil
+		}
+		delete(l.entries, key)
+	}
 	if repoMap := l.byBlob[key.id]; repoMap != nil {
 		delete(repoMap, key.repo)
 		if len(repoMap) == 0 {
@@ -347,31 +352,37 @@ func (l *StagingLifecycle) deleteEntryLocked(key stageKey) {
 	}
 }
 
-// reclaimOnePublishedLocked evicts the oldest published staging entry when capacity is needed,
-// relying on durable metadata (ReachabilityChecker) for subsequent reachability checks.
-func (l *StagingLifecycle) reclaimOnePublishedLocked() bool {
-	var oldestKey stageKey
-	var oldestSeq uint64
-	found := false
-	for k, e := range l.entries {
-		if e.published && !e.deleting {
-			if !found || e.seq < oldestSeq {
-				oldestKey = k
-				oldestSeq = e.seq
-				found = true
-			}
-		}
+func (l *StagingLifecycle) markPublishedLocked(key stageKey, e *stageEntry) {
+	e.published = true
+	e.state = StagePublished
+	if e.pubElem == nil {
+		e.pubElem = l.publishedLRU.PushBack(key)
+	} else {
+		l.publishedLRU.MoveToBack(e.pubElem)
 	}
-	if !found {
-		return false
-	}
-	l.deleteEntryLocked(oldestKey)
-	return true
 }
 
-func (l *StagingLifecycle) nextSeqLocked() uint64 {
-	l.publishedSeq++
-	return l.publishedSeq
+// reclaimOnePublishedLocked evicts the oldest published staging entry in O(1)
+// when capacity is needed, relying on durable metadata (ReachabilityChecker)
+// for subsequent per-repo and global reachability checks.
+func (l *StagingLifecycle) reclaimOnePublishedLocked() bool {
+	for elem := l.publishedLRU.Front(); elem != nil; {
+		next := elem.Next()
+		key := elem.Value.(stageKey)
+		e, ok := l.entries[key]
+		if !ok || !e.published {
+			l.publishedLRU.Remove(elem)
+			elem = next
+			continue
+		}
+		if e.deleting {
+			elem = next
+			continue
+		}
+		l.deleteEntryLocked(key)
+		return true
+	}
+	return false
 }
 
 // BeginStage registers an in-progress upload for id in scope.Repository with a
@@ -435,7 +446,6 @@ func (l *StagingLifecycle) BeginStage(ctx context.Context, scope StageScope, id 
 			e = &stageEntry{
 				id:            id,
 				repo:          scope.Repository,
-				seq:           l.nextSeqLocked(),
 				state:         StageUploading,
 				uploadUntilMS: uploadUntil,
 				pins:          make(map[string]retentionPin),
@@ -459,6 +469,8 @@ func (l *StagingLifecycle) BeginStage(ctx context.Context, scope StageScope, id 
 
 // MarkUploaded transitions id to StageUploaded (preserving StagePublished if
 // already reachable) and establishes at least gracePeriod protection from now.
+// Callers staging a newly written blob should invoke BeginStage before content
+// write so concurrent deletion fencing completes prior to MarkUploaded.
 func (l *StagingLifecycle) MarkUploaded(ctx context.Context, scope StageScope, id model.BlobID, payloadBytes uint64, gracePeriod time.Duration) (StageStatus, error) {
 	if l == nil || scope.validate() != nil || id.Validate() != nil ||
 		model.ValidatePayloadLength(model.BlobKind, payloadBytes) != nil ||
@@ -506,7 +518,6 @@ func (l *StagingLifecycle) MarkUploaded(ctx context.Context, scope StageScope, i
 		e = &stageEntry{
 			id:   id,
 			repo: scope.Repository,
-			seq:  l.nextSeqLocked(),
 			pins: make(map[string]retentionPin),
 		}
 		l.addEntryLocked(key, e)
@@ -638,10 +649,8 @@ func (r *RetentionLease) Transfer(ctx context.Context, changesetID model.Changes
 		return ErrFailedPrecondition
 	}
 	delete(e.pins, r.leaseID)
-	e.published = true
-	e.state = StagePublished
+	l.markPublishedLocked(key, e)
 	e.publishedCS = changesetID
-	e.seq = l.nextSeqLocked()
 	e.epoch++
 	r.finished = true
 	return nil
@@ -794,9 +803,7 @@ func (l *StagingLifecycle) SweepExpired(ctx context.Context, scope StageScope, m
 		if reachable {
 			l.mu.Lock()
 			if e, ok := l.entries[sKey]; ok && !e.deleting {
-				e.published = true
-				e.state = StagePublished
-				e.seq = l.nextSeqLocked()
+				l.markPublishedLocked(sKey, e)
 				e.epoch++
 			}
 			l.mu.Unlock()
@@ -804,32 +811,12 @@ func (l *StagingLifecycle) SweepExpired(ctx context.Context, scope StageScope, m
 			continue
 		}
 
-		// Collect other known repositories so reclaimed published entries in another
-		// repo still protect physical backing storage before deleting.
-		l.mu.Lock()
-		var otherRepos [][16]byte
-		if len(l.byBlob[cand.id]) <= 1 {
-			for r := range l.knownRepos {
-				if r != scope.Repository {
-					otherRepos = append(otherRepos, r)
-				}
-			}
-		}
-		l.mu.Unlock()
-
-		otherReachable := false
-		for _, r := range otherRepos {
-			if err := ctx.Err(); err != nil {
-				return res, err
-			}
-			rReach, err := l.reach.IsReachable(ctx, r, cand.id)
-			if err != nil {
-				return res, err
-			}
-			if rReach {
-				otherReachable = true
-				break
-			}
+		// Bounded O(1) global durable reachability check before backing deletion:
+		// prevents deleting a shared blob published by another repo across restarts
+		// or via another node even when no other local staging entry exists.
+		anywhereReachable, err := l.reach.IsReachableAnywhere(ctx, cand.id)
+		if err != nil {
+			return res, err
 		}
 
 		checkMS, err := l.nowMillis(ctx)
@@ -865,8 +852,8 @@ func (l *StagingLifecycle) SweepExpired(ctx context.Context, scope StageScope, m
 			continue
 		}
 
-		// Keep backing blob intact if another repository still references or reaches it.
-		if otherReachable || len(l.byBlob[cand.id]) > 1 {
+		// Keep backing blob intact if any other repository still references or reaches it.
+		if anywhereReachable || len(l.byBlob[cand.id]) > 1 {
 			l.deleteEntryLocked(sKey)
 			l.mu.Unlock()
 			res.Deleted++

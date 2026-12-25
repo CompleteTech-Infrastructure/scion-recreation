@@ -56,6 +56,18 @@ func (r *stageTestReach) IsReachable(ctx context.Context, _ [16]byte, id model.B
 	return r.reachable[id], nil
 }
 
+func (r *stageTestReach) IsReachableAnywhere(ctx context.Context, id model.BlobID) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.err != nil {
+		return false, r.err
+	}
+	return r.reachable[id], nil
+}
+
 type stageTestDeleter struct {
 	mu       sync.Mutex
 	deleted  map[model.BlobID]int
@@ -556,6 +568,7 @@ func TestStagingValidationAuthzAndBounds(t *testing.T) {
 type stageRepoReach struct {
 	mu        sync.Mutex
 	reachable map[[16]byte]map[model.BlobID]bool
+	globalErr error
 }
 
 func (r *stageRepoReach) IsReachable(ctx context.Context, repo [16]byte, id model.BlobID) (bool, error) {
@@ -565,6 +578,23 @@ func (r *stageRepoReach) IsReachable(ctx context.Context, repo [16]byte, id mode
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.reachable[repo][id], nil
+}
+
+func (r *stageRepoReach) IsReachableAnywhere(ctx context.Context, id model.BlobID) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.globalErr != nil {
+		return false, r.globalErr
+	}
+	for _, m := range r.reachable {
+		if m[id] {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func TestStagingMultiRepoSharedBlobPublishedReclaimUploadTTLZeroByteAndClose(t *testing.T) {
@@ -656,6 +686,41 @@ func TestStagingMultiRepoSharedBlobPublishedReclaimUploadTTLZeroByteAndClose(t *
 	now.Add(1500)
 	if resA2, err := l.SweepExpired(context.Background(), repoA, 10); err != nil || resA2.Deleted != 1 || del.deleted[emptyID] != 0 {
 		t.Fatalf("shared backing blob deleted after repoB published entry reclaimed: res=%+v del=%+v err=%v", resA2, del.deleted, err)
+	}
+
+	// 2b. Fresh lifecycle (simulating restart or unseen repoB beyond MaxTrackedBlobs):
+	// repoB NEVER touched freshL, yet global reachability protects shared backing blob X from repoA sweep!
+	freshReach := &stageRepoReach{
+		reachable: map[[16]byte]map[model.BlobID]bool{
+			repoB.Repository: {sharedID: true},
+		},
+	}
+	freshDel := &stageTestDeleter{deleted: make(map[model.BlobID]int)}
+	freshL, err := NewStagingLifecycle(auth, freshReach, freshDel, func() (time.Time, error) {
+		return time.UnixMilli(now.Load()), nil
+	}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer freshL.Close()
+	if _, err := freshL.MarkUploaded(context.Background(), repoA, sharedID, 14, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	now.Add(1500)
+	if resFresh, err := freshL.SweepExpired(context.Background(), repoA, 10); err != nil || resFresh.Deleted != 1 || freshDel.deleted[sharedID] != 0 {
+		t.Fatalf("fresh lifecycle deleted shared blob referenced by unseen repoB: res=%+v del=%+v err=%v", resFresh, freshDel.deleted, err)
+	}
+	// Global reachability failure must fail closed without deleting backing storage.
+	otherID := stageBlobID(t, []byte("uncertain-global"))
+	if _, err := freshL.MarkUploaded(context.Background(), repoA, otherID, 16, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	now.Add(1500)
+	freshReach.mu.Lock()
+	freshReach.globalErr = ErrUnavailable
+	freshReach.mu.Unlock()
+	if _, err := freshL.SweepExpired(context.Background(), repoA, 10); !errors.Is(err, ErrUnavailable) || freshDel.deleted[otherID] != 0 {
+		t.Fatalf("global reachability error did not fail closed: del=%+v err=%v", freshDel.deleted, err)
 	}
 
 	// 3. Abandoned BeginStage upload expires after MaxUploadTTL (2s) and is physically deleted when unreferenced anywhere.
