@@ -3,6 +3,7 @@ package authz
 import (
 	"bytes"
 	"context"
+	"sort"
 
 	"canopy.local/canopy/internal/model"
 )
@@ -202,38 +203,133 @@ type pathPair struct {
 	secondary []byte
 }
 
-func (e *PathPolicyEngine) pathVisibleInOutput(principal PrincipalID, path []byte, named map[string]struct{}) bool {
-	s := e.rules[principal]
-	rights := s[""]
+type pathTrieNode struct {
+	rights   pathRights
+	children map[string]*pathTrieNode
+}
+
+func buildPathTrie(prRules map[string]pathRights) *pathTrieNode {
+	root := &pathTrieNode{rights: prRules[""]}
+	if !root.rights.permits(pathBit(PathTraverse)) || len(prRules) <= 1 {
+		return root
+	}
+	for k, r := range prRules {
+		if k == "" {
+			continue
+		}
+		cur := root
+		segStart := 0
+		for i := 0; i <= len(k); i++ {
+			if i != len(k) && k[i] != '/' {
+				continue
+			}
+			seg := k[segStart:i]
+			if cur.children == nil {
+				cur.children = make(map[string]*pathTrieNode)
+			}
+			next := cur.children[seg]
+			if next == nil {
+				next = &pathTrieNode{}
+				cur.children[seg] = next
+			}
+			cur = next
+			segStart = i + 1
+		}
+		cur.rights = r
+	}
+	return root
+}
+
+func isExactNamed(sortedNamed [][]byte, path []byte) bool {
+	if len(sortedNamed) == 0 {
+		return false
+	}
+	idx := sort.Search(len(sortedNamed), func(j int) bool {
+		return bytes.Compare(sortedNamed[j], path) >= 0
+	})
+	return idx < len(sortedNamed) && bytes.Equal(sortedNamed[idx], path)
+}
+
+func comparePrefixSlash(x, prefix []byte) int {
+	n := min(len(x), len(prefix))
+	if c := bytes.Compare(x[:n], prefix[:n]); c != 0 {
+		return c
+	}
+	if len(x) <= len(prefix) {
+		return -1
+	}
+	if x[len(prefix)] < '/' {
+		return -1
+	}
+	if x[len(prefix)] > '/' {
+		return 1
+	}
+	return 0
+}
+
+// hasNamedAtOrUnder reports whether prefix itself or a descendant prefix/...
+// is in sortedNamed. Used only for strict ancestor directory components (never
+// at the leaf i == len(path)) so naming dir/file never exempts standalone dir.
+func hasNamedAtOrUnder(sortedNamed [][]byte, prefix []byte) bool {
+	if len(sortedNamed) == 0 {
+		return false
+	}
+	if isExactNamed(sortedNamed, prefix) {
+		return true
+	}
+	idx := sort.Search(len(sortedNamed), func(j int) bool {
+		return comparePrefixSlash(sortedNamed[j], prefix) >= 0
+	})
+	return idx < len(sortedNamed) &&
+		len(sortedNamed[idx]) > len(prefix) &&
+		sortedNamed[idx][len(prefix)] == '/' &&
+		bytes.Equal(sortedNamed[idx][:len(prefix)], prefix)
+}
+
+func pathVisibleInOutputTrie(root *pathTrieNode, path []byte, sortedNamed [][]byte) bool {
+	if root == nil {
+		return false
+	}
+	rights := root.rights
 	if !rights.permits(pathBit(PathTraverse)) {
 		return false
 	}
-	_, isNamed := named[string(path)]
-	for i := 0; i < len(path); i++ {
-		if path[i] != '/' {
+	trieNode := root
+	segStart := 0
+	for i := 0; i <= len(path); i++ {
+		if i != len(path) && path[i] != '/' {
 			continue
 		}
-		if !isNamed && !rights.permits(pathBit(PathList)) {
-			return false
+		if !rights.permits(pathBit(PathList)) {
+			if i < len(path) {
+				if !hasNamedAtOrUnder(sortedNamed, path[:i]) {
+					return false
+				}
+			} else if !isExactNamed(sortedNamed, path) {
+				return false
+			}
 		}
-		rights = rights.with(s[string(path[:i])])
-		if !rights.permits(pathBit(PathTraverse)) {
-			return false
+		if trieNode != nil {
+			trieNode = trieNode.children[string(path[segStart:i])]
+			if trieNode != nil {
+				rights = rights.with(trieNode.rights)
+			}
+		}
+		if i < len(path) {
+			if !rights.permits(pathBit(PathTraverse)) {
+				return false
+			}
+			segStart = i + 1
 		}
 	}
-	if !isNamed && !rights.permits(pathBit(PathList)) {
-		return false
-	}
-	rights = rights.with(s[string(path)])
 	return rights.permits(pathBit(PathRead))
 }
 
-// filterPathPairs snapshots at most one bounded discovery batch (capped by
-// MaxSourceDiscoveryEntries and MaxSourceDiscoveryBytes before allocation/locking),
-// checks repository/policy head and identity twice, and filters rows in a single
-// root-to-leaf walk requiring PathList on every parent unless exact-named.
-// Public caps (state) apply to visible rows only; consumed records how many
-// entries from the input batch were evaluated so callers can continue cleanly.
+// filterPathPairs snapshots at most one bounded discovery batch (checking input
+// bounds before cloning/allocating/locking), checks repository/policy head and
+// identity twice, and filters rows in a single linear O(len) root-to-leaf trie
+// walk. Public caps (state) apply to visible rows only; consumed records how
+// many entries from the input batch were evaluated so callers can continue.
 func (e *PathPolicyEngine) filterPathPairs(ctx context.Context, identity Identity,
 	scope RepositoryScope, version uint64, required uint8, namedPaths [][]byte,
 	state *SourceOutputState, count int, itemAt func(int) pathPair) ([]pathPair, int, PathDecision, error) {
@@ -250,17 +346,24 @@ func (e *PathPolicyEngine) filterPathPairs(ctx context.Context, identity Identit
 		state.VisibleBytes < 0 || state.VisibleBytes > MaxSourceAccessBytes {
 		return deny()
 	}
-	var named map[string]struct{}
+	var sortedNamed [][]byte
 	if len(namedPaths) > 0 {
-		named = make(map[string]struct{}, len(namedPaths))
+		sortedNamed = make([][]byte, 0, len(namedPaths))
 		namedRem := MaxSourceAccessBytes
 		for _, p := range namedPaths {
-			if ctx.Err() != nil || model.ValidatePath(p) != nil || len(p) > namedRem {
+			if ctx.Err() != nil || len(p) == 0 || uint64(len(p)) > model.MaxPathBytes || len(p) > namedRem {
 				return deny()
 			}
-			namedRem -= len(p)
-			named[string(p)] = struct{}{}
+			cp := bytes.Clone(p)
+			if model.ValidatePath(cp) != nil {
+				return deny()
+			}
+			namedRem -= len(cp)
+			sortedNamed = append(sortedNamed, cp)
 		}
+		sort.Slice(sortedNamed, func(i, j int) bool {
+			return bytes.Compare(sortedNamed[i], sortedNamed[j]) < 0
+		})
 	}
 
 	batchCap := min(count, MaxSourceDiscoveryEntries)
@@ -271,27 +374,35 @@ func (e *PathPolicyEngine) filterPathPairs(ctx context.Context, identity Identit
 			return deny()
 		}
 		rawPair := itemAt(i)
-		p := bytes.Clone(rawPair.primary)
-		var sec []byte
-		if rawPair.hasSecond {
-			sec = bytes.Clone(rawPair.secondary)
-		} else if len(rawPair.secondary) != 0 {
+		if !rawPair.hasSecond && len(rawPair.secondary) != 0 {
 			return deny()
 		}
-		if model.ValidatePath(p) != nil || (rawPair.hasSecond && model.ValidatePath(sec) != nil) {
+		if len(rawPair.primary) == 0 || uint64(len(rawPair.primary)) > model.MaxPathBytes {
 			return deny()
 		}
-		need := len(p) + len(sec)
+		if rawPair.hasSecond && (len(rawPair.secondary) == 0 || uint64(len(rawPair.secondary)) > model.MaxPathBytes) {
+			return deny()
+		}
+		need := len(rawPair.primary) + len(rawPair.secondary)
 		if need > discRem {
 			if len(snapshot) == 0 {
 				return deny()
 			}
 			break
 		}
+		p := bytes.Clone(rawPair.primary)
+		var sec []byte
+		if rawPair.hasSecond {
+			sec = bytes.Clone(rawPair.secondary)
+		}
+		if model.ValidatePath(p) != nil || (rawPair.hasSecond && model.ValidatePath(sec) != nil) {
+			return deny()
+		}
 		discRem -= need
 		snapshot = append(snapshot, pathPair{primary: p, hasSecond: rawPair.hasSecond, secondary: sec})
 	}
 	consumed := len(snapshot)
+	rootTrie := buildPathTrie(e.rules[identity.Principal])
 
 	r := e.repository
 	r.mu.RLock()
@@ -310,8 +421,8 @@ func (e *PathPolicyEngine) filterPathPairs(ctx context.Context, identity Identit
 		if ctx.Err() != nil {
 			return deny()
 		}
-		ok := e.pathVisibleInOutput(identity.Principal, pair.primary, named)
-		if pair.hasSecond && !e.pathVisibleInOutput(identity.Principal, pair.secondary, named) {
+		ok := pathVisibleInOutputTrie(rootTrie, pair.primary, sortedNamed)
+		if pair.hasSecond && !pathVisibleInOutputTrie(rootTrie, pair.secondary, sortedNamed) {
 			ok = false
 		}
 		if ok {

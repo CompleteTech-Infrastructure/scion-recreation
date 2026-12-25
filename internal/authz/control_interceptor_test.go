@@ -532,12 +532,74 @@ func TestDiffAuthorizationAndOutputFiltering(t *testing.T) {
 	if err != nil || !nestedDec.Allowed || nestedConsumed != 2 || len(nestedVis) != 1 || !bytes.Equal(nestedVis[0].Path, []byte("public/ok")) {
 		t.Fatalf("nested unlisted ancestor leaked: %+v consumed=%d %+v %v", nestedVis, nestedConsumed, nestedDec, err)
 	}
-	// Single entry larger than MaxSourceDiscoveryBytes fails closed before processing.
+	// Single entry larger than MaxPathBytes / MaxSourceDiscoveryBytes fails closed before cloning.
 	oversizedEntry := []authz.DiffOutputEntry{{Path: append([]byte("public/"), bytes.Repeat([]byte("z"), authz.MaxSourceDiscoveryBytes+1)...)}}
 	if out, c, d, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, nil, oversizedEntry); out != nil || c != 0 || d.Allowed {
 		t.Fatalf("oversized single entry not rejected: out=%v c=%d d=%+v err=%v", out, c, d, err)
 	} else {
 		assertUniformDenied(t, err)
+	}
+
+	// Valid <= 65,535-byte paths totaling > MaxSourceDiscoveryBytes split into bounded batches cleanly.
+	maxHiddenRow := append([]byte("secret/"), bytes.Repeat([]byte("m"), 59993)...)
+	maxHiddenBatch := make([]authz.DiffOutputEntry, 0, 21)
+	for i := 0; i < 20; i++ {
+		maxHiddenBatch = append(maxHiddenBatch, authz.DiffOutputEntry{Path: maxHiddenRow})
+	}
+	maxHiddenBatch = append(maxHiddenBatch, authz.DiffOutputEntry{Path: []byte("public/big-tail")})
+	var maxVis []authz.DiffOutputEntry
+	maxState := &authz.SourceOutputState{}
+	maxBatches := 0
+	for rem := maxHiddenBatch; len(rem) > 0; {
+		bVis, consumed, d, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false, nil, maxState, rem)
+		if err != nil || !d.Allowed || consumed <= 0 || consumed >= len(maxHiddenBatch) {
+			t.Fatalf("valid max-path byte batch failed: consumed=%d d=%+v err=%v", consumed, d, err)
+		}
+		maxBatches++
+		maxVis = append(maxVis, bVis...)
+		rem = rem[consumed:]
+	}
+	if maxBatches != 2 || len(maxVis) != 1 || !bytes.Equal(maxVis[0].Path, []byte("public/big-tail")) {
+		t.Fatalf("valid max-path batch mismatch: batches=%d vis=%+v", maxBatches, maxVis)
+	}
+
+	// Known ancestor dir from namedPaths ("dir/new") with ROOT lacking PathList and dir allowing PathList
+	// allows sibling dir/old, rejects standalone "dir", and rejects unrelated "other/old" (including "dir-a/new" prefix neighbor).
+	eKnownDir, err := authz.NewPathPolicy(authz.PathPolicy{Scope: scope, Rules: []authz.PathRule{
+		pathRule(authz.PathSelector{Root: true}, []authz.PathAction{authz.PathTraverse}, nil),
+		pathRule(pathSelection("dir"), []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}, nil),
+		pathRule(pathSelection("other"), []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}, nil),
+	}}, rNoList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	knownVis, knownConsumed, knownDec, err := eKnownDir.FilterDiffEntries(context.Background(), id, scope, 0, false, false,
+		[][]byte{[]byte("dir-a/new"), []byte("dir/new")}, nil,
+		[]authz.DiffOutputEntry{
+			{Path: []byte("dir/new"), HasOldPath: true, OldPath: []byte("dir/old")},
+			{Path: []byte("dir")},
+			{Path: []byte("dir/new"), HasOldPath: true, OldPath: []byte("other/old")},
+		})
+	if err != nil || !knownDec.Allowed || knownConsumed != 3 || len(knownVis) != 1 || !bytes.Equal(knownVis[0].OldPath, []byte("dir/old")) {
+		t.Fatalf("known parent dir sibling diff mismatch: vis=%+v consumed=%d dec=%+v err=%v", knownVis, knownConsumed, knownDec, err)
+	}
+	// Prefix neighbor "dir-a/new" alone must NOT unlock "dir/old".
+	neighVis, _, neighDec, err := eKnownDir.FilterDiffEntries(context.Background(), id, scope, 0, false, false,
+		[][]byte{[]byte("dir-a/new")}, nil,
+		[]authz.DiffOutputEntry{{Path: []byte("dir/old")}})
+	if err != nil || !neighDec.Allowed || len(neighVis) != 0 {
+		t.Fatalf("prefix neighbor leaked dir/old: vis=%+v dec=%+v err=%v", neighVis, neighDec, err)
+	}
+
+	// Deep max-component max-length valid path (1024 components) evaluates linearly without quadratic prefix hashing.
+	deepSeg := append(bytes.Repeat([]byte("a"), 59), '/')
+	deepPath := append(bytes.Repeat(deepSeg, 1022), 'z')
+	deepFull := append([]byte("public/"), deepPath...)
+	deepVis, deepConsumed, deepDec, err := e.FilterDiffEntries(context.Background(), id, scope, 0, false, false,
+		[][]byte{deepFull}, nil,
+		[]authz.DiffOutputEntry{{Path: deepFull}})
+	if err != nil || !deepDec.Allowed || deepConsumed != 1 || len(deepVis) != 1 {
+		t.Fatalf("deep path filter failed: vis=%d consumed=%d dec=%+v err=%v", len(deepVis), deepConsumed, deepDec, err)
 	}
 
 	// All-hidden diff must be indistinguishable from an empty diff.
@@ -652,6 +714,24 @@ func TestHistoryAuthorizationAndHistoricalRevisionFiltering(t *testing.T) {
 		})
 	if err != nil || !nestedHistDec.Allowed || nestedHistConsumed != 2 || len(nestedHistVis) != 1 || !bytes.Equal(nestedHistVis[0].Path, []byte("public/ok")) {
 		t.Fatalf("nested unlisted history SourcePath leaked: vis=%+v consumed=%d dec=%+v err=%v", nestedHistVis, nestedHistConsumed, nestedHistDec, err)
+	}
+	eHistKnownDir, err := authz.NewPathPolicy(authz.PathPolicy{Scope: scope, Rules: []authz.PathRule{
+		pathRule(authz.PathSelector{Root: true}, []authz.PathAction{authz.PathTraverse}, nil),
+		pathRule(pathSelection("dir"), []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}, nil),
+		pathRule(pathSelection("other"), []authz.PathAction{authz.PathTraverse, authz.PathList, authz.PathRead}, nil),
+	}}, rHist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	histKnownVis, histKnownConsumed, histKnownDec, err := eHistKnownDir.FilterHistoryEntries(context.Background(), id, scope, 0, false,
+		[][]byte{[]byte("dir/new")}, nil,
+		[]authz.HistoryOutputEntry{
+			{Path: []byte("dir/new"), HasSourcePath: true, SourcePath: []byte("dir/old")},
+			{Path: []byte("dir")},
+			{Path: []byte("dir/new"), HasSourcePath: true, SourcePath: []byte("other/old")},
+		})
+	if err != nil || !histKnownDec.Allowed || histKnownConsumed != 3 || len(histKnownVis) != 1 || !bytes.Equal(histKnownVis[0].SourcePath, []byte("dir/old")) {
+		t.Fatalf("known parent dir sibling history mismatch: vis=%+v consumed=%d dec=%+v err=%v", histKnownVis, histKnownConsumed, histKnownDec, err)
 	}
 }
 
