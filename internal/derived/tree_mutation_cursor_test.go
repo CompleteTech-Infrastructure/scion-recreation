@@ -558,6 +558,9 @@ func TestStoredTreeMutationFailuresAreStickyAndZeroRoot(t *testing.T) {
 				if p2, err2 := c.Advance(context.Background(), mutQuantum(1)); err2 != err || p2.Completed || p2.CandidateRoot != (derived.TreePageID{}) {
 					t.Fatalf("multiQuantumActionsLimit not sticky: %+v err=%v", p2, err2)
 				}
+				if spy.reads != 2 || spy.writes != 0 {
+					t.Fatalf("multiQuantumActionsLimit IO mismatch: %d/%d", spy.reads, spy.writes)
+				}
 				return
 			case "terminalsLimit":
 				limits.Terminals = 1
@@ -583,6 +586,9 @@ func TestStoredTreeMutationFailuresAreStickyAndZeroRoot(t *testing.T) {
 				}
 				if p2, err2 := c.Advance(context.Background(), mutQuantum(1)); err2 != err || p2.Completed || p2.CandidateRoot != (derived.TreePageID{}) {
 					t.Fatalf("multiQuantumBytesReserveLimit not sticky: %+v err=%v", p2, err2)
+				}
+				if spy.reads != 2 || spy.writes != 1 {
+					t.Fatalf("multiQuantumBytesReserveLimit IO mismatch: %d/%d", spy.reads, spy.writes)
 				}
 				return
 			case "depthLimit":
@@ -656,6 +662,14 @@ func TestStoredTreeMutationRetryAfterFailureReusesStagedPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, wantDID, err := derived.EncodeTreePageAt(derived.UnlinkedTreePage{Label: []byte("d"), Tag: byte(model.SetExecutable), Blob: b1}, []byte("a/b/c"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wantCID, err := derived.EncodeTreePageAt(derived.UnlinkedTreePage{Label: []byte("c"), Tag: 4, Directory: wantDID}, []byte("a/b"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for _, mode := range []string{"cancelMidBuild", "limitMidBuild"} {
 		t.Run(mode, func(t *testing.T) {
@@ -692,6 +706,9 @@ func TestStoredTreeMutationRetryAfterFailureReusesStagedPages(t *testing.T) {
 			if !errors.Is(err, wantErr) || p1.Completed || p1.CandidateRoot != (derived.TreePageID{}) || spy.writes != 2 || len(stagedByC1) != 2 {
 				t.Fatalf("expected partial-write %v with 2 writes: %+v err=%v writes=%d staged=%d", wantErr, p1, err, spy.writes, len(stagedByC1))
 			}
+			if stagedByC1[0] == stagedByC1[1] || stagedByC1[0] != wantDID || stagedByC1[1] != wantCID {
+				t.Fatalf("expected bottom-up [dID,cID]=[%x,%x], got [%x,%x]", wantDID, wantCID, stagedByC1[0], stagedByC1[1])
+			}
 			for _, id := range stagedByC1 {
 				if _, ok := oracleAdded[id]; !ok {
 					t.Fatalf("staged ID %x not in oracleAdded", id)
@@ -701,8 +718,8 @@ func TestStoredTreeMutationRetryAfterFailureReusesStagedPages(t *testing.T) {
 				t.Fatalf("failed cursor not sticky: %+v err=%v", pSticky, errSticky)
 			}
 
-			// Record inodes of the exact 2 staged candidate pages before reopening and retrying.
-			partialInodes := make(map[derived.TreePageID]os.FileInfo, len(stagedByC1))
+			// Record inodes of the exact 2 distinct staged candidate pages before reopening and retrying.
+			partialInodes := make(map[derived.TreePageID]os.FileInfo, 2)
 			for _, id := range stagedByC1 {
 				rawID, _ := id.MarshalBinary()
 				info, err := os.Stat(filepath.Join(dir, "candidate-tree-v1-"+hex.EncodeToString(rawID)))
@@ -710,6 +727,9 @@ func TestStoredTreeMutationRetryAfterFailureReusesStagedPages(t *testing.T) {
 					t.Fatal(err)
 				}
 				partialInodes[id] = info
+			}
+			if len(partialInodes) != 2 {
+				t.Fatalf("expected 2 distinct partial inodes, got %d", len(partialInodes))
 			}
 
 			// Close and reopen real Staging, then retry with a fresh spied cursor.
