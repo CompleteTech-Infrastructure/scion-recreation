@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -264,10 +265,26 @@ func (a *PostgresAuthorizer) RequirePath(ctx context.Context, tx pgx.Tx, scope m
 	return entry.guard.RequirePath(ctx, tx, scope, intent, selection, action)
 }
 
+func dbTxPointer(tx pgx.Tx) bool {
+	if tx == nil {
+		return false
+	}
+	v := reflect.ValueOf(tx)
+	if !v.IsValid() || v.Kind() != reflect.Pointer || v.IsNil() {
+		return false
+	}
+	t := v.Type().Elem()
+	return t.PkgPath() == "github.com/jackc/pgx/v5" && t.Name() == "dbTx"
+}
+
 // FinalizeIntent re-verifies transaction binding, shared fences and clock
 // expiry immediately before commit, then closes and releases the guard slot.
 func (a *PostgresAuthorizer) FinalizeIntent(ctx context.Context, tx pgx.Tx, scope metadata.Scope, intent metadata.OperationIntent) error {
-	if a == nil || a.store == nil || a.closed.Load() || !currentRealTx(tx) || intent.Validate() != nil || intent.Repository() != scope.Repository {
+	if a == nil || a.store == nil || a.closed.Load() {
+		return metadata.ErrPermissionDenied
+	}
+	if !currentRealTx(tx) {
+		a.ReleaseIntent(tx)
 		return metadata.ErrPermissionDenied
 	}
 	a.pruneGuards(tx, tx.Conn())
@@ -285,9 +302,9 @@ func (a *PostgresAuthorizer) FinalizeIntent(ctx context.Context, tx pgx.Tx, scop
 }
 
 // ReleaseIntent explicitly closes and releases the tracked guard for tx on
-// caller rollback or cleanup paths that do not call FinalizeIntent.
+// caller rollback, commit, or cleanup paths that do not call FinalizeIntent.
 func (a *PostgresAuthorizer) ReleaseIntent(tx pgx.Tx) {
-	if a == nil || !currentRealTx(tx) {
+	if a == nil || !dbTxPointer(tx) {
 		return
 	}
 	a.mu.Lock()

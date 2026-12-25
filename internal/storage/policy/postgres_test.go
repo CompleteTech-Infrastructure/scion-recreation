@@ -267,6 +267,18 @@ func TestPostgresAuthorizerValidationAndLegacyBoundaries(t *testing.T) {
 	if err := fix.auth.FinalizeIntent(subCtx, txCancel2, scope, statusIntent); !errors.Is(err, metadata.ErrPermissionDenied) {
 		t.Fatalf("canceled FinalizeIntent: %v", err)
 	}
+	txDeadline := guardTx(t, fix.mgmt, pgx.TxOptions{})
+	defer txDeadline.Rollback(context.Background())
+	shortCtx, shortCancel := context.WithTimeout(writerCtx, 150*time.Millisecond)
+	defer shortCancel()
+	if err := fix.auth.RecheckIntent(shortCtx, txDeadline, scope, statusIntent); err != nil {
+		t.Fatal(err)
+	}
+	<-shortCtx.Done()
+	if err := fix.auth.RequirePath(shortCtx, txDeadline, scope, statusIntent, authz.PathSelector{Path: []byte("a/file")}, authz.PathRead); err == nil {
+		t.Fatal("same-ctx expired RequirePath succeeded")
+	}
+	fix.auth.ReleaseIntent(txDeadline)
 
 	// Closed Store/PostgresAuthorizer fails closed.
 	closedAuth, err := NewPostgresAuthorizer(fix.store)
@@ -403,6 +415,33 @@ func TestPostgresAuthorizerIntentPathsAndCapabilities(t *testing.T) {
 		}
 		if err := fix.auth.FinalizeIntent(writerCtx, txMis3, writerScope, pubIntent); !errors.Is(err, metadata.ErrPermissionDenied) {
 			t.Fatalf("mixed legacy Recheck did not poison guard: %v", err)
+		}
+
+		// Invalid/zero intent or wrong repository on FinalizeIntent must consume/poison the guard.
+		txMis4 := guardTx(t, fix.mgmt, pgx.TxOptions{})
+		defer txMis4.Rollback(context.Background())
+		if err := fix.auth.RecheckIntent(writerCtx, txMis4, writerScope, pubIntent); err != nil {
+			t.Fatal(err)
+		}
+		if err := fix.auth.FinalizeIntent(writerCtx, txMis4, writerScope, metadata.OperationIntent{}); !errors.Is(err, metadata.ErrPermissionDenied) {
+			t.Fatalf("zero intent FinalizeIntent: %v", err)
+		}
+		if err := fix.auth.FinalizeIntent(writerCtx, txMis4, writerScope, pubIntent); !errors.Is(err, metadata.ErrPermissionDenied) {
+			t.Fatalf("zero intent FinalizeIntent left active guard reusable: %v", err)
+		}
+
+		txMis5 := guardTx(t, fix.mgmt, pgx.TxOptions{})
+		defer txMis5.Rollback(context.Background())
+		if err := fix.auth.RecheckIntent(writerCtx, txMis5, writerScope, pubIntent); err != nil {
+			t.Fatal(err)
+		}
+		wrongRepoScope := writerScope
+		wrongRepoScope.Repository[0] ^= 0xff
+		if err := fix.auth.FinalizeIntent(writerCtx, txMis5, wrongRepoScope, pubIntent); !errors.Is(err, metadata.ErrPermissionDenied) {
+			t.Fatalf("wrong repo FinalizeIntent: %v", err)
+		}
+		if err := fix.auth.FinalizeIntent(writerCtx, txMis5, writerScope, pubIntent); !errors.Is(err, metadata.ErrPermissionDenied) {
+			t.Fatalf("wrong repo FinalizeIntent left active guard reusable: %v", err)
 		}
 	})
 	// Sticky denial check after explicit deny precedence (a/private denies a/private/docs/x).
@@ -741,6 +780,85 @@ func TestPostgresAuthorizerPrunesEndedTxsAndBacksOpenPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestPostgresAuthorizerReleaseIntentAfterRollbackMaxOps1(t *testing.T) {
+	fix := setupPostgresAuthorizerFixture(t, 1)
+	readerCtx, err := fix.store.Authenticate(context.Background(), fix.reader.Identity, fix.reader.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := fix.store.MetadataScope(readerCtx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := metadata.NewPublicationStatusIntent(readerCtx, scope, "release-maxops1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate caller registering `defer auth.ReleaseIntent(tx)` BEFORE `defer tx.Rollback(ctx)`,
+	// so Rollback closes tx before ReleaseIntent executes, across distinct connections.
+	for i := 0; i < 4; i++ {
+		conn, err := pgx.Connect(context.Background(), fix.mgmt.dsn(fix.mgmt.roles.Serving))
+		if err != nil {
+			t.Fatal(err)
+		}
+		func() {
+			defer conn.Close(context.Background())
+			tx, err := conn.Begin(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fix.auth.ReleaseIntent(tx)
+			defer tx.Rollback(context.Background())
+			if err := fix.auth.RecheckIntent(readerCtx, tx, scope, intent); err != nil {
+				t.Fatalf("rollback iteration %d RecheckIntent (slot leaked?): %v", i, err)
+			}
+		}()
+	}
+
+	// Also verify ReleaseIntent after Commit frees the single slot for a distinct connection.
+	conn1, err := pgx.Connect(context.Background(), fix.mgmt.dsn(fix.mgmt.roles.Serving))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn1.Close(context.Background())
+	tx1, err := conn1.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fix.auth.RecheckIntent(readerCtx, tx1, scope, intent); err != nil {
+		_ = tx1.Rollback(context.Background())
+		t.Fatal(err)
+	}
+	if err := tx1.Commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fix.auth.ReleaseIntent(tx1)
+
+	conn2, err := pgx.Connect(context.Background(), fix.mgmt.dsn(fix.mgmt.roles.Serving))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close(context.Background())
+	tx2, err := conn2.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fix.auth.ReleaseIntent(tx2)
+	defer tx2.Rollback(context.Background())
+	if err := fix.auth.RecheckIntent(readerCtx, tx2, scope, intent); err != nil {
+		t.Fatalf("RecheckIntent on distinct connection after Commit+ReleaseIntent failed: %v", err)
+	}
+	fix.auth.ReleaseIntent(tx2)
+	if err := fix.auth.Authorize(readerCtx, scope, "read"); err != nil {
+		t.Fatalf("Authorize after ReleaseIntent failed (slot leaked?): %v", err)
+	}
+
+	// ReleaseIntent on nil or unhashable custom pgx.Tx must safely no-op without panic.
+	fix.auth.ReleaseIntent(nil)
+	fix.auth.ReleaseIntent(unhashableFakeTx{})
 }
 
 func TestPostgresAuthorizerConcurrentRaceNoDataRace(t *testing.T) {
