@@ -905,3 +905,83 @@ func TestRegionalCacheEndToEndWithObjectServiceTierRegional(t *testing.T) {
 		t.Fatalf("expected 1 coalesced upstream call across concurrent + warm gRPC calls, got %d", got)
 	}
 }
+
+func TestRegionalCacheCoalescedMissesRaceWithClose(t *testing.T) {
+	ctx := context.Background()
+	for iter := 0; iter < 8; iter++ {
+		store, err := OpenStore("", Options{
+			MaxMemoryBytes: 64 << 10,
+			MaxObjectBytes: 64 << 10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, frame := makeCanonicalBlob(t, []byte(fmt.Sprintf("close-race-%d", iter)))
+		entered := make(chan struct{})
+		up := &fakeUpstreamStore{
+			objects: map[model.TypedID]func(context.Context, []objectsv1.StorageCodec) (objectrpc.StoredObject, error){
+				id.TypedID(): func(fetchCtx context.Context, _ []objectsv1.StorageCodec) (objectrpc.StoredObject, error) {
+					select {
+					case entered <- struct{}{}:
+					default:
+					}
+					select {
+					case <-fetchCtx.Done():
+						return objectrpc.StoredObject{}, fetchCtx.Err()
+					case <-time.After(15 * time.Millisecond):
+						return objectrpc.StoredObject{
+							Envelope: makeTestEnvelope(id.TypedID(), objectsv1.ObjectKind_RAW_BLOB, objectsv1.StorageCodec_CODEC_RAW, frame, frame),
+							Reader:   io.NopCloser(bytes.NewReader(frame)),
+						}, nil
+					}
+				},
+			},
+		}
+		rc, err := NewRegionalCache(store, up, RegionalConfig{
+			MaxObjectBytes:           64 << 10,
+			MaxChunkBytes:            4096,
+			MaxConcurrentMisses:      4,
+			MaxWaitersPerMiss:        32,
+			MaxTotalPendingWaiters:   64,
+			MaxUpstreamRequests:      16,
+			MaxUpstreamBytes:         64 << 10,
+			MaxInFlightUpstreamBytes: 64 << 10,
+		})
+		if err != nil {
+			_ = store.Close()
+			t.Fatal(err)
+		}
+
+		const callers = 16
+		var wg sync.WaitGroup
+		wg.Add(callers)
+		for g := 0; g < callers; g++ {
+			go func() {
+				defer wg.Done()
+				so, err := rc.OpenObject(ctx, objectsv1.ObjectKind_RAW_BLOB, id.TypedID(), nil)
+				if err == nil {
+					_, _ = io.ReadAll(so.Reader)
+					_ = so.Reader.Close()
+				}
+			}()
+		}
+		<-entered
+		_ = rc.Close()
+		wg.Wait()
+
+		if err := rc.Close(); err != nil {
+			_ = store.Close()
+			t.Fatalf("iter %d: final Close failed: %v", iter, err)
+		}
+		rc.mu.Lock()
+		leaked := len(rc.inflight) != 0 || rc.totalWaiters != 0 || rc.inFlightMisses != 0 || rc.inFlightBytes != 0
+		rc.mu.Unlock()
+		if leaked {
+			_ = store.Close()
+			t.Fatalf("iter %d: leaked inflight state after Close", iter)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

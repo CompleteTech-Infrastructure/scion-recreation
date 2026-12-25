@@ -154,8 +154,6 @@ func (r *RegionalCache) Close() error {
 		return nil
 	}
 	r.closing = true
-	r.lifeMu.Unlock()
-
 	r.mu.Lock()
 	for _, call := range r.inflight {
 		if call.cancel != nil {
@@ -163,13 +161,12 @@ func (r *RegionalCache) Close() error {
 		}
 	}
 	r.mu.Unlock()
-
-	r.lifeMu.Lock()
-	defer r.lifeMu.Unlock()
 	if r.active != 0 {
+		r.lifeMu.Unlock()
 		return ErrBusy
 	}
 	r.closed = true
+	r.lifeMu.Unlock()
 	return nil
 }
 
@@ -336,24 +333,32 @@ func (r *RegionalCache) resolveVerifiedFrame(ctx context.Context, kind objectsv1
 func (r *RegionalCache) fetchCoalesced(ctx context.Context, key missKey, codecs []objectsv1.StorageCodec) ([]byte, error) {
 	now := r.cfg.Clock()
 
+	r.lifeMu.Lock()
+	if r.closed || r.closing {
+		r.lifeMu.Unlock()
+		return nil, ErrClosed
+	}
 	r.mu.Lock()
 	r.stats.Misses++
 	if call, ok := r.inflight[key]; ok && !call.abandoned {
 		if call.waiters >= r.cfg.MaxWaitersPerMiss || r.totalWaiters >= r.cfg.MaxTotalPendingWaiters {
 			r.stats.BudgetRejections++
 			r.mu.Unlock()
+			r.lifeMu.Unlock()
 			return nil, ErrResourceExhausted
 		}
 		call.waiters++
 		r.totalWaiters++
 		r.stats.CoalescedHits++
 		r.mu.Unlock()
+		r.lifeMu.Unlock()
 		return r.awaitMiss(ctx, call)
 	}
 
 	if r.totalWaiters >= r.cfg.MaxTotalPendingWaiters || r.inFlightMisses >= r.cfg.MaxConcurrentMisses {
 		r.stats.BudgetRejections++
 		r.mu.Unlock()
+		r.lifeMu.Unlock()
 		return nil, ErrResourceExhausted
 	}
 	r.refreshWindowLocked(now)
@@ -362,6 +367,7 @@ func (r *RegionalCache) fetchCoalesced(ctx context.Context, key missKey, codecs 
 		r.inFlightBytes >= r.cfg.MaxInFlightUpstreamBytes {
 		r.stats.BudgetRejections++
 		r.mu.Unlock()
+		r.lifeMu.Unlock()
 		return nil, ErrResourceExhausted
 	}
 
@@ -375,14 +381,8 @@ func (r *RegionalCache) fetchCoalesced(ctx context.Context, key missKey, codecs 
 	r.inflight[key] = call
 	r.totalWaiters++
 	r.inFlightMisses++
-	r.mu.Unlock()
-
-	r.lifeMu.Lock()
-	if r.closed || r.closing {
-		r.lifeMu.Unlock()
-		return nil, ErrClosed
-	}
 	r.active++
+	r.mu.Unlock()
 	r.lifeMu.Unlock()
 
 	go r.runUpstreamFetch(fetchCtx, call, codecs)
