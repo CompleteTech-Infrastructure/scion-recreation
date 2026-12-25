@@ -781,16 +781,16 @@ func TestReadObservedFilesNoFollowMissingAndBounds(t *testing.T) {
 		t.Fatalf("file-to-dir mutation err=%v, want ErrStatusInput", err)
 	}
 
-	// 5. Stale symlink replaced by regular/dir before Readlinkat returns ErrStatusInput (mapped EINVAL).
+	// 5. Stale symlink replaced by regular/dir before Readlink returns ErrStatusInput (mapped EINVAL).
 	if err := os.WriteFile(filepath.Join(rootDirSwap, "project", "not-a-link"), []byte("x"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	dirF, err := os.Open(filepath.Join(rootDirSwap, "project"))
+	dirRoot, err := os.OpenRoot(filepath.Join(rootDirSwap, "project"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dirF.Close()
-	if _, err := readlinkatBounded(int(dirF.Fd()), "not-a-link", 1024); !errors.Is(err, ErrStatusInput) {
-		t.Fatalf("readlinkat on non-symlink err=%v, want ErrStatusInput", err)
+	defer dirRoot.Close()
+	if _, err := readlinkRootBounded(dirRoot, "not-a-link", 1024); !errors.Is(err, ErrStatusInput) {
+		t.Fatalf("readlink on non-symlink err=%v, want ErrStatusInput", err)
 	}
 }

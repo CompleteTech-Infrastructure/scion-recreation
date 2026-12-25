@@ -8,12 +8,12 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"syscall"
 
 	"canopy.local/canopy/internal/derived"
 	"canopy.local/canopy/internal/model"
 	"canopy.local/canopy/internal/query"
 	storage "canopy.local/canopy/internal/storage/metadata"
-	"golang.org/x/sys/unix"
 )
 
 var ErrStatusInput = errors.New("invalid workspace status snapshot")
@@ -546,11 +546,25 @@ func ReadObservedFiles(ctx context.Context, root string, binding Manifest, entri
 	if err != nil {
 		return nil, err
 	}
-	rootFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	rootInfo, err := os.Lstat(root)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = unix.Close(rootFD) }()
+	if !rootInfo.IsDir() {
+		return nil, ErrStatusInput
+	}
+	rootDir, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rootDir.Close() }()
+	dotInfo, err := rootDir.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	if !dotInfo.IsDir() || !os.SameFile(rootInfo, dotInfo) {
+		return nil, ErrStatusInput
+	}
 
 	var usedEntries, usedPathBytes, usedPayload uint64
 	var out []ObservedFile
@@ -574,7 +588,7 @@ func ReadObservedFiles(ctx context.Context, root string, binding Manifest, entri
 			continue
 		}
 
-		obs, err := readObservedEntryNoFollow(ctx, rootFD, entry.Path, budget.PayloadBytes-usedPayload)
+		obs, err := readObservedEntryNoFollow(ctx, rootDir, entry.Path, budget.PayloadBytes-usedPayload)
 		if err != nil {
 			return nil, err
 		}
@@ -588,48 +602,82 @@ func ReadObservedFiles(ctx context.Context, root string, binding Manifest, entri
 	return out, nil
 }
 
-func readObservedEntryNoFollow(ctx context.Context, rootFD int, path model.Path, remPayload uint64) (ObservedFile, error) {
+func readObservedEntryNoFollow(ctx context.Context, rootDir *os.Root, path model.Path, remPayload uint64) (ObservedFile, error) {
 	parts := strings.Split(string(path.Bytes()), "/")
-	curFD := rootFD
-	for i := 0; i < len(parts)-1; i++ {
-		nextFD, err := unix.Openat(curFD, parts[i], unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		if curFD != rootFD {
-			_ = unix.Close(curFD)
+	curRoot := rootDir
+	defer func() {
+		if curRoot != rootDir {
+			_ = curRoot.Close()
 		}
+	}()
+	for i := 0; i < len(parts)-1; i++ {
+		part := parts[i]
+		lstatInfo, err := curRoot.Lstat(part)
 		if err != nil {
-			if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
 				return ObservedFile{}, ErrStatusInput
 			}
 			return ObservedFile{}, err
 		}
-		curFD = nextFD
-	}
-	defer func() {
-		if curFD != rootFD {
-			_ = unix.Close(curFD)
+		if !lstatInfo.IsDir() {
+			return ObservedFile{}, ErrStatusInput
 		}
-	}()
+		nextRoot, err := curRoot.OpenRoot(part)
+		if err != nil {
+			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+				return ObservedFile{}, ErrStatusInput
+			}
+			return ObservedFile{}, err
+		}
+		if curRoot != rootDir {
+			_ = curRoot.Close()
+		}
+		curRoot = nextRoot
+		dotInfo, err := curRoot.Stat(".")
+		if err != nil {
+			return ObservedFile{}, err
+		}
+		if !dotInfo.IsDir() || !os.SameFile(lstatInfo, dotInfo) {
+			return ObservedFile{}, ErrStatusInput
+		}
+	}
 
 	leaf := parts[len(parts)-1]
-	fd, err := unix.Openat(curFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	lstatInfo, err := curRoot.Lstat(leaf)
 	if err != nil {
-		if errors.Is(err, unix.ELOOP) {
-			target, rerr := readlinkatBounded(curFD, leaf, remPayload)
-			if rerr != nil {
-				return ObservedFile{}, rerr
-			}
-			return ObservedFile{Path: path, Tag: model.SetSymlink, Payload: target}, nil
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return ObservedFile{}, ErrStatusInput
 		}
 		return ObservedFile{}, err
 	}
-	f := os.NewFile(uintptr(fd), leaf)
+	if lstatInfo.Mode()&os.ModeSymlink != 0 {
+		target, rerr := readlinkRootBounded(curRoot, leaf, remPayload)
+		if rerr != nil {
+			return ObservedFile{}, rerr
+		}
+		return ObservedFile{Path: path, Tag: model.SetSymlink, Payload: target}, nil
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return ObservedFile{}, ErrStatusInput
+	}
+
+	f, err := curRoot.OpenFile(leaf, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return ObservedFile{}, ErrStatusInput
+		}
+		if info, lerr := curRoot.Lstat(leaf); lerr == nil && !info.Mode().IsRegular() {
+			return ObservedFile{}, ErrStatusInput
+		}
+		return ObservedFile{}, err
+	}
 	defer f.Close()
 
 	fstat, err := f.Stat()
 	if err != nil {
 		return ObservedFile{}, err
 	}
-	if !fstat.Mode().IsRegular() {
+	if !fstat.Mode().IsRegular() || !os.SameFile(lstatInfo, fstat) {
 		return ObservedFile{}, ErrStatusInput
 	}
 	data, err := readFileBounded(ctx, f, remPayload)
@@ -643,53 +691,18 @@ func readObservedEntryNoFollow(ctx context.Context, rootFD int, path model.Path,
 	return ObservedFile{Path: path, Tag: tag, Payload: data}, nil
 }
 
-func readlinkatBounded(dirFD int, leaf string, maxBytes uint64) ([]byte, error) {
-	capLimit := maxBytes + 1
-	size := min(uint64(256), capLimit)
-	if size == 0 {
-		size = 1
+func readlinkRootBounded(dir *os.Root, leaf string, maxBytes uint64) ([]byte, error) {
+	target, err := dir.Readlink(leaf)
+	if err != nil {
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+			return nil, ErrStatusInput
+		}
+		return nil, err
 	}
-	for {
-		buf := make([]byte, size)
-		n, err := unix.Readlinkat(dirFD, leaf, buf)
-		if err != nil {
-			if errors.Is(err, unix.EINTR) {
-				continue
-			}
-			if errors.Is(err, unix.ERANGE) {
-				if size > maxBytes {
-					return nil, ErrStatusLimit
-				}
-				next := min(size*2, capLimit)
-				if next <= size {
-					return nil, ErrStatusLimit
-				}
-				size = next
-				continue
-			}
-			if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOTDIR) {
-				return nil, ErrStatusInput
-			}
-			return nil, err
-		}
-		if n < 0 {
-			n = 0
-		}
-		if uint64(n) < size {
-			if uint64(n) > maxBytes {
-				return nil, ErrStatusLimit
-			}
-			return buf[:n], nil
-		}
-		if size > maxBytes {
-			return nil, ErrStatusLimit
-		}
-		next := min(size*2, capLimit)
-		if next <= size {
-			return nil, ErrStatusLimit
-		}
-		size = next
+	if uint64(len(target)) > maxBytes {
+		return nil, ErrStatusLimit
 	}
+	return []byte(target), nil
 }
 
 func readFileBounded(ctx context.Context, f *os.File, maxBytes uint64) ([]byte, error) {
