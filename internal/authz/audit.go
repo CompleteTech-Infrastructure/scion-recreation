@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package authz
 
 import (
@@ -8,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -15,6 +18,7 @@ import (
 	"syscall"
 
 	"canopy.local/canopy/internal/model"
+	"canopy.local/canopy/internal/storage/metadata"
 )
 
 const (
@@ -34,11 +38,12 @@ const (
 )
 
 var (
-	ErrAuditInvalid   = errors.New("invalid authz audit input")
-	ErrAuditConflict  = errors.New("authz audit mutation conflict")
-	ErrAuditTampered  = errors.New("tampered or missing authz audit chain")
-	ErrAuditLimit     = errors.New("authz audit budget exhausted")
-	ErrAuditSensitive = errors.New("audit record contains unredacted token or protected content")
+	ErrAuditInvalid        = errors.New("invalid authz audit input")
+	ErrAuditConflict       = errors.New("authz audit mutation conflict")
+	ErrAuditTampered       = errors.New("tampered or missing authz audit chain")
+	ErrAuditLimit          = errors.New("authz audit budget exhausted")
+	ErrAuditSensitive      = errors.New("audit record contains unredacted token or protected content")
+	ErrAuditOutcomeUnknown = fmt.Errorf("authz audit outcome unknown: %w", metadata.ErrOutcomeUnknown)
 )
 
 type AuditCategory string
@@ -291,25 +296,99 @@ type DurableAuditStore struct {
 	totalBytes int64
 	closed     bool
 	tainted    error
+	syncLog    func(*os.File) error
 	records    []AuditRecord
 	headHash   [32]byte
 	byMutation map[string]AuditRecord
 }
 
+func secureAuditPath(info os.FileInfo, mode os.FileMode, dir bool) bool {
+	if info == nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == uint32(os.Geteuid()) && info.Mode() == mode && info.IsDir() == dir
+}
+
+func openPrivateAuditFile(root *os.Root, name string) (f *os.File, created bool, err error) {
+	before, statErr := root.Lstat(name)
+	created = errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !created {
+		return nil, false, statErr
+	}
+	if !created && !secureAuditPath(before, 0600, false) {
+		return nil, false, ErrAuditInvalid
+	}
+	f, err = root.OpenFile(name, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, false, errors.Join(ErrAuditInvalid, err)
+		}
+		return nil, false, err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !secureAuditPath(info, 0600, false) {
+		return nil, false, ErrAuditInvalid
+	}
+	if !created {
+		if !os.SameFile(before, info) {
+			return nil, false, ErrAuditInvalid
+		}
+	} else {
+		after, err := root.Lstat(name)
+		if err != nil {
+			return nil, false, err
+		}
+		if !secureAuditPath(after, 0600, false) || !os.SameFile(info, after) {
+			return nil, false, ErrAuditInvalid
+		}
+	}
+	cleanup = false
+	return f, created, nil
+}
+
 // OpenDurableAuditStore opens or initializes a private 0700 directory for audit logs
 // and validates every stored frame and hash-chain link before returning.
 func OpenDurableAuditStore(dir string, now IdentityClock, limits AuditStoreLimits) (*DurableAuditStore, error) {
+	return openDurableAuditStore(dir, now, limits, nil)
+}
+
+func openDurableAuditStore(dir string, now IdentityClock, limits AuditStoreLimits, syncLog func(*os.File) error) (*DurableAuditStore, error) {
 	if dir == "" || now == nil {
 		return nil, ErrAuditInvalid
 	}
 	if err := limits.validate(); err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(dir)
+	dirFile, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, errors.Join(ErrAuditInvalid, err)
+		}
+		return nil, err
+	}
+	defer dirFile.Close()
+
+	lstatInfo, err := os.Lstat(dir)
 	if err != nil {
 		return nil, err
 	}
-	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+	dirInfo, err := dirFile.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !secureAuditPath(lstatInfo, os.ModeDir|0700, true) ||
+		!secureAuditPath(dirInfo, os.ModeDir|0700, true) ||
+		!os.SameFile(lstatInfo, dirInfo) {
 		return nil, ErrAuditInvalid
 	}
 	root, err := os.OpenRoot(dir)
@@ -322,14 +401,14 @@ func OpenDurableAuditStore(dir string, now IdentityClock, limits AuditStoreLimit
 			_ = root.Close()
 		}
 	}()
-	dotInfo, err := root.Stat(".")
+	dotInfo, err := root.Lstat(".")
 	if err != nil {
 		return nil, err
 	}
-	if !dotInfo.IsDir() || !os.SameFile(info, dotInfo) {
+	if !secureAuditPath(dotInfo, os.ModeDir|0700, true) || !os.SameFile(dirInfo, dotInfo) {
 		return nil, ErrAuditInvalid
 	}
-	lockFile, err := root.OpenFile("LOCK", os.O_CREATE|os.O_RDWR, 0600)
+	lockFile, newLock, err := openPrivateAuditFile(root, "LOCK")
 	if err != nil {
 		return nil, err
 	}
@@ -340,14 +419,14 @@ func OpenDurableAuditStore(dir string, now IdentityClock, limits AuditStoreLimit
 		}
 	}()
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return nil, ErrAuditConflict
+		return nil, errors.Join(ErrAuditConflict, err)
 	}
-	_, statErr := root.Stat("audit.log")
-	newLog := errors.Is(statErr, os.ErrNotExist)
-	if statErr != nil && !newLog {
-		return nil, statErr
+	if newLock {
+		if err := dirFile.Sync(); err != nil {
+			return nil, err
+		}
 	}
-	logFile, err := root.OpenFile("audit.log", os.O_CREATE|os.O_RDWR, 0600)
+	logFile, newLog, err := openPrivateAuditFile(root, "audit.log")
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +437,7 @@ func OpenDurableAuditStore(dir string, now IdentityClock, limits AuditStoreLimit
 		}
 	}()
 	if newLog {
-		if err := syncAuditRootDir(root); err != nil {
+		if err := dirFile.Sync(); err != nil {
 			return nil, err
 		}
 	}
@@ -368,6 +447,7 @@ func OpenDurableAuditStore(dir string, now IdentityClock, limits AuditStoreLimit
 		logFile:    logFile,
 		now:        now,
 		limits:     limits,
+		syncLog:    syncLog,
 		byMutation: make(map[string]AuditRecord),
 	}
 	if err := s.replayLog(); err != nil {
@@ -377,16 +457,10 @@ func OpenDurableAuditStore(dir string, now IdentityClock, limits AuditStoreLimit
 	return s, nil
 }
 
-func syncAuditRootDir(root *os.Root) error {
-	d, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
-}
-
 func (s *DurableAuditStore) Close() error {
+	if s == nil {
+		return ErrAuditInvalid
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -448,7 +522,7 @@ func (s *DurableAuditStore) replayLog() error {
 		if !bytes.Equal(buf[plen:], want[:]) {
 			return ErrAuditTampered
 		}
-		rec, err := decodeAuditRecord(buf[:plen])
+		rec, err := decodeChainAuditRecord(buf[:plen])
 		if err != nil {
 			return ErrAuditTampered
 		}
@@ -474,7 +548,7 @@ func (s *DurableAuditStore) replayLog() error {
 // When MutationKey is non-empty, exact retries replay without appending a duplicate;
 // altered inputs under the same key return ErrAuditConflict.
 func (s *DurableAuditStore) Record(ctx context.Context, in AuditDecisionInput) (AuditRecord, error) {
-	if ctx == nil {
+	if s == nil || ctx == nil {
 		return AuditRecord{}, ErrAuditInvalid
 	}
 	if err := ctx.Err(); err != nil {
@@ -547,7 +621,7 @@ func (s *DurableAuditStore) appendRecordLocked(rec AuditRecord) error {
 	if len(s.records) >= s.limits.MaxRecords {
 		return ErrAuditLimit
 	}
-	payload := encodeAuditRecord(rec)
+	payload := encodeChainAuditRecord(rec)
 	frameSize := auditLogHeaderSize + len(payload) + auditDigestSize
 	if frameSize > s.limits.MaxRecordBytes || int64(frameSize) > s.limits.MaxTotalBytes-s.totalBytes {
 		return ErrAuditLimit
@@ -566,14 +640,24 @@ func (s *DurableAuditStore) appendRecordLocked(rec AuditRecord) error {
 	}
 	if err := writeAuditAll(s.logFile, frame); err != nil {
 		s.recoverAuditFailedAppendLocked(prevOffset)
+		if s.tainted != nil {
+			return errors.Join(ErrAuditOutcomeUnknown, err, s.tainted)
+		}
 		return err
 	}
-	if err := s.logFile.Sync(); err != nil {
+	if err := s.syncLogFileLocked(); err != nil {
 		s.recoverAuditFailedAppendLocked(prevOffset)
-		return err
+		return errors.Join(ErrAuditOutcomeUnknown, err, s.tainted)
 	}
 	s.totalBytes = prevOffset + int64(frameSize)
 	return nil
+}
+
+func (s *DurableAuditStore) syncLogFileLocked() error {
+	if s.syncLog != nil {
+		return s.syncLog(s.logFile)
+	}
+	return s.logFile.Sync()
 }
 
 func (s *DurableAuditStore) recoverAuditFailedAppendLocked(prevOffset int64) {
@@ -581,7 +665,7 @@ func (s *DurableAuditStore) recoverAuditFailedAppendLocked(prevOffset int64) {
 		s.tainted = errors.Join(ErrAuditTampered, tErr)
 		return
 	}
-	if sErr := s.logFile.Sync(); sErr != nil {
+	if sErr := s.syncLogFileLocked(); sErr != nil {
 		s.tainted = errors.Join(ErrAuditTampered, sErr)
 	}
 }
@@ -602,6 +686,9 @@ func writeAuditAll(w io.Writer, b []byte) error {
 
 // Checkpoint returns the durable chain sequence and head hash.
 func (s *DurableAuditStore) Checkpoint() (AuditCheckpoint, error) {
+	if s == nil {
+		return AuditCheckpoint{}, ErrAuditInvalid
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -618,7 +705,7 @@ func (s *DurableAuditStore) Checkpoint() (AuditCheckpoint, error) {
 
 // Verify re-reads audit.log from disk and verifies the entire hash chain and optional checkpoint.
 func (s *DurableAuditStore) Verify(ctx context.Context, expectedHead *AuditCheckpoint) error {
-	if ctx == nil {
+	if s == nil || ctx == nil {
 		return ErrAuditInvalid
 	}
 	if err := ctx.Err(); err != nil {
@@ -648,6 +735,9 @@ func (s *DurableAuditStore) Verify(ctx context.Context, expectedHead *AuditCheck
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if len(diskRecords) >= s.limits.MaxRecords {
+			return ErrAuditLimit
+		}
 		var header [auditLogHeaderSize]byte
 		if _, err := io.ReadFull(s.logFile, header[:]); err != nil {
 			return ErrAuditTampered
@@ -673,7 +763,7 @@ func (s *DurableAuditStore) Verify(ctx context.Context, expectedHead *AuditCheck
 		if !bytes.Equal(buf[plen:], want[:]) {
 			return ErrAuditTampered
 		}
-		rec, err := decodeAuditRecord(buf[:plen])
+		rec, err := decodeChainAuditRecord(buf[:plen])
 		if err != nil {
 			return ErrAuditTampered
 		}
@@ -697,7 +787,7 @@ func (s *DurableAuditStore) Verify(ctx context.Context, expectedHead *AuditCheck
 // ListSafe returns a bounded range of redacted AuditLogEntry records starting from
 // 1-indexed sequence startSeq (pass 1 for beginning).
 func (s *DurableAuditStore) ListSafe(ctx context.Context, startSeq uint64, limit int) ([]AuditLogEntry, error) {
-	if ctx == nil || startSeq == 0 || limit <= 0 || limit > 256 {
+	if s == nil || ctx == nil || startSeq == 0 || limit <= 0 || limit > 256 {
 		return nil, ErrAuditInvalid
 	}
 	if err := ctx.Err(); err != nil {
@@ -755,7 +845,7 @@ func validateAndSanitizeInput(in AuditDecisionInput) (AuditDecisionInput, [32]by
 		return AuditDecisionInput{}, [32]byte{}, err
 	}
 	if !validAuditToken(in.Action, maxAuditTokenBytes) || !validAuditToken(in.ReasonCode, maxAuditTokenBytes) || !validAuditToken(in.TraceID, maxAuditTraceBytes) {
-		return AuditDecisionInput{}, [32]byte{}, ErrAuditSensitiveOrInvalid(in.Action, in.ReasonCode, in.TraceID)
+		return AuditDecisionInput{}, [32]byte{}, errTokenSensitiveOrInvalid(in.Action, in.ReasonCode, in.TraceID)
 	}
 	if in.MutationKey != "" && !validAuditMutationKey(in.MutationKey) {
 		return AuditDecisionInput{}, [32]byte{}, ErrAuditSensitiveOrInvalid(in.MutationKey)
@@ -766,7 +856,7 @@ func validateAndSanitizeInput(in AuditDecisionInput) (AuditDecisionInput, [32]by
 		}
 	}
 	if in.EffectiveViewID != "" && !validAuditToken(in.EffectiveViewID, maxAuditTokenBytes) {
-		return AuditDecisionInput{}, [32]byte{}, ErrAuditSensitiveOrInvalid(in.EffectiveViewID)
+		return AuditDecisionInput{}, [32]byte{}, errTokenSensitiveOrInvalid(in.EffectiveViewID)
 	}
 	out := in
 	if out.HiddenResource {
@@ -785,11 +875,62 @@ func validateAndSanitizeInput(in AuditDecisionInput) (AuditDecisionInput, [32]by
 
 func ErrAuditSensitiveOrInvalid(fields ...string) error {
 	for _, f := range fields {
+		if containsSensitiveAuditBytes(f) {
+			return ErrAuditSensitive
+		}
+	}
+	return ErrAuditInvalid
+}
+
+func errTokenSensitiveOrInvalid(fields ...string) error {
+	for _, f := range fields {
 		if containsSensitiveAuditBytes(f) || strings.ContainsAny(f, "/\\") {
 			return ErrAuditSensitive
 		}
 	}
 	return ErrAuditInvalid
+}
+
+func isBase64URLByte(c byte) bool {
+	return (c >= 'A' && c <= 'Z') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') ||
+		c == '-' || c == '_' || c == '='
+}
+
+func scanBase64URLSegment(s string, start int) int {
+	i := start
+	for i < len(s) && isBase64URLByte(s[i]) {
+		i++
+	}
+	return i
+}
+
+func containsJWT(s string) bool {
+	for i := 0; i+3 <= len(s); {
+		rel := strings.Index(s[i:], "eyJ")
+		if rel < 0 {
+			return false
+		}
+		pos := i + rel
+		if pos == 0 || !isBase64URLByte(s[pos-1]) {
+			end1 := scanBase64URLSegment(s, pos)
+			if end1-pos >= 4 && end1 < len(s) && s[end1] == '.' {
+				start2 := end1 + 1
+				end2 := scanBase64URLSegment(s, start2)
+				if end2-start2 >= 4 && end2 < len(s) && s[end2] == '.' {
+					seg2 := s[start2:end2]
+					start3 := end2 + 1
+					end3 := scanBase64URLSegment(s, start3)
+					if strings.HasPrefix(seg2, "eyJ") || end3-start3 >= 4 {
+						return true
+					}
+				}
+			}
+		}
+		i = pos + 3
+	}
+	return false
 }
 
 func containsSensitiveAuditBytes(s string) bool {
@@ -799,12 +940,14 @@ func containsSensitiveAuditBytes(s string) bool {
 	if strings.ContainsAny(s, "\x00\r\n") {
 		return true
 	}
+	if containsJWT(s) {
+		return true
+	}
 	lower := strings.ToLower(s)
 	for _, marker := range []string{
 		"bearer ",
 		"authorization:",
 		"-----begin",
-		"eyj",
 		"canopy\x00obj\x00",
 		"canopy\x00internal-",
 		"token=",
@@ -847,7 +990,10 @@ func (r AuditRecord) validateChainLinkSyntax() error {
 	if r.Version != AuditProfileVersion || r.Sequence == 0 || r.RecordedAtUnix <= 0 || r.RecordedAtUnix > maxIdentityUnix {
 		return ErrAuditTampered
 	}
-	if _, _, err := validateAndSanitizeInput(AuditDecisionInput{
+	if r.HiddenResource && (r.HasRevision || r.Revision != (model.ChangesetID{})) {
+		return ErrAuditTampered
+	}
+	_, wantDigest, err := validateAndSanitizeInput(AuditDecisionInput{
 		Category:        r.Category,
 		Action:          r.Action,
 		ResourceClass:   r.ResourceClass,
@@ -862,7 +1008,11 @@ func (r AuditRecord) validateChainLinkSyntax() error {
 		TraceID:         r.TraceID,
 		ReasonCode:      r.ReasonCode,
 		MutationKey:     r.MutationKey,
-	}); err != nil {
+	})
+	if err != nil {
+		return ErrAuditTampered
+	}
+	if r.InputDigest != wantDigest {
 		return ErrAuditTampered
 	}
 	return nil
@@ -945,7 +1095,7 @@ func computeAuditRecordHash(r AuditRecord) [32]byte {
 	return out
 }
 
-func encodeAuditRecord(r AuditRecord) []byte {
+func encodeChainAuditRecord(r AuditRecord) []byte {
 	var b []byte
 	b = binary.BigEndian.AppendUint16(b, r.Version)
 	b = binary.BigEndian.AppendUint64(b, r.Sequence)
@@ -983,7 +1133,7 @@ func encodeAuditRecord(r AuditRecord) []byte {
 	return b
 }
 
-func decodeAuditRecord(p []byte) (AuditRecord, error) {
+func decodeChainAuditRecord(p []byte) (AuditRecord, error) {
 	var r AuditRecord
 	c := auditCursor(p)
 	var err error

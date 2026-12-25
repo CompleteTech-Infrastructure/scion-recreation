@@ -1,20 +1,25 @@
+//go:build darwin || linux
+
 package authz
 
 import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"canopy.local/canopy/internal/model"
+	"canopy.local/canopy/internal/storage/metadata"
 )
 
 func openTestAuditStore(t *testing.T, clock IdentityClock, limits AuditStoreLimits) (string, *DurableAuditStore) {
@@ -304,7 +309,7 @@ func TestAuditOmitsTokensAndProtectedContent(t *testing.T) {
 		edit func(*AuditDecisionInput)
 	}{
 		{"bearer-sp", func(d *AuditDecisionInput) { d.ReasonCode = "Bearer secret" }},
-		{"jwt-in-view", func(d *AuditDecisionInput) { d.EffectiveViewID = "eyJhbGciOi" }},
+		{"jwt-in-view", func(d *AuditDecisionInput) { d.EffectiveViewID = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature" }},
 		{"pem-in-action", func(d *AuditDecisionInput) { d.Action = "-----BEGIN" }},
 		{"secret-param", func(d *AuditDecisionInput) { d.ReasonCode = "token=abc" }},
 		{"hidden-path", func(d *AuditDecisionInput) { d.EffectiveViewID = "secret/plan.txt" }},
@@ -315,6 +320,29 @@ func TestAuditOmitsTokensAndProtectedContent(t *testing.T) {
 		tc.edit(&in)
 		if _, err := store.Record(ctx, in); !errors.Is(err, ErrAuditSensitive) {
 			t.Fatalf("%s: err=%v, want ErrAuditSensitive", tc.name, err)
+		}
+	}
+
+	// Legitimate strings containing "eyj" (e.g. Reykjavik issuer, heyjoe subject, keyjson trace) must NOT trigger ErrAuditSensitive.
+	okActor := AuditActor{
+		Principal:     PrincipalID{Issuer: "https://auth.reykjavik.example", Subject: "heyjoe", Class: Human},
+		SessionDigest: [32]byte{0x42},
+	}
+	eyjOK := base
+	eyjOK.Actor = okActor
+	eyjOK.TraceID = "trace-keyjson-1"
+	eyjOK.EffectiveViewID = "view-heyjoe"
+	eyjOK.MutationKey = "audit/reykjavik/heyjoe/1"
+	if _, err := store.Record(ctx, eyjOK); err != nil {
+		t.Fatalf("legitimate 'eyj' substring rejected: %v", err)
+	}
+
+	// Invalid MutationKey containing '/' (whitespace or >1024 bytes) must return ErrAuditInvalid, NOT ErrAuditSensitive.
+	for _, badKey := range []string{"bad /key", strings.Repeat("a/", 520)} {
+		in := base
+		in.MutationKey = badKey
+		if _, err := store.Record(ctx, in); !errors.Is(err, ErrAuditInvalid) {
+			t.Fatalf("invalid MutationKey %q err=%v, want ErrAuditInvalid", badKey, err)
 		}
 	}
 
@@ -386,6 +414,66 @@ func TestAuditDetectsMissingOrAlteredChainRecords(t *testing.T) {
 	swapped[1], swapped[2] = swapped[2], swapped[1]
 	if err := VerifyAuditChain(swapped, &cp); !errors.Is(err, ErrAuditTampered) {
 		t.Fatalf("swapped records err=%v, want ErrAuditTampered", err)
+	}
+
+	// 4b. Detect mismatched InputDigest and HiddenResource leaking Revision in VerifyAuditChain & replayLog.
+	badDigest := append([]AuditRecord(nil), records...)
+	badDigest[0].InputDigest[0] ^= 0xff
+	badDigest[0].RecordHash = computeAuditRecordHash(badDigest[0])
+	if err := VerifyAuditChain(badDigest, nil); !errors.Is(err, ErrAuditTampered) {
+		t.Fatalf("mismatched InputDigest err=%v, want ErrAuditTampered", err)
+	}
+	revID := testChangesetIDForAudit(t)
+	hiddenLeakRec := AuditRecord{
+		Version:        AuditProfileVersion,
+		Sequence:       1,
+		RecordedAtUnix: 3000,
+		Category:       AuditCategoryPermission,
+		Action:         "read",
+		ResourceClass:  AuditResourceChangeset,
+		Outcome:        AuditOutcomeDeny,
+		Scope:          scope,
+		Actor:          actor,
+		PolicyVersion:  1,
+		HasRevision:    true,
+		Revision:       revID,
+		HiddenResource: true,
+		TraceID:        "trace-hidden-leak",
+		ReasonCode:     "hidden-or-missing",
+	}
+	hiddenLeakRec.InputDigest = computeAuditInputDigest(AuditDecisionInput{
+		Category:       hiddenLeakRec.Category,
+		Action:         hiddenLeakRec.Action,
+		ResourceClass:  hiddenLeakRec.ResourceClass,
+		Outcome:        hiddenLeakRec.Outcome,
+		Scope:          hiddenLeakRec.Scope,
+		Actor:          hiddenLeakRec.Actor,
+		PolicyVersion:  hiddenLeakRec.PolicyVersion,
+		HiddenResource: true,
+		TraceID:        hiddenLeakRec.TraceID,
+		ReasonCode:     hiddenLeakRec.ReasonCode,
+	})
+	hiddenLeakRec.RecordHash = computeAuditRecordHash(hiddenLeakRec)
+	if err := VerifyAuditChain([]AuditRecord{hiddenLeakRec}, nil); !errors.Is(err, ErrAuditTampered) {
+		t.Fatalf("HiddenResource with leaked HasRevision/Revision err=%v, want ErrAuditTampered", err)
+	}
+	leakPayload := encodeChainAuditRecord(hiddenLeakRec)
+	leakFrame := make([]byte, auditLogHeaderSize+len(leakPayload)+auditDigestSize)
+	copy(leakFrame[:8], auditLogMagic)
+	binary.BigEndian.PutUint16(leakFrame[8:10], AuditProfileVersion)
+	binary.BigEndian.PutUint32(leakFrame[10:14], uint32(len(leakPayload)))
+	copy(leakFrame[14:14+len(leakPayload)], leakPayload)
+	leakSum := computeFrameChecksumForTest(leakFrame[:14+len(leakPayload)])
+	copy(leakFrame[14+len(leakPayload):], leakSum[:])
+	leakDir := filepath.Join(t.TempDir(), "hidden-leak-disk")
+	if err := os.MkdirAll(leakDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(leakDir, "audit.log"), leakFrame, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenDurableAuditStore(leakDir, clock, AuditStoreHardLimits()); !errors.Is(err, ErrAuditTampered) {
+		t.Fatalf("replayLog HiddenResource leaked revision err=%v, want ErrAuditTampered", err)
 	}
 
 	// 5. Corrupt audit.log frame directly on disk and test fail-closed Verify and reopen.
@@ -487,4 +575,147 @@ func TestAuditLimitsFlockAndConcurrentRace(t *testing.T) {
 	if err := store.Verify(ctx, nil); err != nil {
 		t.Fatalf("Verify after concurrent writes: %v", err)
 	}
+}
+
+func computeFrameChecksumForTest(headerAndPayload []byte) [32]byte {
+	return sha256.Sum256(headerAndPayload)
+}
+
+func TestAuditFSHardeningUncertainSyncAndNilReceiver(t *testing.T) {
+	ctx := context.Background()
+	clock := func() (time.Time, error) { return time.Unix(5000, 0), nil }
+
+	// 1. Nil receiver returns ErrAuditInvalid cleanly without panicking.
+	var nilStore *DurableAuditStore
+	if err := nilStore.Close(); !errors.Is(err, ErrAuditInvalid) {
+		t.Fatalf("nil Close err=%v, want ErrAuditInvalid", err)
+	}
+	if _, err := nilStore.Record(ctx, AuditDecisionInput{}); !errors.Is(err, ErrAuditInvalid) {
+		t.Fatalf("nil Record err=%v, want ErrAuditInvalid", err)
+	}
+	if _, err := nilStore.Checkpoint(); !errors.Is(err, ErrAuditInvalid) {
+		t.Fatalf("nil Checkpoint err=%v, want ErrAuditInvalid", err)
+	}
+	if err := nilStore.Verify(ctx, nil); !errors.Is(err, ErrAuditInvalid) {
+		t.Fatalf("nil Verify err=%v, want ErrAuditInvalid", err)
+	}
+	if _, err := nilStore.ListSafe(ctx, 1, 10); !errors.Is(err, ErrAuditInvalid) {
+		t.Fatalf("nil ListSafe err=%v, want ErrAuditInvalid", err)
+	}
+
+	// 2. Non-private dir (0755), symlink dir, and symlink/0644 LOCK & audit.log rejected.
+	pubDir := filepath.Join(t.TempDir(), "pub")
+	if err := os.MkdirAll(pubDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(pubDir, 0755)
+	if _, err := OpenDurableAuditStore(pubDir, clock, AuditStoreHardLimits()); !errors.Is(err, ErrAuditInvalid) {
+		t.Fatalf("0755 dir err=%v, want ErrAuditInvalid", err)
+	}
+
+	realDir := filepath.Join(t.TempDir(), "real")
+	if err := os.MkdirAll(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(t.TempDir(), "sym-dir")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenDurableAuditStore(symDir, clock, AuditStoreHardLimits()); !errors.Is(err, ErrAuditInvalid) {
+		t.Fatalf("symlink dir err=%v, want ErrAuditInvalid", err)
+	}
+
+	for _, name := range []string{"LOCK", "audit.log"} {
+		symFileDir := filepath.Join(t.TempDir(), "sym-"+name)
+		if err := os.MkdirAll(symFileDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(realDir, name+".target")
+		if err := os.WriteFile(target, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(symFileDir, name)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenDurableAuditStore(symFileDir, clock, AuditStoreHardLimits()); !errors.Is(err, ErrAuditInvalid) {
+			t.Fatalf("symlink %s err=%v, want ErrAuditInvalid", name, err)
+		}
+
+		badModeDir := filepath.Join(t.TempDir(), "mode-"+name)
+		if err := os.MkdirAll(badModeDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		badPath := filepath.Join(badModeDir, name)
+		if err := os.WriteFile(badPath, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(badPath, 0644)
+		if _, err := OpenDurableAuditStore(badModeDir, clock, AuditStoreHardLimits()); !errors.Is(err, ErrAuditInvalid) {
+			t.Fatalf("0644 %s err=%v, want ErrAuditInvalid", name, err)
+		}
+	}
+
+	// 3. Post-write Sync() failure returns ErrAuditOutcomeUnknown (+ metadata.ErrOutcomeUnknown),
+	// rolls back cleanly on successful rollback Sync(), and taints store on rollback Sync() failure.
+	verified, _, _ := testVerifiedSessionForAudit(t)
+	actor, _ := AuditActorFromSession(verified)
+	scope := RepositoryScope{TenantID: "tenant-1", RepositoryID: "repo-sync"}
+	in := AuditDecisionInput{
+		Category:        AuditCategorySession,
+		Action:          "verify-session",
+		ResourceClass:   AuditResourceSession,
+		Outcome:         AuditOutcomeAllow,
+		Scope:           scope,
+		Actor:           actor,
+		PolicyVersion:   1,
+		EffectiveViewID: "view-sync",
+		TraceID:         "trace-sync",
+		ReasonCode:      "active",
+		MutationKey:     "sync-key-1",
+	}
+
+	syncFailDir := filepath.Join(t.TempDir(), "sync-fail")
+	if err := os.MkdirAll(syncFailDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	failSyncErr := errors.New("injected audit fsync error")
+	calls := 0
+	syncStore, err := openDurableAuditStore(syncFailDir, clock, AuditStoreHardLimits(), func(f *os.File) error {
+		calls++
+		if calls == 1 {
+			return failSyncErr
+		}
+		return f.Sync()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncStore.Record(ctx, in); !errors.Is(err, ErrAuditOutcomeUnknown) || !errors.Is(err, metadata.ErrOutcomeUnknown) || !errors.Is(err, failSyncErr) {
+		t.Fatalf("post-write sync err=%v, want ErrAuditOutcomeUnknown + metadata.ErrOutcomeUnknown", err)
+	}
+	if cp, err := syncStore.Checkpoint(); err != nil || cp.Sequence != 0 {
+		t.Fatalf("rolled-back store checkpoint=%+v err=%v", cp, err)
+	}
+	if _, err := syncStore.Record(ctx, in); err != nil {
+		t.Fatalf("retry after clean rollback failed: %v", err)
+	}
+	_ = syncStore.Close()
+
+	taintDir := filepath.Join(t.TempDir(), "sync-taint")
+	if err := os.MkdirAll(taintDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	taintStore, err := openDurableAuditStore(taintDir, clock, AuditStoreHardLimits(), func(*os.File) error {
+		return failSyncErr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := taintStore.Record(ctx, in); !errors.Is(err, ErrAuditOutcomeUnknown) || !errors.Is(err, ErrAuditTampered) {
+		t.Fatalf("double sync err=%v, want ErrAuditOutcomeUnknown + ErrAuditTampered", err)
+	}
+	if _, err := taintStore.Checkpoint(); !errors.Is(err, ErrAuditTampered) {
+		t.Fatalf("tainted checkpoint err=%v, want ErrAuditTampered", err)
+	}
+	_ = taintStore.Close()
 }
