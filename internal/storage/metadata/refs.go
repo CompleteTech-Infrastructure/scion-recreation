@@ -14,6 +14,11 @@ const (
 	// MaxRefNameBytes matches the accepted metadata-v1 ref key ceiling.
 	MaxRefNameBytes = SpannerMaxRefBytes
 
+	// MaxRefClientTimeout and MaxRefClientConcurrency bound per-operation
+	// deadlines and semaphore allocation for RefClient.
+	MaxRefClientTimeout     = 30 * time.Second
+	MaxRefClientConcurrency = 1024
+
 	refCASIntentDomain = "CANOPY\x00INTERNAL-METADATA-REF-CAS\x00V1\x00"
 	refCASOpCode       = uint16(1)
 )
@@ -202,7 +207,8 @@ func NewRefClient(port Port, opts RefClientOptions) (*RefClient, error) {
 	if nilDependency(port) {
 		return nil, ErrFailedPrecondition
 	}
-	if opts.Timeout <= 0 || opts.MaxConcurrency <= 0 {
+	if opts.Timeout <= 0 || opts.Timeout > MaxRefClientTimeout ||
+		opts.MaxConcurrency <= 0 || opts.MaxConcurrency > MaxRefClientConcurrency {
 		return nil, ErrInvalidArgument
 	}
 	return &RefClient{
@@ -213,7 +219,9 @@ func NewRefClient(port Port, opts RefClientOptions) (*RefClient, error) {
 }
 
 func (c *RefClient) beginOp(ctx context.Context) (context.Context, context.CancelFunc, func(), error) {
-	if c == nil || nilDependency(c.port) || c.slots == nil || c.opts.Timeout <= 0 {
+	if c == nil || nilDependency(c.port) || c.slots == nil ||
+		c.opts.Timeout <= 0 || c.opts.Timeout > MaxRefClientTimeout ||
+		cap(c.slots) == 0 || cap(c.slots) > MaxRefClientConcurrency {
 		return nil, nil, nil, ErrFailedPrecondition
 	}
 	if ctx == nil {
@@ -245,6 +253,9 @@ func (c *RefClient) Get(ctx context.Context, scope Scope, name string) (RefValue
 	}
 	got, err := c.port.GetRef(txCtx, scope, strings.Clone(name))
 	if err != nil {
+		return RefValue{}, err
+	}
+	if err := txCtx.Err(); err != nil {
 		return RefValue{}, err
 	}
 	if got.Target.Validate() != nil {

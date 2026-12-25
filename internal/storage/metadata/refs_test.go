@@ -630,11 +630,19 @@ func TestRefClientAmbiguousCommitCorruptionAndGuards(t *testing.T) {
 	port.seedPublication(repoA(), b)
 	for _, badOpts := range []metadata.RefClientOptions{
 		{Timeout: 0, MaxConcurrency: 1},
+		{Timeout: metadata.MaxRefClientTimeout + time.Nanosecond, MaxConcurrency: 1},
 		{Timeout: time.Second, MaxConcurrency: 0},
+		{Timeout: time.Second, MaxConcurrency: metadata.MaxRefClientConcurrency + 1},
 	} {
 		if _, err := metadata.NewRefClient(port, badOpts); !errors.Is(err, metadata.ErrInvalidArgument) {
 			t.Fatalf("invalid options %+v accepted: %v", badOpts, err)
 		}
+	}
+	if maxClient, err := metadata.NewRefClient(port, metadata.RefClientOptions{
+		Timeout:        metadata.MaxRefClientTimeout,
+		MaxConcurrency: metadata.MaxRefClientConcurrency,
+	}); err != nil || maxClient == nil {
+		t.Fatalf("inclusive max options rejected: %v", err)
 	}
 
 	// Zero-value RefClient fails closed without panicking.
@@ -670,12 +678,24 @@ func TestRefClientAmbiguousCommitCorruptionAndGuards(t *testing.T) {
 		t.Fatalf("retry after ErrOutcomeUnknown = (%+v, %v)", recovered, err)
 	}
 
-	// Corrupt Port responses (wrong generation, wrong target, partial result on error) must fail closed.
+	// Corrupt Port responses (wrong generation, wrong target, MaxUint64 wrap-around, partial result on error) must fail closed.
 	port.casHook = func(context.Context, metadata.Scope, metadata.RefCAS, func() (metadata.RefValue, error)) (metadata.RefValue, error) {
 		return metadata.RefValue{Target: b, Generation: 99}, nil
 	}
 	if got, err := client.Advance(ctx, scope, "refs/heads/ambiguous", recovered, b, "mut-corrupt-gen"); !errors.Is(err, metadata.ErrCorruptData) || got != (metadata.RefValue{}) {
 		t.Fatalf("corrupt generation accepted: (%+v, %v)", got, err)
+	}
+	port.casHook = func(context.Context, metadata.Scope, metadata.RefCAS, func() (metadata.RefValue, error)) (metadata.RefValue, error) {
+		return metadata.RefValue{Target: a, Generation: 1}, nil
+	}
+	if got, err := client.Advance(ctx, scope, "refs/heads/ambiguous", recovered, b, "mut-corrupt-target"); !errors.Is(err, metadata.ErrCorruptData) || got != (metadata.RefValue{}) {
+		t.Fatalf("corrupt wrong-target accepted: (%+v, %v)", got, err)
+	}
+	port.casHook = func(context.Context, metadata.Scope, metadata.RefCAS, func() (metadata.RefValue, error)) (metadata.RefValue, error) {
+		return metadata.RefValue{Target: b, Generation: 0}, nil
+	}
+	if got, err := client.Advance(ctx, scope, "refs/heads/maxwrap", metadata.RefValue{Target: a, Generation: math.MaxUint64}, b, "mut-corrupt-wrap"); !errors.Is(err, metadata.ErrCorruptData) || got != (metadata.RefValue{}) {
+		t.Fatalf("MaxUint64->0 wrap-around accepted: (%+v, %v)", got, err)
 	}
 	port.casHook = func(context.Context, metadata.Scope, metadata.RefCAS, func() (metadata.RefValue, error)) (metadata.RefValue, error) {
 		return metadata.RefValue{Target: b, Generation: 1}, metadata.ErrConflict
@@ -689,6 +709,42 @@ func TestRefClientAmbiguousCommitCorruptionAndGuards(t *testing.T) {
 	}
 	if got, err := client.Get(ctx, scope, "refs/heads/ambiguous"); !errors.Is(err, metadata.ErrCorruptData) || got != (metadata.RefValue{}) {
 		t.Fatalf("corrupt GetRef target accepted: (%+v, %v)", got, err)
+	}
+	port.getHook = nil
+
+	// nil / pre-canceled contexts and invalid Get ref names fail without calling Port.
+	preCanceled, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	for _, badCtx := range []context.Context{nil, preCanceled} {
+		beforeGet, beforeCAS := port.getCalls.Load(), port.casCalls.Load()
+		if got, err := client.Get(badCtx, scope, "refs/heads/ambiguous"); err == nil || got != (metadata.RefValue{}) {
+			t.Fatalf("Get accepted bad ctx: (%+v, %v)", got, err)
+		}
+		if got, err := client.Create(badCtx, scope, "refs/heads/new", a, "mut-bad-ctx"); err == nil || got != (metadata.RefValue{}) {
+			t.Fatalf("Create accepted bad ctx: (%+v, %v)", got, err)
+		}
+		if port.getCalls.Load() != beforeGet || port.casCalls.Load() != beforeCAS {
+			t.Fatal("bad context reached Port")
+		}
+	}
+	for _, badName := range []string{"", strings.Repeat("x", metadata.MaxRefNameBytes+1)} {
+		beforeGet := port.getCalls.Load()
+		if got, err := client.Get(ctx, scope, badName); !errors.Is(err, metadata.ErrInvalidArgument) || got != (metadata.RefValue{}) {
+			t.Fatalf("invalid Get ref name = (%+v, %v)", got, err)
+		}
+		if port.getCalls.Load() != beforeGet {
+			t.Fatal("invalid Get ref name reached Port.GetRef")
+		}
+	}
+
+	// Get fails closed if txCtx cancels right as Port.GetRef returns (val, nil).
+	cancelCtx, cancelInGet := context.WithCancel(ctx)
+	port.getHook = func(context.Context, metadata.Scope, string, metadata.RefValue, error) (metadata.RefValue, error) {
+		cancelInGet()
+		return recovered, nil
+	}
+	if got, err := client.Get(cancelCtx, scope, "refs/heads/ambiguous"); !errors.Is(err, context.Canceled) || got != (metadata.RefValue{}) {
+		t.Fatalf("post-GetRef cancellation returned (%+v, %v), want context.Canceled", got, err)
 	}
 	port.getHook = nil
 
@@ -757,5 +813,62 @@ func TestRefClientAmbiguousCommitCorruptionAndGuards(t *testing.T) {
 	port.getHook = nil
 	if got, err := boundedClient.Get(ctx, scope, "refs/heads/ambiguous"); err != nil || got != recovered {
 		t.Fatalf("slot not released after completion: (%+v, %v)", got, err)
+	}
+
+	// Per-operation Timeout sets txCtx.Deadline(), aborts stalled Get/CASRef with DeadlineExceeded, and releases slot.
+	timedClient, err := metadata.NewRefClient(port, metadata.RefClientOptions{Timeout: 40 * time.Millisecond, MaxConcurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port.getHook = func(txCtx context.Context, _ metadata.Scope, _ string, _ metadata.RefValue, _ error) (metadata.RefValue, error) {
+		if _, ok := txCtx.Deadline(); !ok {
+			return metadata.RefValue{}, errors.New("missing txCtx deadline")
+		}
+		<-txCtx.Done()
+		return metadata.RefValue{}, txCtx.Err()
+	}
+	if got, err := timedClient.Get(ctx, scope, "refs/heads/ambiguous"); !errors.Is(err, context.DeadlineExceeded) || got != (metadata.RefValue{}) {
+		t.Fatalf("stalled Get = (%+v, %v), want DeadlineExceeded", got, err)
+	}
+	port.getHook = nil
+	port.casHook = func(txCtx context.Context, _ metadata.Scope, _ metadata.RefCAS, _ func() (metadata.RefValue, error)) (metadata.RefValue, error) {
+		if _, ok := txCtx.Deadline(); !ok {
+			return metadata.RefValue{}, errors.New("missing txCtx deadline")
+		}
+		<-txCtx.Done()
+		return metadata.RefValue{}, txCtx.Err()
+	}
+	if got, err := timedClient.Advance(ctx, scope, "refs/heads/ambiguous", recovered, b, "mut-stalled-cas"); !errors.Is(err, context.DeadlineExceeded) || got != (metadata.RefValue{}) {
+		t.Fatalf("stalled CASRef = (%+v, %v), want DeadlineExceeded", got, err)
+	}
+	port.casHook = nil
+	if got, err := timedClient.Get(ctx, scope, "refs/heads/ambiguous"); err != nil || got != recovered {
+		t.Fatalf("slot leaked after Timeout: (%+v, %v)", got, err)
+	}
+
+	// Distinct refs in the same repository progress concurrently without blocking each other.
+	refAEntered := make(chan struct{})
+	refARelease := make(chan struct{})
+	port.casHook = func(txCtx context.Context, s metadata.Scope, r metadata.RefCAS, commit func() (metadata.RefValue, error)) (metadata.RefValue, error) {
+		if r.Name == "refs/heads/a" {
+			close(refAEntered)
+			<-refARelease
+		}
+		return commit()
+	}
+	defer func() { port.casHook = nil }()
+	refADone := make(chan error, 1)
+	go func() {
+		_, e := client.Create(ctx, scope, "refs/heads/a", a, "mut-conc-a")
+		refADone <- e
+	}()
+	<-refAEntered
+	if gotB, err := client.Create(ctx, scope, "refs/heads/b", b, "mut-conc-b"); err != nil || gotB != (metadata.RefValue{Target: b, Generation: 0}) {
+		close(refARelease)
+		t.Fatalf("distinct ref b blocked while ref a in flight: (%+v, %v)", gotB, err)
+	}
+	close(refARelease)
+	if err := <-refADone; err != nil {
+		t.Fatalf("ref a Create failed: %v", err)
 	}
 }
