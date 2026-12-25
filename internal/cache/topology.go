@@ -338,7 +338,7 @@ func (t *TopologyRouter) OpenObjectFromTier(ctx context.Context, targetTier obje
 			if opCtx.Err() != nil {
 				_ = stored.Reader.Close()
 				attemptCancel()
-				t.releaseEndpointFailure(ep, false)
+				t.releaseEndpointFailure(ep, ctx.Err() == nil && errors.Is(opCtx.Err(), context.DeadlineExceeded))
 				t.leaveRouter()
 				if errors.Is(opCtx.Err(), context.DeadlineExceeded) {
 					t.recordTimeout()
@@ -363,7 +363,7 @@ func (t *TopologyRouter) OpenObjectFromTier(ctx context.Context, targetTier obje
 		attemptCancel()
 
 		if opCtx.Err() != nil {
-			t.releaseEndpointFailure(ep, isRetryableUpstreamError(opCtx, err))
+			t.releaseEndpointFailure(ep, shouldCountTowardShed(ctx, opCtx, err))
 			t.leaveRouter()
 			if errors.Is(opCtx.Err(), context.DeadlineExceeded) {
 				t.recordTimeout()
@@ -512,6 +512,13 @@ func (t *TopologyRouter) releaseEndpointFailure(ep *endpointState, countsTowardS
 		}
 	}
 	t.mu.Unlock()
+}
+
+func shouldCountTowardShed(callerCtx, opCtx context.Context, err error) bool {
+	if callerCtx.Err() == nil && errors.Is(opCtx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	return isRetryableUpstreamError(opCtx, err)
 }
 
 func isRetryableUpstreamError(opCtx context.Context, err error) bool {

@@ -627,6 +627,95 @@ func TestTopologyBulkheadSheddingAndHalfOpenRecovery(t *testing.T) {
 			t.Fatalf("expected attempt context to be canceled after Reader.Close, err=%v", actx.Err())
 		}
 	})
+
+	t.Run("total_deadline_timeout_trips_and_rearms_shed_gate_while_caller_cancel_does_not", func(t *testing.T) {
+		var hang atomic.Bool
+		hang.Store(true)
+		up := &fakeUpstreamStore{
+			objects: map[model.TypedID]func(context.Context, []objectsv1.StorageCodec) (objectrpc.StoredObject, error){
+				blobID.TypedID(): func(actx context.Context, _ []objectsv1.StorageCodec) (objectrpc.StoredObject, error) {
+					if hang.Load() {
+						<-actx.Done()
+						return objectrpc.StoredObject{}, actx.Err()
+					}
+					return objectrpc.StoredObject{
+						Envelope: makeTestEnvelope(blobID.TypedID(), objectsv1.ObjectKind_RAW_BLOB, objectsv1.StorageCodec_CODEC_RAW, rawFrame, rawFrame),
+						Reader:   io.NopCloser(bytes.NewReader(rawFrame)),
+					}, nil
+				},
+			},
+		}
+		var mu sync.Mutex
+		now := time.Unix(4000, 0)
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		cfg := baseTopologyConfig(UpstreamEndpoint{ID: "reg-hung", Tier: objectrpc.TierRegional, Store: up, MaxInFlight: 2})
+		cfg.TotalDeadline = 25 * time.Millisecond
+		cfg.AttemptDeadline = 25 * time.Millisecond
+		cfg.MaxRetries = 0
+		cfg.FailureThreshold = 2
+		cfg.ShedCooldown = 10 * time.Second
+		cfg.Clock = clock
+		router, err := NewTopologyRouter(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer router.Close()
+
+		// 3 caller cancellations must NOT trip the shed gate.
+		for i := 0; i < 3; i++ {
+			cctx, cancel := context.WithCancel(context.Background())
+			go func() {
+				time.Sleep(5 * time.Millisecond)
+				cancel()
+			}()
+			if _, err := router.OpenObject(cctx, objectsv1.ObjectKind_RAW_BLOB, blobID.TypedID(), nil); !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller cancel %d: got %v", i, err)
+			}
+		}
+		// 2 router TotalDeadline timeouts (AttemptDeadline == TotalDeadline) MUST trip the gate.
+		for i := 0; i < 2; i++ {
+			if _, err := router.OpenObject(ctx, objectsv1.ObjectKind_RAW_BLOB, blobID.TypedID(), nil); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("total deadline %d: got %v", i, err)
+			}
+		}
+		callsAfterTrip := up.calls.Load()
+		if _, err := router.OpenObject(ctx, objectsv1.ObjectKind_RAW_BLOB, blobID.TypedID(), nil); !errors.Is(err, ErrShed) {
+			t.Fatalf("expected ErrShed after TotalDeadline trips, got %v", err)
+		}
+		if up.calls.Load() != callsAfterTrip {
+			t.Fatalf("shed gate leaked call to upstream after TotalDeadline trip")
+		}
+
+		// Advance past cooldown: hung half-open probe hitting TotalDeadline must re-arm gate.
+		mu.Lock()
+		now = now.Add(11 * time.Second)
+		mu.Unlock()
+		if _, err := router.OpenObject(ctx, objectsv1.ObjectKind_RAW_BLOB, blobID.TypedID(), nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("half-open TotalDeadline probe: got %v", err)
+		}
+		callsAfterHalfOpen := up.calls.Load()
+		if _, err := router.OpenObject(ctx, objectsv1.ObjectKind_RAW_BLOB, blobID.TypedID(), nil); !errors.Is(err, ErrShed) {
+			t.Fatalf("expected re-armed ErrShed after hung half-open probe, got %v", err)
+		}
+		if up.calls.Load() != callsAfterHalfOpen {
+			t.Fatalf("half-open re-arm leaked call after TotalDeadline timeout")
+		}
+
+		// Advance past cooldown with healthy upstream -> recovers.
+		hang.Store(false)
+		mu.Lock()
+		now = now.Add(11 * time.Second)
+		mu.Unlock()
+		stored, err := router.OpenObject(ctx, objectsv1.ObjectKind_RAW_BLOB, blobID.TypedID(), nil)
+		if err != nil {
+			t.Fatalf("recovery after TotalDeadline shed failed: %v", err)
+		}
+		_ = stored.Reader.Close()
+	})
 }
 
 type ctxBoundReadCloser struct {
