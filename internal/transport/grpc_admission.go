@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net"
 	"strings"
 
 	controlv1 "canopy.local/canopy/api/gen/control/v1"
@@ -72,13 +73,14 @@ type GateConfig struct {
 // uncompressed wire limits, bounded CopyRequest, and pre-decode original-wire
 // validation before protobuf Unmarshal on gRPC servers.
 type AdmissionGate struct {
-	admission    *authz.Admission
-	verifier     *authz.SessionVerifier
-	extractor    SessionExtractor
-	policies     map[string]MethodPolicy
-	messageKinds map[protoreflect.FullName]authz.AdmissionRequestKind
-	wireDefaults WireBudget
-	codec        *StrictCodec
+	admission       *authz.Admission
+	verifier        *authz.SessionVerifier
+	extractor       SessionExtractor
+	customExtractor bool
+	policies        map[string]MethodPolicy
+	messageKinds    map[protoreflect.FullName]authz.AdmissionRequestKind
+	wireDefaults    WireBudget
+	codec           *StrictCodec
 }
 
 type admittedSessionContextKey struct{}
@@ -265,16 +267,18 @@ func NewAdmissionGate(cfg GateConfig) (*AdmissionGate, error) {
 	}
 
 	extractor := cfg.Extractor
+	customExtractor := extractor != nil
 	if extractor == nil {
 		extractor = ExtractSessionMetadata
 	}
 	g := &AdmissionGate{
-		admission:    cfg.Admission,
-		verifier:     cfg.Verifier,
-		extractor:    extractor,
-		policies:     policies,
-		messageKinds: defaultMessageKinds(),
-		wireDefaults: wireDefaults,
+		admission:       cfg.Admission,
+		verifier:        cfg.Verifier,
+		extractor:       extractor,
+		customExtractor: customExtractor,
+		policies:        policies,
+		messageKinds:    defaultMessageKinds(),
+		wireDefaults:    wireDefaults,
 	}
 	g.codec = &StrictCodec{gate: g}
 	return g, nil
@@ -331,12 +335,31 @@ func (g *AdmissionGate) maxConcurrentStreams() uint32 {
 	return uint32(total)
 }
 
+func nilGateServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(1),
+		grpc.MaxSendMsgSize(1),
+		grpc.MaxConcurrentStreams(1),
+		grpc.InTapHandle(func(ctx context.Context, _ *tap.Info) (context.Context, error) {
+			return ctx, status.Error(codes.PermissionDenied, "admission gate unconfigured")
+		}),
+		grpc.ChainUnaryInterceptor(func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) {
+			return nil, status.Error(codes.PermissionDenied, "admission gate unconfigured")
+		}),
+		grpc.ChainStreamInterceptor(func(any, grpc.ServerStream, *grpc.StreamServerInfo, grpc.StreamHandler) error {
+			return status.Error(codes.PermissionDenied, "admission gate unconfigured")
+		}),
+	}
+}
+
 // ServerOptions returns the grpc.ServerOption set for read and BeginUpload RPCs
 // (2 MiB max receive ceiling enforced before allocation at the length-prefix
 // stage), bounded stream concurrency, and strict pre-decode admission.
+// Callers must register services via AdmittedServer / RegisterService / Registrar
+// and must use Serve(net.Listener) (grpc.Server.ServeHTTP is unsupported).
 func (g *AdmissionGate) ServerOptions() []grpc.ServerOption {
 	if g == nil {
-		return nil
+		return nilGateServerOptions()
 	}
 	return g.serverOptionsForTier(g.maxReadOrBeginRecvMsgSize(), false)
 }
@@ -344,9 +367,10 @@ func (g *AdmissionGate) ServerOptions() []grpc.ServerOption {
 // UploadServerOptions returns the grpc.ServerOption set for upload chunk/finish
 // listeners (8 MiB max receive ceiling enforced at the length-prefix stage),
 // rejecting non-upload methods on HTTP/2 headers before reading DATA frames.
+// Callers must use Serve(net.Listener) (grpc.Server.ServeHTTP is unsupported).
 func (g *AdmissionGate) UploadServerOptions() []grpc.ServerOption {
 	if g == nil {
-		return nil
+		return nilGateServerOptions()
 	}
 	return g.serverOptionsForTier(g.maxUploadRecvMsgSize(), true)
 }
@@ -369,30 +393,62 @@ func (g *AdmissionGate) serverOptionsForTier(maxRecv int, uploadOnly bool) []grp
 	}
 }
 
-// AdmittedServer wraps *grpc.Server so RegisterService always applies
-// AdmissionGate.WrapServiceDesc, preventing accidental unwrapped unary handlers.
+// AdmittedServer encapsulates *grpc.Server without exposing raw RegisterService
+// or http.Handler ServeHTTP, ensuring every registered service goes through
+// AdmissionGate.WrapServiceDesc and net.Listener transport bounds apply.
 type AdmittedServer struct {
-	*grpc.Server
+	srv  *grpc.Server
 	gate *AdmissionGate
 }
 
 // RegisterService wraps desc via AdmissionGate and registers impl on the server.
 func (s *AdmittedServer) RegisterService(desc *grpc.ServiceDesc, impl any) {
-	s.gate.RegisterService(s.Server, desc, impl)
+	if s == nil || s.srv == nil {
+		return
+	}
+	s.gate.RegisterService(s.srv, desc, impl)
+}
+
+// Serve accepts incoming connections on lis until stopped or closed.
+func (s *AdmittedServer) Serve(lis net.Listener) error { return s.srv.Serve(lis) }
+
+// Stop stops the server immediately.
+func (s *AdmittedServer) Stop() { s.srv.Stop() }
+
+// GracefulStop stops the server gracefully.
+func (s *AdmittedServer) GracefulStop() { s.srv.GracefulStop() }
+
+// GetServiceInfo returns metadata about registered services.
+func (s *AdmittedServer) GetServiceInfo() map[string]grpc.ServiceInfo {
+	return s.srv.GetServiceInfo()
 }
 
 // NewServer constructs a Read/Begin gRPC server configured with ServerOptions
 // whose RegisterService enforces WrapServiceDesc before protobuf decoding.
-func (g *AdmissionGate) NewServer(extra ...grpc.ServerOption) *AdmittedServer {
-	opts := append(g.ServerOptions(), extra...)
-	return &AdmittedServer{Server: grpc.NewServer(opts...), gate: g}
+// Caller extra options are prepended so AdmissionGate security options cannot be overridden.
+func (g *AdmissionGate) NewServer(extra ...grpc.ServerOption) (*AdmittedServer, error) {
+	if g == nil {
+		return nil, authz.ErrAdmissionInvalid
+	}
+	core := g.ServerOptions()
+	opts := make([]grpc.ServerOption, 0, len(extra)+len(core))
+	opts = append(opts, extra...)
+	opts = append(opts, core...)
+	return &AdmittedServer{srv: grpc.NewServer(opts...), gate: g}, nil
 }
 
 // NewUploadServer constructs an Upload gRPC server configured with
 // UploadServerOptions whose RegisterService enforces WrapServiceDesc.
-func (g *AdmissionGate) NewUploadServer(extra ...grpc.ServerOption) *AdmittedServer {
-	opts := append(g.UploadServerOptions(), extra...)
-	return &AdmittedServer{Server: grpc.NewServer(opts...), gate: g}
+// Caller extra options are prepended so AdmissionGate security options cannot be overridden.
+func (g *AdmissionGate) NewUploadServer(extra ...grpc.ServerOption) (*AdmittedServer, error) {
+	if g == nil {
+		return nil, authz.ErrAdmissionInvalid
+	}
+	core := g.UploadServerOptions()
+	opts := make([]grpc.ServerOption, 0, len(extra)+len(core))
+	opts = append(opts, extra...)
+	opts = append(opts, core...)
+	return &AdmittedServer{srv: grpc.NewServer(opts...), gate: g}, nil
 }
 
 type rejectGzipDecompressor struct{}
@@ -433,10 +489,37 @@ func (g *AdmissionGate) RegisterService(reg grpc.ServiceRegistrar, desc *grpc.Se
 // handlers enforce VerifiedSession-bound admission and CopyRequest + original
 // wire validation before protobuf Unmarshal.
 func (g *AdmissionGate) WrapServiceDesc(desc *grpc.ServiceDesc) *grpc.ServiceDesc {
-	if g == nil || desc == nil {
-		return desc
+	if desc == nil {
+		return nil
 	}
 	wrapped := *desc
+	if g == nil {
+		if len(desc.Methods) != 0 {
+			wrapped.Methods = make([]grpc.MethodDesc, len(desc.Methods))
+			for i, md := range desc.Methods {
+				wrapped.Methods[i] = grpc.MethodDesc{
+					MethodName: md.MethodName,
+					Handler: func(any, context.Context, func(any) error, grpc.UnaryServerInterceptor) (any, error) {
+						return nil, status.Error(codes.PermissionDenied, "admission gate unconfigured")
+					},
+				}
+			}
+		}
+		if len(desc.Streams) != 0 {
+			wrapped.Streams = make([]grpc.StreamDesc, len(desc.Streams))
+			for i, sd := range desc.Streams {
+				wrapped.Streams[i] = grpc.StreamDesc{
+					StreamName:    sd.StreamName,
+					ServerStreams: sd.ServerStreams,
+					ClientStreams: sd.ClientStreams,
+					Handler: func(any, grpc.ServerStream) error {
+						return status.Error(codes.PermissionDenied, "admission gate unconfigured")
+					},
+				}
+			}
+		}
+		return &wrapped
+	}
 	if len(desc.Methods) != 0 {
 		wrapped.Methods = make([]grpc.MethodDesc, len(desc.Methods))
 		for i, md := range desc.Methods {
@@ -647,8 +730,10 @@ func (g *AdmissionGate) tapCheck(ctx context.Context, info *tap.Info, uploadOnly
 	if uploadOnly && p.Kind != authz.AdmissionUploadRequest {
 		return ctx, status.Error(codes.Unimplemented, "upload listener admits upload RPCs only")
 	}
-	if _, _, err := g.extractor(ctx, info.Header); err != nil {
-		return ctx, status.Error(codes.Unauthenticated, "unauthenticated")
+	if !g.customExtractor {
+		if _, _, err := ExtractSessionMetadata(ctx, info.Header); err != nil {
+			return ctx, status.Error(codes.Unauthenticated, "unauthenticated")
+		}
 	}
 	return ctx, nil
 }
@@ -714,7 +799,7 @@ func (h *gateStatsHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) c
 
 func (h *gateStatsHandler) HandleRPC(ctx context.Context, rs stats.RPCStats) {
 	slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot)
-	if !ok || slot == nil {
+	if !ok || slot == nil || slot.gate != h.gate {
 		return
 	}
 	switch s := rs.(type) {
@@ -763,7 +848,7 @@ func (g *AdmissionGate) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 func (g *AdmissionGate) unaryServerInterceptor(uploadOnly bool) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if admitted, ok := ctx.Value(admittedSessionContextKey{}).(AdmittedSession); ok && admitted.Permit != nil && admitted.gate == g {
-			if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil && slot.gate == g && slot.uploadRejected {
+			if slot, ok := ctx.Value(rpcAdmissionSlotKey{}).(*rpcAdmissionSlot); ok && slot != nil && slot.gate == g && slot.err != nil {
 				return nil, slot.err
 			}
 			return handler(ctx, req)
@@ -951,12 +1036,9 @@ func (c *StrictCodec) unmarshalAdmitted(data mem.BufferSlice, target *admittedWi
 }
 
 func (c *StrictCodec) unmarshalFallback(_ mem.BufferSlice, _ any) error {
-	// Raw-registered unary handlers invoke dec(in) before UnaryServerInterceptor
-	// runs and without ctx/slot/MethodPolicy/Permit. Return nil without reading,
-	// copying, validating, or unmarshaling any bytes so UnaryServerInterceptor
-	// surfaces slot.err (e.g. ResourceExhausted/Unauthenticated) or FailedPrecondition
-	// without grpc-go masking it as codes.Internal.
-	return nil
+	// Raw-registered unary handlers bypass WrapServiceDesc; fail closed without
+	// reading, copying, validating, or unmarshaling any request bytes.
+	return status.Error(codes.FailedPrecondition, "unwrapped unary handler rejected: register via AdmissionGate")
 }
 
 func validateWireForKind(ctx context.Context, raw []byte, desc protoreflect.MessageDescriptor, budget WireBudget, kind authz.AdmissionRequestKind) error {

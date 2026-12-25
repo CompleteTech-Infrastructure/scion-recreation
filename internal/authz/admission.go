@@ -96,6 +96,7 @@ type Admission struct {
 	mu         sync.Mutex
 	limits     AdmissionLimits
 	active     uint64
+	verifying  uint64
 	sessions   uint64
 	principals map[PrincipalID]uint64
 	reserved   map[PrincipalID]AdmissionCost
@@ -247,10 +248,29 @@ func (v *SessionVerifier) sessionValidNow(ctx context.Context, c SessionClaims) 
 
 // AcquireSession authenticates credential and session proof via verifier and
 // acquires a per-principal admission permit bound to that VerifiedSession.
+// In-flight verification work is bounded by InFlight + Waiters so revocation
+// lookups and signature checks cannot accumulate unbounded pre-admission load.
 func (a *Admission) AcquireSession(ctx context.Context, verifier *SessionVerifier, credential *IdentityCredential, proof *SessionProof) (*AdmissionPermit, VerifiedSession, error) {
-	if a == nil {
+	if a == nil || ctx == nil {
 		return nil, VerifiedSession{}, ErrAdmissionInvalid
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, VerifiedSession{}, err
+	}
+	a.mu.Lock()
+	if a.active+uint64(len(a.queue))+a.verifying >= a.limits.InFlight+a.limits.Waiters {
+		a.mu.Unlock()
+		return nil, VerifiedSession{}, ErrAdmissionLimit
+	}
+	a.verifying++
+	a.mu.Unlock()
+
+	defer func() {
+		a.mu.Lock()
+		a.verifying--
+		a.mu.Unlock()
+	}()
+
 	vs, err := verifier.VerifySession(ctx, credential, proof)
 	if err != nil {
 		return nil, VerifiedSession{}, err
