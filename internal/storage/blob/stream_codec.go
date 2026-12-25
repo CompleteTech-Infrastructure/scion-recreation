@@ -14,6 +14,36 @@ import (
 	"canopy.local/canopy/internal/model"
 )
 
+const (
+	// Canonical objects-v1 whole-frame delivery ceilings matching authz defaults.
+	maxWholeFrameBytes   uint64 = 67108886 // 64 MiB payload + 22-byte header
+	maxWholeEncodedBytes uint64 = 71303168 // 68 MiB encoded representation
+	maxExpansionRatio    uint64 = 64       // 64:1 max GZIP expansion
+)
+
+func validateWholeBlobSpec(frame uint64, spec authz.AdmissionObject) error {
+	if frame > maxWholeFrameBytes || spec.InputBytes > maxWholeEncodedBytes {
+		return authz.ErrAdmissionLimit
+	}
+	switch spec.Compression {
+	case authz.AdmissionRaw:
+		if frame != spec.InputBytes {
+			return authz.ErrAdmissionInvalid
+		}
+	case authz.AdmissionGZIP:
+		minInput := frame / maxExpansionRatio
+		if frame%maxExpansionRatio != 0 {
+			minInput++
+		}
+		if spec.InputBytes < minInput {
+			return authz.ErrAdmissionLimit
+		}
+	default:
+		return authz.ErrAdmissionInvalid
+	}
+	return nil
+}
+
 // DecodeBlobEnvelope validates a whole-object delivery into PRIVATE, UNVERIFIED
 // staging. It is not an upload parser: objects-v1 uploads accept RAW only. spec
 // is normalized metadata, not protobuf enum numbers or the local CBLOB header.
@@ -43,17 +73,20 @@ func DecodeBlobEnvelope(ctx context.Context, permit *authz.AdmissionPermit, dst 
 		return 0, errors.Join(ErrResourceExhausted, err)
 	}
 	frame := spec.PayloadBytes + 22 // validated format maximum prevents overflow
+	if err := validateWholeBlobSpec(frame, spec); err != nil {
+		return 0, err
+	}
 	// Admission is finite bookkeeping, not physical disk allocation. Reserve
 	// before copying; whole delivery must not omit staging as an upload would not.
 	if err := permit.Reserve(authz.AdmissionCost{authz.AdmissionStagingBytes: frame}); err != nil {
 		return 0, err
 	}
-	checked := &blobFrameWriter{dst: dst, id: id, payload: spec.PayloadBytes, digest: sha256.New()}
+	checked := &blobFrameWriter{dst: dst, id: id, payload: spec.PayloadBytes, frame: frame, digest: sha256.New()}
 	n, err := permit.CopyObject(ctx, checked, src, spec)
 	if err != nil {
 		return 0, err
 	}
-	if n != frame || checked.headerBytes != len(checked.header) {
+	if n != frame || checked.written != frame || checked.headerBytes != len(checked.header) {
 		return 0, ErrCorruptData
 	}
 	var digest [32]byte
@@ -64,33 +97,64 @@ func DecodeBlobEnvelope(ctx context.Context, permit *authz.AdmissionPermit, dst 
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	// Confirm permit and any bound VerifiedSession remain valid before acceptance.
+	if err := permit.Reserve(authz.AdmissionCost{}); err != nil {
+		return 0, err
+	}
 	return spec.PayloadBytes, nil
 }
 
 type blobFrameWriter struct {
-	dst io.Writer
-	id model.BlobID
-	payload uint64
-	header [22]byte
+	dst         io.Writer
+	id          model.BlobID
+	payload     uint64
+	frame       uint64
+	header      [22]byte
 	headerBytes int
-	digest hash.Hash
+	written     uint64
+	digest      hash.Hash
+}
+
+func (w *blobFrameWriter) validateHeaderPrefix() error {
+	const magic = "CANOPY\x00OBJ\x00"
+	magicLen := min(w.headerBytes, len(magic))
+	if string(w.header[:magicLen]) != magic[:magicLen] {
+		return ErrCorruptData
+	}
+	if w.headerBytes >= 13 && binary.BigEndian.Uint16(w.header[11:13]) != w.id.TypedID().Version() {
+		return ErrCorruptData
+	}
+	if w.headerBytes >= 14 && model.ObjectKind(w.header[13]) != w.id.TypedID().Kind() {
+		return ErrCorruptData
+	}
+	if w.headerBytes == len(w.header) {
+		length := binary.BigEndian.Uint64(w.header[14:])
+		if length != w.payload {
+			return ErrCorruptData
+		}
+		if err := model.ValidateObjectHeader(binary.BigEndian.Uint16(w.header[11:13]), model.ObjectKind(w.header[13]), length, w.id.TypedID()); err != nil {
+			return errors.Join(ErrCorruptData, err)
+		}
+	}
+	return nil
 }
 
 func (w *blobFrameWriter) Write(p []byte) (int, error) {
+	if uint64(len(p)) > w.frame-w.written {
+		return 0, ErrCorruptData
+	}
 	if w.headerBytes < len(w.header) {
 		w.headerBytes += copy(w.header[w.headerBytes:], p)
-		if w.headerBytes == len(w.header) {
-			length := binary.BigEndian.Uint64(w.header[14:])
-			if string(w.header[:11]) != "CANOPY\x00OBJ\x00" || length != w.payload {
-				return 0, ErrCorruptData
-			}
-			if err := model.ValidateObjectHeader(binary.BigEndian.Uint16(w.header[11:13]), model.ObjectKind(w.header[13]), length, w.id.TypedID()); err != nil {
-				return 0, errors.Join(ErrCorruptData, err)
-			}
+		if err := w.validateHeaderPrefix(); err != nil {
+			return 0, err
 		}
 	}
 	// Only full successful writes can lead to acceptance. CopyObject rejects
 	// invalid/short writer counts and preserves all writer errors.
-	w.digest.Write(p)
-	return w.dst.Write(p)
+	n, err := w.dst.Write(p)
+	if n > 0 && n <= len(p) {
+		w.digest.Write(p[:n])
+		w.written += uint64(n)
+	}
+	return n, err
 }
