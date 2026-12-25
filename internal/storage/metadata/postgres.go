@@ -949,13 +949,22 @@ func (p *Postgres) CASRef(ctx context.Context, s Scope, r RefCAS) (RefValue, err
 		if !published {
 			return ErrFailedPrecondition
 		}
+		replayOrErr := func(origErr error) error {
+			if existing, found, le := lookupMutationRef(ctx, tx, s, r.Mutation.Key, digest); le != nil {
+				return le
+			} else if found {
+				out = existing
+				return nil
+			}
+			return origErr
+		}
 		actual, e := scanRefValue(ctx, tx, s.Repository, r.Name, true)
 		if e != nil {
 			return e
 		}
 		next, e := NextRef(r.Expected, actual, r.Target)
 		if e != nil {
-			return e
+			return replayOrErr(e)
 		}
 		var genRaw [8]byte
 		binary.BigEndian.PutUint64(genRaw[:], next.Generation)
@@ -965,10 +974,16 @@ func (p *Postgres) CASRef(ctx context.Context, s Scope, r RefCAS) (RefValue, err
 				return postgresSchemaError(ctx, ie)
 			}
 			if tag.RowsAffected() == 0 {
-				return ErrConflict
+				return replayOrErr(ErrConflict)
 			}
-		} else if _, ue := tx.Exec(ctx, `UPDATE scion_metadata_refs.refs SET target=$3, generation=$4 WHERE repository=$1 AND name=$2`, s.Repository[:], []byte(r.Name), rawTarget, genRaw[:]); ue != nil {
-			return postgresSchemaError(ctx, ue)
+		} else {
+			updTag, ue := tx.Exec(ctx, `UPDATE scion_metadata_refs.refs SET target=$3, generation=$4 WHERE repository=$1 AND name=$2`, s.Repository[:], []byte(r.Name), rawTarget, genRaw[:])
+			if ue != nil {
+				return postgresSchemaError(ctx, ue)
+			}
+			if updTag.RowsAffected() != 1 {
+				return ErrFailedPrecondition
+			}
 		}
 		recorded, e := recordMutationRef(ctx, tx, s, r.Mutation.Key, digest, next)
 		if e != nil {
@@ -1027,8 +1042,11 @@ func decodeOutboxCursor(repo [16]byte, cursor string) ([]byte, error) {
 	if cursor == "" {
 		return nil, nil
 	}
+	if len(cursor) > base64.RawURLEncoding.EncodedLen(1+16+MaxPublicationEventBytes) {
+		return nil, ErrInvalidArgument
+	}
 	raw, err := base64.RawURLEncoding.DecodeString(cursor)
-	if err != nil || len(raw) < 1+16+1 || len(raw) > 1+16+MaxPublicationEventBytes || raw[0] != 1 || !bytes.Equal(raw[1:17], repo[:]) {
+	if err != nil || len(raw) < 1+16+1 || len(raw) > 1+16+MaxPublicationEventBytes || raw[0] != 1 || !bytes.Equal(raw[1:17], repo[:]) || base64.RawURLEncoding.EncodeToString(raw) != cursor {
 		return nil, ErrInvalidArgument
 	}
 	return raw[17:], nil

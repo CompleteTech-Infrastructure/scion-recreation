@@ -1148,9 +1148,14 @@ func TestPostgresRefsAndOutboxReal(t *testing.T) {
 		t.Fatalf("MaxUint64 overflow: got %v, want ErrResourceExhausted", err)
 	}
 
-	// Outbox listing (bounded, repository-scoped, stable lex order with opaque cursor) + idempotent Ack.
+	// Outbox listing (bounded, repository-scoped, stable lex order with opaque cursor) + idempotent Ack,
+	// including binary \x00\xff EventID round-trip cursor pagination and cursor/bound validation.
 	req3 := buildPublishReq(t, s, "k-pub-3", "evt-03", []byte("target-3"), req2.ID)
 	if _, err := p.Publish(ctx, s, req3); err != nil {
+		t.Fatal(err)
+	}
+	reqBin := buildPublishReq(t, s, "k-pub-bin", EventID("evt-03\x00\xff"), []byte("target-bin"), req3.ID)
+	if _, err := p.Publish(ctx, s, reqBin); err != nil {
 		t.Fatal(err)
 	}
 	p1, err := p.ListOutbox(ctx, s, OutboxQuery{Limit: 2})
@@ -1163,9 +1168,21 @@ func TestPostgresRefsAndOutboxReal(t *testing.T) {
 	if _, err := p.ListOutbox(ctx, s, OutboxQuery{Cursor: "!!!bad-cursor", Limit: 2}); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("malformed cursor accepted: %v", err)
 	}
-	p2, err := p.ListOutbox(ctx, s, OutboxQuery{Cursor: p1.NextCursor, Limit: 2})
-	if err != nil || len(p2.Items) != 1 || p2.Items[0].ID != "evt-03" || p2.NextCursor != "" {
+	if _, err := p.ListOutbox(ctx, s, OutboxQuery{Cursor: string(bytes.Repeat([]byte{'A'}, 195)), Limit: 2}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("oversized cursor accepted: %v", err)
+	}
+	// Flip unused trailing base64 bit (non-canonical encoding) or append padding '=' -> ErrInvalidArgument.
+	nonCanon := p1.NextCursor + "="
+	if _, err := p.ListOutbox(ctx, s, OutboxQuery{Cursor: nonCanon, Limit: 2}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("padded non-canonical cursor accepted: %v", err)
+	}
+	p2, err := p.ListOutbox(ctx, s, OutboxQuery{Cursor: p1.NextCursor, Limit: 1})
+	if err != nil || len(p2.Items) != 1 || p2.Items[0].ID != "evt-03" || p2.NextCursor == "" {
 		t.Fatalf("outbox page 2: %+v %v", p2, err)
+	}
+	p3, err := p.ListOutbox(ctx, s, OutboxQuery{Cursor: p2.NextCursor, Limit: 2})
+	if err != nil || len(p3.Items) != 1 || p3.Items[0].ID != EventID("evt-03\x00\xff") || p3.NextCursor != "" {
+		t.Fatalf("outbox binary cursor page 3: %+v %v", p3, err)
 	}
 	// Ack evt-02 twice (idempotent), verify evt-02 disappears from unacked listing but publication/mutation/event remain permanent.
 	if err := p.AckOutbox(ctx, s, "evt-02"); err != nil {
@@ -1173,6 +1190,9 @@ func TestPostgresRefsAndOutboxReal(t *testing.T) {
 	}
 	if err := p.AckOutbox(ctx, s, "evt-02"); err != nil {
 		t.Fatalf("duplicate AckOutbox failed: %v", err)
+	}
+	if err := p.AckOutbox(ctx, s, EventID("evt-03\x00\xff")); err != nil {
+		t.Fatalf("binary AckOutbox failed: %v", err)
 	}
 	if err := p.AckOutbox(ctx, otherRepo, "evt-02"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("cross-repo AckOutbox succeeded: %v", err)
@@ -1209,6 +1229,51 @@ func TestPostgresRefsAndOutboxReal(t *testing.T) {
 		t.Fatalf("metadata-read-only trust allowed CASRef: %v", err)
 	}
 	trust.allowOps["cas-ref"] = true
+
+	// Uniform boundary, nil/canceled context, and empty-principal checks across CASRef/GetRef/ListOutbox/AckOutbox.
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	emptyPrincipal := Scope{Repository: s.Repository}
+	tooLong1025 := string(bytes.Repeat([]byte{'a'}, 1025))
+	tooLongEvt129 := EventID(bytes.Repeat([]byte{'e'}, 129))
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"CASRef/nil-ctx", func() error { _, e := p.CASRef(nil, s, cas0); return e }(), ErrInvalidArgument},
+		{"GetRef/nil-ctx", func() error { _, e := p.GetRef(nil, s, binName); return e }(), ErrInvalidArgument},
+		{"ListOutbox/nil-ctx", func() error { _, e := p.ListOutbox(nil, s, OutboxQuery{Limit: 1}); return e }(), ErrInvalidArgument},
+		{"AckOutbox/nil-ctx", p.AckOutbox(nil, s, "evt-01"), ErrInvalidArgument},
+		{"CASRef/canceled", func() error { _, e := p.CASRef(canceledCtx, s, cas0); return e }(), context.Canceled},
+		{"GetRef/canceled", func() error { _, e := p.GetRef(canceledCtx, s, binName); return e }(), context.Canceled},
+		{"ListOutbox/canceled", func() error { _, e := p.ListOutbox(canceledCtx, s, OutboxQuery{Limit: 1}); return e }(), context.Canceled},
+		{"AckOutbox/canceled", p.AckOutbox(canceledCtx, s, "evt-01"), context.Canceled},
+		{"CASRef/empty-principal", func() error { _, e := p.CASRef(ctx, emptyPrincipal, cas0); return e }(), ErrPermissionDenied},
+		{"GetRef/empty-principal", func() error { _, e := p.GetRef(ctx, emptyPrincipal, binName); return e }(), ErrPermissionDenied},
+		{"ListOutbox/empty-principal", func() error {
+			_, e := p.ListOutbox(ctx, emptyPrincipal, OutboxQuery{Limit: 1})
+			return e
+		}(), ErrPermissionDenied},
+		{"AckOutbox/empty-principal", p.AckOutbox(ctx, emptyPrincipal, "evt-01"), ErrPermissionDenied},
+		{"CASRef/oversize-name", func() error {
+			_, e := p.CASRef(ctx, s, RefCAS{Name: tooLong1025, Expected: AbsentRef(), Target: req1.ID, Mutation: Mutation{Key: "k-len"}})
+			return e
+		}(), ErrInvalidArgument},
+		{"CASRef/oversize-key", func() error {
+			_, e := p.CASRef(ctx, s, RefCAS{Name: "refs/len", Expected: AbsentRef(), Target: req1.ID, Mutation: Mutation{Key: tooLong1025}})
+			return e
+		}(), ErrInvalidArgument},
+		{"GetRef/oversize-name", func() error { _, e := p.GetRef(ctx, s, tooLong1025); return e }(), ErrInvalidArgument},
+		{"ListOutbox/limit-0", func() error { _, e := p.ListOutbox(ctx, s, OutboxQuery{Limit: 0}); return e }(), ErrInvalidArgument},
+		{"ListOutbox/limit-257", func() error { _, e := p.ListOutbox(ctx, s, OutboxQuery{Limit: 257}); return e }(), ErrInvalidArgument},
+		{"AckOutbox/empty-evt", p.AckOutbox(ctx, s, ""), ErrInvalidArgument},
+		{"AckOutbox/oversize-evt", p.AckOutbox(ctx, s, tooLongEvt129), ErrInvalidArgument},
+	} {
+		if !errors.Is(tc.err, tc.want) {
+			t.Fatalf("%s: got %v, want %v", tc.name, tc.err, tc.want)
+		}
+	}
 
 	// Ref schema drift (version, dropped PK, silent-discard trigger) fails closed.
 	if _, err := c.Exec(ctx, `CREATE FUNCTION scion_metadata_refs.drop_ref() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$; CREATE TRIGGER drop_ref BEFORE INSERT ON scion_metadata_refs.refs FOR EACH ROW EXECUTE FUNCTION scion_metadata_refs.drop_ref()`); err != nil {
@@ -1293,6 +1358,33 @@ func TestPostgresRefsAndOutboxConcurrencyRollbackAndUnknownCommitReal(t *testing
 	}
 	if wins != 1 {
 		t.Fatalf("ExistingRef race expected 1 winner, got %d", wins)
+	}
+
+	// 2b) Concurrent identical (key, digest) retries under BOTH AbsentRef and ExistingRef:
+	// all N=4 goroutines must succeed and return the identical RefValue!
+	identicalAbsReq := RefCAS{Name: "refs/retry-abs", Expected: AbsentRef(), Target: r1.ID, Mutation: Mutation{Key: "retry-abs-k"}}
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		i := i
+		go func() { defer wg.Done(); vals[i], errs[i] = p.CASRef(ctx, s, identicalAbsReq) }()
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if errs[i] != nil || vals[i] != vals[0] || vals[0].Generation != 0 || vals[0].Target != r1.ID {
+			t.Fatalf("concurrent identical AbsentRef retry[%d]: got %+v err=%v want %+v", i, vals[i], errs[i], vals[0])
+		}
+	}
+	identicalExtReq := RefCAS{Name: "refs/retry-abs", Expected: ExistingRef(vals[0]), Target: r2.ID, Mutation: Mutation{Key: "retry-ext-k"}}
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		i := i
+		go func() { defer wg.Done(); vals[i], errs[i] = p.CASRef(ctx, s, identicalExtReq) }()
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if errs[i] != nil || vals[i] != vals[0] || vals[0].Generation != 1 || vals[0].Target != r2.ID {
+			t.Fatalf("concurrent identical ExistingRef retry[%d]: got %+v err=%v want %+v", i, vals[i], errs[i], vals[0])
+		}
 	}
 
 	// 3) Concurrent AckOutbox on same event succeeds idempotently for all goroutines.
